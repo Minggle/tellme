@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0B0F17">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>TellMe — AI 会话监控中心</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar" aria-label="主控制栏">
+      <div class="topbar-primary">
+        <div class="brand">
+          <img src="/icon.svg" alt="" class="brand-icon" width="24" height="24">
+          <div class="brand-text">
+            <span class="brand-name">TellMe</span>
+            <span class="brand-sub">AI 会话通知聚合中心</span>
+          </div>
+        </div>
+
+        <div class="status-pills" id="summary-pills" aria-live="polite">
+          <span class="conn-pill" id="conn-pill" data-state="connecting" title="SSE 实时连接状态">
+            <span class="conn-dot"></span>
+            <span class="conn-label" id="conn-label">连接中</span>
+          </span>
+          <span class="count-chip chip-waiting" id="count-waiting" title="等待审批/输入">
+            <span class="dot"></span><span class="num">0</span>
+          </span>
+          <span class="count-chip chip-completed" id="count-completed" title="已完成·未读">
+            <span class="dot"></span><span class="num">0</span>
+          </span>
+          <span class="count-chip chip-error" id="count-error" title="异常·未读">
+            <span class="dot"></span><span class="num">0</span>
+          </span>
+          <span class="count-chip chip-running" id="count-running" title="进行中">
+            <span class="dot"></span><span class="num">0</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="control-group control-filters">
+          <div class="segmented" role="group" aria-label="视图模式">
+            <button type="button" class="seg-btn active" id="view-grouped-btn" data-view="grouped" title="按工具分组视图">按工具</button>
+            <button type="button" class="seg-btn" id="view-flat-btn" data-view="flat" title="全局优先级列表视图">优先级</button>
+          </div>
+
+          <div class="host-filter-wrap">
+            <label for="host-filter-select" class="sr-only">主机筛选</label>
+            <select id="host-filter-select" class="select-control" aria-label="按主机筛选">
+              <option value="all">全部主机</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="control-group control-actions">
+          <button type="button" class="btn btn-secondary" id="read-all-btn" title="全部标为已读">
+            <span class="btn-ico" aria-hidden="true">✓</span>
+            <span class="btn-label">全部已读</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary" id="mute-btn" aria-pressed="false" title="切换全局提示音静音">
+            <span class="btn-ico" id="mute-ico" aria-hidden="true">🔔</span>
+            <span class="btn-label" id="mute-label">声音开</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary desktop-only-control" id="wakelock-btn" aria-pressed="false" title="防止屏幕息屏">
+            <span class="btn-ico" aria-hidden="true">☀️</span>
+            <span class="btn-label" id="wakelock-label">常亮关</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary desktop-only-control" id="qr-btn" title="手机扫码连接（Wi-Fi / Tailscale）">
+            <span class="btn-ico" aria-hidden="true">📱</span>
+            <span class="btn-label">扫码</span>
+          </button>
+
+          <button type="button" class="btn btn-icon menubar-hide-control" id="token-btn" title="设置访问 Token" aria-label="设置访问 Token">
+            🔑
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Non-HTTPS / Capability Notice Strip -->
+    <div id="capability-notice" class="notice-banner hidden" role="status">
+      <span class="notice-text" id="capability-notice-text"></span>
+      <button type="button" class="notice-close" id="capability-notice-close" aria-label="关闭提示">✕</button>
+    </div>
+
+    <!-- Main Content -->
+    <main class="main-content" id="main-content">
+      <div id="sessions-root" class="sessions-root" aria-live="polite">
+        <div class="empty-state">
+          <div class="empty-spinner"></div>
+          <p class="empty-title">正在连接 TellMe Hub…</p>
+          <p class="empty-sub">正在等待实时会话快照</p>
+        </div>
+      </div>
+    </main>
+
+    <!-- Mobile Portrait Sticky Bottom Action Bar (<480px, hidden in menubar mode) -->
+    <nav class="mobile-dock" aria-label="快捷操作栏">
+      <button type="button" class="dock-btn" id="dock-read-all-btn">
+        <span class="dock-ico">✓</span>
+        <span class="dock-txt">全部已读</span>
+      </button>
+      <button type="button" class="dock-btn" id="dock-mute-btn" aria-pressed="false">
+        <span class="dock-ico" id="dock-mute-ico">🔔</span>
+        <span class="dock-txt" id="dock-mute-txt">声音</span>
+      </button>
+      <button type="button" class="dock-btn" id="dock-wakelock-btn" aria-pressed="false">
+        <span class="dock-ico">☀️</span>
+        <span class="dock-txt" id="dock-wakelock-txt">常亮</span>
+      </button>
+      <button type="button" class="dock-btn" id="dock-qr-btn">
+        <span class="dock-ico">📱</span>
+        <span class="dock-txt">扫码</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- QR Modal -->
+  <div id="qr-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+    <div class="modal-card qr-modal-card">
+      <div class="modal-header">
+        <h2 id="qr-modal-title" class="modal-title">移动端扫码接入</h2>
+        <button type="button" class="btn-close" id="qr-close-btn" aria-label="关闭弹窗">✕</button>
+      </div>
+
+      <div class="qr-tabs" role="tablist" aria-label="网络通道切换">
+        <button type="button" class="qr-tab active" id="qr-tab-lan" role="tab" aria-selected="true" data-channel="lan">
+          📶 局域网 Wi-Fi
+        </button>
+        <button type="button" class="qr-tab" id="qr-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
+          🌐 Tailscale
+        </button>
+      </div>
+
+      <div id="qr-ts-subtabs" class="qr-subtabs hidden">
+        <button type="button" class="qr-subtab active" data-ts-kind="tailscale">Tailscale IP</button>
+        <button type="button" class="qr-subtab" data-ts-kind="magicDns">MagicDNS</button>
+      </div>
+
+      <div class="qr-body" id="qr-body">
+        <div class="qr-box" id="qr-svg-container"></div>
+        <div class="qr-url-row">
+          <code class="qr-url-text" id="qr-url-text">加载中…</code>
+          <button type="button" class="btn btn-secondary btn-sm" id="qr-copy-btn">复制</button>
+        </div>
+        <p class="qr-hint" id="qr-hint"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Token Modal (401 or manual entry) -->
+  <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <div class="modal-card token-modal-card">
+      <div class="modal-header">
+        <h2 id="token-modal-title" class="modal-title">输入访问 Token</h2>
+        <button type="button" class="btn-close" id="token-close-btn" aria-label="关闭弹窗">✕</button>
+      </div>
+      <form id="token-form" class="token-form">
+        <p class="token-desc" id="token-desc">
+          当前 Hub 已启用访问鉴权（<code>TELLME_TOKEN</code>）。请输入 Token 以连接实时会话流。
+        </p>
+        <label for="token-input" class="sr-only">访问 Token</label>
+        <input
+          id="token-input"
+          class="token-input"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="粘贴或输入 TellMe Token"
+        >
+        <div class="token-actions">
+          <button type="button" class="btn btn-secondary" id="token-clear-btn">清除</button>
+          <button type="submit" class="btn btn-primary">保存并重连</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

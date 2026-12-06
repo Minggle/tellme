@@ -1,0 +1,529 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, it } from 'node:test';
+import {
+  clearCustomNotifiers,
+  dispatchRemoteNotification,
+  listNotifiers,
+  registerNotifier,
+  unregisterNotifier,
+} from '../src/notifier-hook.mjs';
+import { createStore } from '../src/store.mjs';
+import { createCodexSqliteWatcher } from '../src/watchers/codex-sqlite.mjs';
+import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
+
+const cleanups = [];
+
+function makeTempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tellme-watchers-test-'));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function createMockCodexDb(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE threads (
+      id TEXT PRIMARY KEY,
+      rollout_path TEXT,
+      created_at INTEGER,
+      updated_at INTEGER,
+      created_at_ms INTEGER,
+      updated_at_ms INTEGER,
+      source TEXT,
+      cwd TEXT,
+      title TEXT,
+      first_user_message TEXT,
+      archived INTEGER DEFAULT 0,
+      archived_at INTEGER,
+      name TEXT,
+      preview TEXT,
+      recency_at_ms INTEGER
+    );
+  `);
+  return db;
+}
+
+function createMockUsernotedDb(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE app (
+      app_id INTEGER PRIMARY KEY,
+      identifier TEXT NOT NULL
+    );
+    CREATE TABLE record (
+      rec_id INTEGER PRIMARY KEY,
+      app_id INTEGER,
+      data BLOB,
+      title TEXT,
+      body TEXT,
+      delivered_date REAL
+    );
+  `);
+  return db;
+}
+
+afterEach(async () => {
+  clearCustomNotifiers();
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    await fn();
+  }
+});
+
+describe('watchers: codex-sqlite', () => {
+  it('handles missing and invalid schema databases gracefully', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const missingWatcher = createCodexSqliteWatcher({
+      store,
+      dbPath: path.join(dir, 'does-not-exist.sqlite'),
+      host: 'mac',
+    });
+    const resMissing = missingWatcher.pollOnce();
+    assert.equal(resMissing.polled, false);
+    assert.equal(resMissing.reason, 'missing');
+    assert.equal(missingWatcher.getStatus().status, 'missing');
+
+    const badDbPath = path.join(dir, 'bad.sqlite');
+    const badDb = new DatabaseSync(badDbPath);
+    badDb.exec('CREATE TABLE other (x INTEGER);');
+    badDb.close();
+
+    const invalidWatcher = createCodexSqliteWatcher({ store, dbPath: badDbPath, host: 'mac' });
+    const resInvalid = invalidWatcher.pollOnce();
+    assert.equal(resInvalid.polled, false);
+    assert.equal(resInvalid.reason, 'missing_threads_table');
+    assert.equal(invalidWatcher.getStatus().status, 'invalid_schema');
+  });
+
+  it('sets initial watermark to prevent historical flood and detects newly active threads', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const codexDbPath = path.join(dir, 'state_5.sqlite');
+    const codexDb = createMockCodexDb(codexDbPath);
+
+    const now = Date.now();
+    const oldMs = now - 7 * 24 * 60 * 60 * 1000; // 7 days ago
+    const recentMs = now - 60 * 1000; // 1 minute ago
+
+    const rolloutRecent = path.join(dir, 'rollout-recent.jsonl');
+    fs.writeFileSync(rolloutRecent, '{"type":"event"}\n', 'utf8');
+    const pastTime = new Date(now - 60 * 1000);
+    fs.utimesSync(rolloutRecent, pastTime, pastTime);
+
+    codexDb
+      .prepare(
+        `INSERT INTO threads (id, rollout_path, updated_at_ms, created_at_ms, cwd, title, archived)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run('old-thread', '', oldMs, oldMs, '/old', 'Ancient Task');
+
+    codexDb
+      .prepare(
+        `INSERT INTO threads (id, rollout_path, updated_at_ms, created_at_ms, cwd, title, archived)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run('recent-thread', rolloutRecent, recentMs, recentMs, '/recent', 'Recent Task');
+
+    fs.writeFileSync(
+      path.join(dir, 'session_index.jsonl'),
+      `${JSON.stringify({ id: 'new-thread', thread_name: 'Indexed Title' })}\n`,
+      'utf8',
+    );
+
+    const watcher = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'mac',
+      hostOs: 'darwin',
+    });
+
+    // Initial poll: skips ancient thread, syncs recent thread as idle (unread: false)
+    const initRes = watcher.pollOnce();
+    assert.equal(initRes.polled, true);
+    assert.equal(initRes.initial, true);
+    assert.equal(initRes.watermarkMs, recentMs);
+
+    const sessionsAfterInit = store.listSessions();
+    assert.equal(sessionsAfterInit.length, 1);
+    assert.equal(sessionsAfterInit[0].rawSessionId, 'recent-thread');
+    assert.equal(sessionsAfterInit[0].status, 'idle');
+    assert.equal(sessionsAfterInit[0].unread, false);
+
+    // Next poll: insert a brand new actively writing thread
+    const rolloutNew = path.join(dir, 'rollout-new.jsonl');
+    fs.writeFileSync(rolloutNew, '{"type":"turn"}\n', 'utf8');
+    const activeMs = Date.now();
+    codexDb
+      .prepare(
+        `INSERT INTO threads (id, rollout_path, updated_at_ms, created_at_ms, cwd, title, archived)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run('new-thread', rolloutNew, activeMs, activeMs, '/proj/new', '');
+
+    const nextRes = watcher.pollOnce();
+    assert.equal(nextRes.polled, true);
+    assert.equal(nextRes.initial, false);
+    assert.equal(nextRes.ingested, 1);
+
+    const newSession = store.listSessions().find((s) => s.rawSessionId === 'new-thread');
+    assert.ok(newSession);
+    assert.equal(newSession.status, 'running');
+    assert.equal(newSession.title, 'Indexed Title');
+
+    codexDb.close();
+  });
+
+  it('enforces completed anti-regression invariant against stale running updates', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const codexDbPath = path.join(dir, 'state_5.sqlite');
+    const codexDb = createMockCodexDb(codexDbPath);
+    const rolloutPath = path.join(dir, 'rollout-race.jsonl');
+    fs.writeFileSync(rolloutPath, '{"done":true}\n', 'utf8');
+
+    const now = Date.now();
+    codexDb
+      .prepare(
+        `INSERT INTO threads (id, rollout_path, updated_at_ms, created_at_ms, cwd, title, archived)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run('race-thread', rolloutPath, now - 5000, now - 10000, '/repo/race', 'Initial');
+
+    const emitted = [];
+    const watcher = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'mac',
+      hostOs: 'darwin',
+      onEvent: (ev) => emitted.push(ev),
+    });
+
+    // Establish initial watermark
+    watcher.pollOnce();
+
+    // Simulate codex-notify-wrapper marking the session completed at `now`
+    const completedRes = store.ingestEvent({
+      tool: 'codex',
+      host: 'mac',
+      hostOs: 'darwin',
+      sessionId: 'race-thread',
+      event: 'turn-ended',
+      title: 'Race Task',
+      timestamp: now,
+    });
+    assert.equal(completedRes.session.status, 'completed');
+    assert.equal(completedRes.session.unread, true);
+
+    // Ensure rollout mtime is within grace window (completedAt + 2000ms)
+    const withinGrace = new Date(now + 500);
+    fs.utimesSync(rolloutPath, withinGrace, withinGrace);
+
+    // Codex SQLite flushes updated_at_ms slightly after turn-ended
+    codexDb
+      .prepare('UPDATE threads SET updated_at_ms = ?, title = ? WHERE id = ?')
+      .run(now + 500, 'Race Task Updated Title', 'race-thread');
+
+    watcher.pollOnce();
+
+    const afterPoll = store.getSession(completedRes.session.id);
+    assert.equal(afterPoll.status, 'completed');
+    assert.equal(afterPoll.unread, true);
+    assert.equal(afterPoll.title, 'Race Task Updated Title');
+
+    // If a genuinely new turn starts significantly later (> completedAt + 2000ms), allow running
+    const futureNow = Date.now() + 5000;
+    const futureDate = new Date(futureNow);
+    fs.utimesSync(rolloutPath, futureDate, futureDate);
+    codexDb
+      .prepare('UPDATE threads SET updated_at_ms = ? WHERE id = ?')
+      .run(futureNow, 'race-thread');
+
+    watcher.pollOnce();
+    const afterNewTurn = store.getSession(completedRes.session.id);
+    assert.equal(afterNewTurn.status, 'running');
+    assert.equal(afterNewTurn.unread, false);
+
+    codexDb.close();
+  });
+});
+
+describe('watchers: macos-notify', () => {
+  it('gracefully returns missing or disabled on non-darwin platforms', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const winWatcher = createMacosNotifyWatcher({
+      store,
+      dbPath: path.join(dir, 'db'),
+      platform: 'win32',
+    });
+    assert.equal(winWatcher.pollOnce().reason, 'not_darwin');
+    assert.equal(winWatcher.getStatus().status, 'disabled');
+
+    const missingWatcher = createMacosNotifyWatcher({
+      store,
+      dbPath: path.join(dir, 'missing-db'),
+      platform: 'darwin',
+    });
+    assert.equal(missingWatcher.pollOnce().reason, 'missing');
+    assert.equal(missingWatcher.getStatus().status, 'missing');
+  });
+
+  it('degrades gracefully to permission_denied when usernoted db cannot be opened', () => {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      // Root ignores chmod 0o000; skip file-perm check under root
+      return;
+    }
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const lockedDbPath = path.join(dir, 'locked-db');
+    const db = createMockUsernotedDb(lockedDbPath);
+    db.close();
+    fs.chmodSync(lockedDbPath, 0o000);
+    cleanups.push(() => {
+      try {
+        fs.chmodSync(lockedDbPath, 0o600);
+      } catch {
+        // ignore
+      }
+    });
+
+    const watcher = createMacosNotifyWatcher({
+      store,
+      dbPath: lockedDbPath,
+      platform: 'darwin',
+      host: 'mac',
+    });
+
+    const res = watcher.pollOnce();
+    assert.equal(res.polled, false);
+    assert.equal(res.reason, 'permission_denied');
+    assert.equal(watcher.getStatus().status, 'permission_denied');
+    assert.match(watcher.getStatus().error, /Full Disk Access/i);
+
+    // Subsequent polls short-circuit cleanly without crashing
+    const res2 = watcher.pollOnce();
+    assert.equal(res2.reason, 'permission_denied');
+  });
+
+  it('filters ChatGPT notifications and deduplicates by rec_id watermark', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const notifyDbPath = path.join(dir, 'usernoted-db');
+    const db = createMockUsernotedDb(notifyDbPath);
+    db.prepare('INSERT INTO app (app_id, identifier) VALUES (?, ?)').run(1, 'com.openai.chat');
+    db.prepare('INSERT INTO app (app_id, identifier) VALUES (?, ?)').run(2, 'com.apple.mail');
+
+    // Seed an existing notification prior to startup
+    db.prepare(
+      'INSERT INTO record (rec_id, app_id, data, delivered_date) VALUES (?, ?, ?, ?)',
+    ).run(
+      10,
+      1,
+      Buffer.from(JSON.stringify({ req: { titl: 'Old Chat', body: 'Historical' } })),
+      1765000000,
+    );
+
+    const emitted = [];
+    const watcher = createMacosNotifyWatcher({
+      store,
+      dbPath: notifyDbPath,
+      platform: 'darwin',
+      host: 'mac',
+      hostOs: 'darwin',
+      onEvent: (ev) => emitted.push(ev),
+    });
+
+    // Initial poll records rec_id=10 watermark and does not replay history
+    const initRes = watcher.pollOnce();
+    assert.equal(initRes.polled, true);
+    assert.equal(initRes.initial, true);
+    assert.equal(initRes.lastRecId, 10);
+    assert.equal(store.listSessions().length, 0);
+
+    // Insert non-ChatGPT notification (should be ignored) and ChatGPT notification (should ingest)
+    db.prepare(
+      'INSERT INTO record (rec_id, app_id, data, delivered_date) VALUES (?, ?, ?, ?)',
+    ).run(
+      11,
+      2,
+      Buffer.from(JSON.stringify({ req: { titl: 'Mail', body: 'Hello' } })),
+      1765000005,
+    );
+    db.prepare(
+      'INSERT INTO record (rec_id, app_id, data, delivered_date) VALUES (?, ?, ?, ?)',
+    ).run(
+      12,
+      1,
+      Buffer.from(JSON.stringify({ req: { titl: 'ChatGPT', subt: 'Deep Research', body: 'Analysis ready' } })),
+      1765000010,
+    );
+
+    const poll1 = watcher.pollOnce();
+    assert.equal(poll1.polled, true);
+    assert.equal(poll1.ingested, 1);
+    assert.equal(poll1.lastRecId, 12);
+    assert.equal(emitted.length, 1);
+
+    const sessions = store.listSessions();
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].tool, 'chatgpt');
+    assert.equal(sessions[0].status, 'completed');
+    assert.equal(sessions[0].unread, true);
+    assert.match(sessions[0].summary, /Deep Research/);
+
+    // Re-polling with no new rec_id produces 0 ingested
+    const poll2 = watcher.pollOnce();
+    assert.equal(poll2.ingested, 0);
+    assert.equal(emitted.length, 1);
+
+    // Also test decodeNotificationData fallback
+    const decoded = decodeNotificationData(Buffer.from('bplist00\x00ChatGPT\x00\x00Task finished'), {
+      platform: 'linux',
+    });
+    assert.ok(decoded);
+
+    db.close();
+  });
+
+  it('converts Apple CoreData epoch delivered_date (e.g. 786680000) to Unix ms >= 1700000000000', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const notifyDbPath = path.join(dir, 'usernoted-coredata-db');
+    const db = createMockUsernotedDb(notifyDbPath);
+    db.prepare('INSERT INTO app (app_id, identifier) VALUES (?, ?)').run(1, 'com.openai.chat');
+
+    const coreDataSeconds = 786680000;
+    const expectedUnixMs = (coreDataSeconds + 978307200) * 1000;
+    db.prepare(
+      'INSERT INTO record (rec_id, app_id, data, delivered_date) VALUES (?, ?, ?, ?)',
+    ).run(
+      1,
+      1,
+      Buffer.from(JSON.stringify({ req: { titl: 'ChatGPT', body: 'CoreData epoch check' } })),
+      coreDataSeconds,
+    );
+
+    const watcher = createMacosNotifyWatcher({
+      store,
+      dbPath: notifyDbPath,
+      platform: 'darwin',
+      host: 'mac',
+      hostOs: 'darwin',
+      replayExisting: true,
+    });
+
+    const res = watcher.pollOnce();
+    assert.equal(res.polled, true);
+    assert.equal(res.ingested, 1);
+
+    const sessions = store.listSessions();
+    assert.equal(sessions.length, 1);
+    assert.ok(
+      sessions[0].updatedAt >= 1700000000000,
+      `expected CoreData timestamp converted to >= 1700000000000, got ${sessions[0].updatedAt}`,
+    );
+    assert.equal(sessions[0].updatedAt, expectedUnixMs);
+
+    db.close();
+  });
+});
+
+describe('notifier-hook: remote notifier placeholders and custom registration', () => {
+  it('registers built-in placeholders and skips disabled channels', async () => {
+    const names = listNotifiers();
+    assert.ok(names.includes('ntfy'));
+    assert.ok(names.includes('bark'));
+    assert.ok(names.includes('webhook'));
+
+    const results = await dispatchRemoteNotification(
+      { title: 'Done', body: 'Finished', status: 'completed' },
+      {
+        muted: false,
+        remoteNotifiers: {
+          ntfy: { enabled: false, url: 'https://ntfy.sh' },
+          bark: { enabled: false, url: 'https://api.day.app' },
+          webhook: { enabled: false, url: 'https://example.com/hook' },
+        },
+      },
+    );
+    assert.equal(results.length, 3);
+    assert.ok(results.every((r) => r.ok && r.result.skipped === true));
+  });
+
+  it('supports custom notifier registration, mute suppression, error isolation, and webhook dispatch', async () => {
+    const customCalls = [];
+    registerNotifier('custom-ok', async (payload) => {
+      customCalls.push(payload.title);
+      return { delivered: true };
+    });
+    registerNotifier('custom-fail', async () => {
+      throw new Error('simulated failure');
+    });
+
+    // Muted suppresses all notifiers
+    const mutedRes = await dispatchRemoteNotification(
+      { title: 'Muted Event' },
+      { muted: true },
+    );
+    assert.deepEqual(mutedRes, []);
+    assert.equal(customCalls.length, 0);
+
+    // Local mock webhook server
+    let receivedWebhook = null;
+    const hookServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        receivedWebhook = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((resolve) => hookServer.listen(0, '127.0.0.1', resolve));
+    const port = hookServer.address().port;
+    cleanups.push(() => new Promise((resolve) => hookServer.close(resolve)));
+
+    const res = await dispatchRemoteNotification(
+      { title: 'Claude · 任务已完成', body: 'Tests passed', status: 'completed' },
+      {
+        muted: false,
+        remoteNotifiers: {
+          webhook: { enabled: true, url: `http://127.0.0.1:${port}/notify` },
+        },
+      },
+    );
+
+    assert.equal(customCalls.length, 1);
+    const failEntry = res.find((r) => r.name === 'custom-fail');
+    assert.equal(failEntry.ok, false);
+    assert.match(failEntry.error, /simulated failure/);
+
+    const webhookEntry = res.find((r) => r.name === 'webhook');
+    assert.equal(webhookEntry.ok, true);
+    assert.equal(webhookEntry.result.ok, true);
+    assert.equal(receivedWebhook.title, 'Claude · 任务已完成');
+
+    assert.equal(unregisterNotifier('custom-ok'), true);
+    assert.equal(unregisterNotifier('custom-fail'), true);
+  });
+});

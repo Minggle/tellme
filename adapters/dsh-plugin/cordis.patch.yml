@@ -1,0 +1,10 @@
+# TellMe Cordis plugin profile patch layer for DeepSeek Harness (DSH).
+# Place/merge into ~/.dsh/profiles/desktop/cordis.patch.yml (or install via pnpm/npm link).
+- insert:
+    - id: tellme-dsh
+      name: '@tellme/dsh-plugin'
+      config:
+        hubUrl: 'http://127.0.0.1:3789'
+        token: ''
+        timeoutMs: 1500
+        includeSubagents: false

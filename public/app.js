@@ -1,0 +1,1367 @@
+import { generateQrSvg } from '/qrcode.js';
+
+const STORAGE_KEYS = {
+  TOKEN: 'tellme_token',
+  VIEW: 'tellme_view',
+  HOST: 'tellme_host',
+  MUTED: 'tellme_muted',
+  NOTICE_DISMISSED: 'tellme_http_notice_dismissed',
+};
+
+const CANONICAL_TOOLS = [
+  'claude',
+  'antigravity',
+  'agy',
+  'codex',
+  'deepseek_harness',
+  'chatgpt',
+];
+
+const TOOL_META = {
+  claude: { label: 'Claude Code', shortLabel: 'Claude' },
+  antigravity: { label: 'Antigravity', shortLabel: 'Antigravity' },
+  agy: { label: 'agy CLI', shortLabel: 'agy' },
+  codex: { label: 'Codex', shortLabel: 'Codex' },
+  deepseek_harness: { label: 'DeepSeek Harness', shortLabel: 'DSH' },
+  chatgpt: { label: 'ChatGPT', shortLabel: 'ChatGPT' },
+};
+
+const VISUAL_STATES = {
+  waiting_input: { priority: 1, key: 'waiting_input', color: '#F59E0B', label: '等待确认' },
+  completed_unread: { priority: 2, key: 'completed_unread', color: '#10B981', label: '已完成·未读' },
+  error_unread: { priority: 3, key: 'error_unread', color: '#EF4444', label: '异常·未读' },
+  running: { priority: 4, key: 'running', color: '#3B82F6', label: '进行中' },
+  read_idle: { priority: 5, key: 'read_idle', color: '#64748B', label: '已读/空闲' },
+};
+
+// ============================================================
+// Protocol & Sorting Helpers (aligned with SPEC.md §3.2)
+// ============================================================
+
+function parseOptionalTimestamp(val) {
+  if (val == null || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : null;
+}
+
+function normalizeSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const tool = TOOL_META[raw.tool] ? raw.tool : 'claude';
+  const status = raw.status || 'idle';
+  return {
+    id: String(raw.id || ''),
+    rawSessionId: String(raw.rawSessionId ?? raw.raw_session_id ?? ''),
+    host: String(raw.host || 'local'),
+    hostOs: String(raw.hostOs ?? raw.host_os ?? 'unknown'),
+    tool,
+    title: String(raw.title || TOOL_META[tool]?.label || tool),
+    summary: String(raw.summary || ''),
+    cwd: String(raw.cwd || ''),
+    status,
+    unread: Boolean(raw.unread),
+    startedAt: parseOptionalTimestamp(raw.startedAt ?? raw.started_at),
+    completedAt: parseOptionalTimestamp(raw.completedAt ?? raw.completed_at),
+    updatedAt: parseOptionalTimestamp(raw.updatedAt ?? raw.updated_at) ?? Date.now(),
+    lastEventType: String(raw.lastEventType ?? raw.last_event_type ?? ''),
+  };
+}
+
+function getSessionPriority(session) {
+  if (session.status === 'waiting_input') return 1;
+  if (session.status === 'completed' && Boolean(session.unread)) return 2;
+  if (session.status === 'error' && Boolean(session.unread)) return 3;
+  if (session.status === 'running') return 4;
+  return 5;
+}
+
+function getVisualState(session) {
+  const p = getSessionPriority(session);
+  if (p === 1) return VISUAL_STATES.waiting_input;
+  if (p === 2) return VISUAL_STATES.completed_unread;
+  if (p === 3) return VISUAL_STATES.error_unread;
+  if (p === 4) return VISUAL_STATES.running;
+  return VISUAL_STATES.read_idle;
+}
+
+function compareSessions(a, b) {
+  const pa = getSessionPriority(a);
+  const pb = getSessionPriority(b);
+  if (pa !== pb) return pa - pb;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+  return String(a.id).localeCompare(String(b.id));
+}
+
+function sortSessionsFlat(sessions) {
+  return [...sessions].sort(compareSessions);
+}
+
+function computeCounts(sessions) {
+  const counts = {
+    waiting_input: 0,
+    completed_unread: 0,
+    error_unread: 0,
+    running: 0,
+    read_idle: 0,
+    unreadTotal: 0,
+    total: sessions.length,
+  };
+  for (const s of sessions) {
+    const vs = getVisualState(s);
+    counts[vs.key] += 1;
+    if (Boolean(s.unread)) {
+      counts.unreadTotal += 1;
+    }
+  }
+  return counts;
+}
+
+function groupSessionsByTool(sessions) {
+  const byTool = new Map();
+  for (const s of sessions) {
+    if (!byTool.has(s.tool)) byTool.set(s.tool, []);
+    byTool.get(s.tool).push(s);
+  }
+
+  const groups = [];
+  for (const [tool, list] of byTool.entries()) {
+    const items = sortSessionsFlat(list);
+    const counts = computeCounts(items);
+    const minPriority = Math.min(...items.map(getSessionPriority));
+    const latestUpdatedAt = Math.max(...items.map((s) => s.updatedAt || 0));
+    groups.push({
+      tool,
+      meta: TOOL_META[tool] || { label: tool, shortLabel: tool },
+      items,
+      counts,
+      minPriority,
+      latestUpdatedAt,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.minPriority !== b.minPriority) return a.minPriority - b.minPriority;
+    if (b.latestUpdatedAt !== a.latestUpdatedAt) return b.latestUpdatedAt - a.latestUpdatedAt;
+    const ia = CANONICAL_TOOLS.indexOf(a.tool);
+    const ib = CANONICAL_TOOLS.indexOf(b.tool);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  return groups;
+}
+
+// ============================================================
+// Formatting & Utilities
+// ============================================================
+
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (ch) => (
+    {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    }[ch]
+  ));
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  if (hrs > 0) return `${hrs}:${pad(mins)}:${pad(secs)}`;
+  return `${pad(mins)}:${pad(secs)}`;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 10) return '刚刚';
+  if (diffSec < 60) return `${diffSec}秒前`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}小时前`;
+  const days = Math.floor(hrs / 24);
+  return `${days}天前`;
+}
+
+function formatHostOsTag(osName) {
+  if (osName === 'darwin') return 'Mac';
+  if (osName === 'win32') return 'Win';
+  if (osName === 'linux') return 'Linux';
+  return '';
+}
+
+function basename(p) {
+  if (!p) return '';
+  const cleaned = String(p).replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function safeStorageGet(key, fallback = '') {
+  try {
+    const val = window.localStorage.getItem(key);
+    return val === null ? fallback : val;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeStorageSet(key, val) {
+  try {
+    if (val === null || val === undefined || val === '') {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, String(val));
+    }
+  } catch {
+    // Ignore storage quota/private mode errors
+  }
+}
+
+// ============================================================
+// Application State
+// ============================================================
+
+const params = new URLSearchParams(window.location.search);
+const urlMode = params.get('mode') || '';
+const urlToken = params.get('token');
+
+if (urlToken) {
+  safeStorageSet(STORAGE_KEYS.TOKEN, urlToken.trim());
+  params.delete('token');
+  const nextQuery = params.toString();
+  const cleanUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash || ''}`;
+  try {
+    window.history.replaceState({}, '', cleanUrl);
+  } catch {
+    // Ignore history error
+  }
+}
+
+const isMenubarMode = urlMode === 'menubar';
+if (isMenubarMode) {
+  document.body.classList.add('mode-menubar');
+}
+
+const state = {
+  token: safeStorageGet(STORAGE_KEYS.TOKEN, ''),
+  view: safeStorageGet(STORAGE_KEYS.VIEW, 'grouped') === 'flat' ? 'flat' : 'grouped',
+  selectedHost: safeStorageGet(STORAGE_KEYS.HOST, 'all'),
+  muted: safeStorageGet(STORAGE_KEYS.MUTED, 'false') === 'true',
+  sessionsMap: new Map(),
+  hosts: [],
+  connState: 'connecting', // 'connecting' | 'connected' | 'disconnected'
+  hasSnapshot: false,
+  wantWakeLock: false,
+  wakeLockSentinel: null,
+  qrInfo: null,
+  qrChannel: 'lan',
+  qrTsKind: 'tailscale',
+  authBlocked: false,
+};
+
+// ============================================================
+// DOM References
+// ============================================================
+
+const els = {
+  connPill: document.getElementById('conn-pill'),
+  connLabel: document.getElementById('conn-label'),
+  countWaiting: document.getElementById('count-waiting'),
+  countCompleted: document.getElementById('count-completed'),
+  countError: document.getElementById('count-error'),
+  countRunning: document.getElementById('count-running'),
+  viewGroupedBtn: document.getElementById('view-grouped-btn'),
+  viewFlatBtn: document.getElementById('view-flat-btn'),
+  hostFilterSelect: document.getElementById('host-filter-select'),
+  readAllBtn: document.getElementById('read-all-btn'),
+  muteBtn: document.getElementById('mute-btn'),
+  muteIco: document.getElementById('mute-ico'),
+  muteLabel: document.getElementById('mute-label'),
+  wakelockBtn: document.getElementById('wakelock-btn'),
+  wakelockLabel: document.getElementById('wakelock-label'),
+  qrBtn: document.getElementById('qr-btn'),
+  tokenBtn: document.getElementById('token-btn'),
+  dockReadAllBtn: document.getElementById('dock-read-all-btn'),
+  dockMuteBtn: document.getElementById('dock-mute-btn'),
+  dockMuteIco: document.getElementById('dock-mute-ico'),
+  dockMuteTxt: document.getElementById('dock-mute-txt'),
+  dockWakelockBtn: document.getElementById('dock-wakelock-btn'),
+  dockWakelockTxt: document.getElementById('dock-wakelock-txt'),
+  dockQrBtn: document.getElementById('dock-qr-btn'),
+  capabilityNotice: document.getElementById('capability-notice'),
+  capabilityNoticeText: document.getElementById('capability-notice-text'),
+  capabilityNoticeClose: document.getElementById('capability-notice-close'),
+  sessionsRoot: document.getElementById('sessions-root'),
+  qrModal: document.getElementById('qr-modal'),
+  qrCloseBtn: document.getElementById('qr-close-btn'),
+  qrTabLan: document.getElementById('qr-tab-lan'),
+  qrTabTailscale: document.getElementById('qr-tab-tailscale'),
+  qrTsSubtabs: document.getElementById('qr-ts-subtabs'),
+  qrSvgContainer: document.getElementById('qr-svg-container'),
+  qrUrlText: document.getElementById('qr-url-text'),
+  qrCopyBtn: document.getElementById('qr-copy-btn'),
+  qrHint: document.getElementById('qr-hint'),
+  tokenModal: document.getElementById('token-modal'),
+  tokenCloseBtn: document.getElementById('token-close-btn'),
+  tokenForm: document.getElementById('token-form'),
+  tokenInput: document.getElementById('token-input'),
+  tokenClearBtn: document.getElementById('token-clear-btn'),
+  toastContainer: document.getElementById('toast-container'),
+};
+
+// ============================================================
+// Toast Notifications
+// ============================================================
+
+function showToast(message, tone = 'info', durationMs = 3200) {
+  const item = document.createElement('div');
+  item.className = 'toast';
+  item.dataset.tone = tone;
+  item.textContent = message;
+  els.toastContainer.appendChild(item);
+  window.setTimeout(() => {
+    item.remove();
+  }, durationMs);
+}
+
+// ============================================================
+// Web Audio Synthesizer & Vibration
+// ============================================================
+
+let audioCtx = null;
+
+function ensureAudioContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!audioCtx) {
+    try {
+      audioCtx = new Ctx();
+    } catch {
+      return null;
+    }
+  }
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
+  return audioCtx;
+}
+
+// Unlock AudioContext on first user interaction
+['pointerdown', 'keydown'].forEach((evtName) => {
+  window.addEventListener(evtName, () => {
+    ensureAudioContext();
+  }, { once: true, passive: true });
+});
+
+function playTonePair(freq1, freq2, wave = 'sine') {
+  const ctx = ensureAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+
+  try {
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: freq1, start: now, dur: 0.14 },
+      { freq: freq2, start: now + 0.13, dur: 0.22 },
+    ];
+    for (const note of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = wave;
+      osc.frequency.setValueAtTime(note.freq, note.start);
+      gain.gain.setValueAtTime(0.0001, note.start);
+      gain.gain.exponentialRampToValueAtTime(0.14, note.start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, note.start + note.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(note.start);
+      osc.stop(note.start + note.dur + 0.02);
+    }
+  } catch {
+    // Ignore audio synthesis failures
+  }
+}
+
+function triggerFeedbackForSession(session) {
+  if (state.muted) return;
+
+  if (session.status === 'waiting_input') {
+    playTonePair(587.33, 880.0, 'triangle'); // D5 -> A5 attention chime
+  } else if (session.status === 'error') {
+    playTonePair(440.0, 349.23, 'triangle'); // A4 -> F4 alert tone
+  } else if (session.status === 'completed') {
+    playTonePair(659.25, 987.77, 'sine'); // E5 -> B5 completion chime
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      if (session.status === 'waiting_input' || session.status === 'error') {
+        navigator.vibrate([120, 60, 180]);
+      } else {
+        navigator.vibrate([90, 40, 90]);
+      }
+    } catch {
+      // Ignore vibration errors
+    }
+  }
+}
+
+// ============================================================
+// Wake Lock & HTTP Context Capability Detection
+// ============================================================
+
+const isWakeLockCapable = (
+  typeof navigator !== 'undefined' &&
+  'wakeLock' in navigator &&
+  Boolean(navigator.wakeLock) &&
+  typeof navigator.wakeLock.request === 'function' &&
+  window.isSecureContext
+);
+
+function updateWakeLockUI() {
+  const active = Boolean(state.wakeLockSentinel);
+  const label = !isWakeLockCapable ? '常亮受限' : (active ? '常亮开' : '常亮关');
+  const dockTxt = !isWakeLockCapable ? '受限' : (active ? '常亮开' : '常亮');
+
+  if (els.wakelockBtn) {
+    els.wakelockBtn.setAttribute('aria-pressed', String(active));
+    els.wakelockBtn.classList.toggle('is-unsupported', !isWakeLockCapable);
+  }
+  if (els.wakelockLabel) {
+    els.wakelockLabel.textContent = label;
+  }
+  if (els.dockWakelockBtn) {
+    els.dockWakelockBtn.setAttribute('aria-pressed', String(active));
+    els.dockWakelockBtn.classList.toggle('is-unsupported', !isWakeLockCapable);
+  }
+  if (els.dockWakelockTxt) {
+    els.dockWakelockTxt.textContent = dockTxt;
+  }
+}
+
+function showCapabilityNoticeIfNeeded() {
+  if (isMenubarMode) return;
+  if (isWakeLockCapable) return;
+  if (safeStorageGet(STORAGE_KEYS.NOTICE_DISMISSED, '') === '1') return;
+
+  els.capabilityNoticeText.textContent =
+    'HTTP 模式下浏览器限制屏幕常亮（Wake Lock）与离线 PWA 缓存，实时监控与提示音仍正常工作。';
+  els.capabilityNotice.classList.remove('hidden');
+}
+
+async function acquireWakeLock() {
+  if (!isWakeLockCapable) return false;
+  try {
+    const sentinel = await navigator.wakeLock.request('screen');
+    state.wakeLockSentinel = sentinel;
+    sentinel.addEventListener('release', () => {
+      if (state.wakeLockSentinel === sentinel) {
+        state.wakeLockSentinel = null;
+        updateWakeLockUI();
+      }
+    });
+    updateWakeLockUI();
+    return true;
+  } catch {
+    state.wakeLockSentinel = null;
+    updateWakeLockUI();
+    return false;
+  }
+}
+
+async function releaseWakeLock() {
+  state.wantWakeLock = false;
+  if (state.wakeLockSentinel) {
+    try {
+      await state.wakeLockSentinel.release();
+    } catch {
+      // Ignore release errors
+    }
+    state.wakeLockSentinel = null;
+  }
+  updateWakeLockUI();
+}
+
+async function toggleWakeLock() {
+  if (!isWakeLockCapable) {
+    showToast('HTTP 模式下浏览器限制屏幕常亮，实时监控与提示音仍正常', 'warn', 4000);
+    return;
+  }
+  if (state.wakeLockSentinel || state.wantWakeLock) {
+    await releaseWakeLock();
+    showToast('已关闭屏幕常亮', 'info', 2000);
+  } else {
+    state.wantWakeLock = true;
+    const ok = await acquireWakeLock();
+    if (ok) {
+      showToast('已开启屏幕常亮（Wake Lock）', 'success', 2200);
+    } else {
+      state.wantWakeLock = false;
+      showToast('未能获取屏幕常亮锁，请确认页面处于前台', 'warn', 3200);
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.wantWakeLock && !state.wakeLockSentinel) {
+    acquireWakeLock();
+  }
+});
+
+// ============================================================
+// API Client
+// ============================================================
+
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.token) {
+    headers.set('Authorization', `Bearer ${state.token}`);
+    headers.set('X-TellMe-Token', state.token);
+  }
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+  });
+
+  if (res.status === 401) {
+    state.authBlocked = true;
+    openTokenModal(true);
+    throw new Error('unauthorized');
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
+// ============================================================
+// SSE Connection & Reconnect
+// ============================================================
+
+let eventSource = null;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+
+function setConnectionState(nextState) {
+  state.connState = nextState;
+  els.connPill.dataset.state = nextState;
+  if (nextState === 'connected') {
+    els.connLabel.textContent = '实时已连接';
+  } else if (nextState === 'connecting') {
+    els.connLabel.textContent = '连接中…';
+  } else {
+    els.connLabel.textContent = '已断开 · 重连中';
+  }
+}
+
+function applySnapshotPayload(payload) {
+  state.hasSnapshot = true;
+  state.authBlocked = false;
+  state.sessionsMap.clear();
+  if (Array.isArray(payload.sessions)) {
+    for (const raw of payload.sessions) {
+      const s = normalizeSession(raw);
+      if (s && s.id) state.sessionsMap.set(s.id, s);
+    }
+  }
+  if (Array.isArray(payload.hosts)) {
+    state.hosts = payload.hosts;
+  }
+  if (typeof payload.muted === 'boolean') {
+    state.muted = payload.muted;
+    safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+  }
+  renderAll();
+}
+
+function connectSSE() {
+  if (reconnectTimer) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+
+  setConnectionState('connecting');
+
+  const query = new URLSearchParams({ client: 'web' });
+  if (state.token) {
+    query.set('token', state.token);
+  }
+  const url = `/api/stream?${query.toString()}`;
+  const es = new EventSource(url);
+  eventSource = es;
+
+  es.onopen = () => {
+    reconnectAttempt = 0;
+    setConnectionState('connected');
+  };
+
+  es.addEventListener('snapshot', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      reconnectAttempt = 0;
+      setConnectionState('connected');
+      applySnapshotPayload(payload);
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  es.addEventListener('session_upsert', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const s = normalizeSession(payload.session);
+      if (s && s.id) {
+        state.sessionsMap.set(s.id, s);
+      }
+      if (Array.isArray(payload.hosts)) {
+        state.hosts = payload.hosts;
+      }
+      if (typeof payload.muted === 'boolean') {
+        state.muted = payload.muted;
+        safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+      }
+      renderAll();
+      if (payload.shouldNotify && s) {
+        triggerFeedbackForSession(s);
+      }
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  es.addEventListener('state_change', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      applySnapshotPayload(payload);
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  es.addEventListener('mute_change', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      if (typeof payload.muted === 'boolean') {
+        state.muted = payload.muted;
+        safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+        renderControls();
+      }
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  es.onerror = async () => {
+    if (eventSource !== es) return;
+    es.close();
+    eventSource = null;
+    setConnectionState('disconnected');
+
+    // Probe /api/sessions to distinguish 401 unauthorized vs transient network drop
+    try {
+      await apiFetch('/api/sessions');
+    } catch (err) {
+      if (err && err.message === 'unauthorized') {
+        return; // Token modal already opened; wait for user token submission
+      }
+    }
+
+    const delay = Math.min(10000, 1000 * Math.pow(2, reconnectAttempt));
+    reconnectAttempt += 1;
+    reconnectTimer = window.setTimeout(() => {
+      connectSSE();
+    }, delay);
+  };
+}
+
+// ============================================================
+// Rendering
+// ============================================================
+
+function getAllSessions() {
+  return Array.from(state.sessionsMap.values());
+}
+
+function getDerivedHosts(allSessions) {
+  if (Array.isArray(state.hosts) && state.hosts.length > 0) {
+    return state.hosts;
+  }
+  const map = new Map();
+  for (const s of allSessions) {
+    const existing = map.get(s.host);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      map.set(s.host, { host: s.host, os: s.hostOs, count: 1 });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function getFilteredSessions(allSessions) {
+  if (state.selectedHost === 'all') return allSessions;
+  return allSessions.filter((s) => s.host === state.selectedHost);
+}
+
+function renderHostFilter(allSessions) {
+  const hosts = getDerivedHosts(allSessions);
+  const validHostNames = new Set(hosts.map((h) => h.host));
+
+  if (state.selectedHost !== 'all' && validHostNames.size > 0 && !validHostNames.has(state.selectedHost)) {
+    state.selectedHost = 'all';
+    safeStorageSet(STORAGE_KEYS.HOST, 'all');
+  }
+
+  const prevValue = state.selectedHost;
+  const optionsHtml = [
+    `<option value="all">全部主机 (${allSessions.length})</option>`,
+    ...hosts.map((h) => {
+      const osTag = formatHostOsTag(h.os);
+      const label = osTag ? `${h.host} (${osTag}) · ${h.count}` : `${h.host} · ${h.count}`;
+      return `<option value="${escapeHtml(h.host)}">${escapeHtml(label)}</option>`;
+    }),
+  ].join('');
+
+  els.hostFilterSelect.innerHTML = optionsHtml;
+  els.hostFilterSelect.value = validHostNames.has(prevValue) || prevValue === 'all' ? prevValue : 'all';
+}
+
+function renderSummaryCounts(sessions) {
+  const counts = computeCounts(sessions);
+
+  const updateChip = (el, val) => {
+    const numEl = el.querySelector('.num');
+    if (numEl) numEl.textContent = String(val);
+    el.classList.toggle('has-items', val > 0);
+  };
+
+  updateChip(els.countWaiting, counts.waiting_input);
+  updateChip(els.countCompleted, counts.completed_unread);
+  updateChip(els.countError, counts.error_unread);
+  updateChip(els.countRunning, counts.running);
+
+  // Update browser tab title badge when unread/waiting exist
+  const alertTotal = counts.waiting_input + counts.completed_unread + counts.error_unread;
+  document.title = alertTotal > 0 ? `(${alertTotal}) TellMe — AI 会话监控中心` : 'TellMe — AI 会话监控中心';
+}
+
+function renderControls() {
+  els.viewGroupedBtn.classList.toggle('active', state.view === 'grouped');
+  els.viewFlatBtn.classList.toggle('active', state.view === 'flat');
+
+  const muted = Boolean(state.muted);
+  els.muteBtn.setAttribute('aria-pressed', String(muted));
+  els.muteBtn.classList.toggle('is-muted', muted);
+  els.muteIco.textContent = muted ? '🔇' : '🔔';
+  els.muteLabel.textContent = muted ? '已静音' : '声音开';
+
+  if (els.dockMuteBtn) {
+    els.dockMuteBtn.setAttribute('aria-pressed', String(muted));
+    els.dockMuteBtn.classList.toggle('is-muted', muted);
+    els.dockMuteIco.textContent = muted ? '🔇' : '🔔';
+    els.dockMuteTxt.textContent = muted ? '已静音' : '声音';
+  }
+
+  updateWakeLockUI();
+}
+
+function renderSessionCardHtml(session, showToolTag) {
+  const vs = getVisualState(session);
+  const toolMeta = TOOL_META[session.tool] || { label: session.tool, shortLabel: session.tool };
+  const osTag = formatHostOsTag(session.hostOs);
+  const hostLabel = osTag ? `${session.host} · ${osTag}` : session.host;
+  const cwdShort = basename(session.cwd);
+  const summaryText = session.summary || (cwdShort ? `工作目录：${session.cwd}` : '');
+  const isRunning = session.status === 'running';
+  const startTs = session.startedAt || session.updatedAt;
+  const elapsedText = isRunning ? formatDuration(Date.now() - startTs) : '';
+  const relTime = formatRelativeTime(session.updatedAt);
+
+  return `
+    <article
+      class="session-card"
+      data-session-id="${escapeHtml(session.id)}"
+      data-visual="${vs.key}"
+      tabindex="0"
+      role="button"
+      aria-label="${escapeHtml(session.title)} - ${vs.label}"
+    >
+      <div class="session-top">
+        <div class="session-title-row">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span class="session-title" title="${escapeHtml(session.title)}">${escapeHtml(session.title)}</span>
+        </div>
+        <div class="session-right-meta">
+          ${isRunning ? `<span class="elapsed-badge" data-elapsed-start="${startTs}">${elapsedText}</span>` : ''}
+          <span class="state-tag">${vs.label}</span>
+        </div>
+      </div>
+      ${summaryText ? `<div class="session-summary">${escapeHtml(summaryText)}</div>` : ''}
+      <div class="session-bottom">
+        <div class="session-meta-tags">
+          ${showToolTag ? `<span class="meta-pill tool-pill">${escapeHtml(toolMeta.shortLabel)}</span>` : ''}
+          <span class="meta-pill" title="${escapeHtml(session.host)}">${escapeHtml(hostLabel)}</span>
+          ${cwdShort ? `<span class="meta-pill" title="${escapeHtml(session.cwd)}">${escapeHtml(cwdShort)}</span>` : ''}
+          <span class="meta-time" data-updated-at="${session.updatedAt}">${relTime}</span>
+        </div>
+        <div class="session-actions">
+          <button
+            type="button"
+            class="focus-btn"
+            data-action="focus"
+            data-session-id="${escapeHtml(session.id)}"
+            title="唤起对应工具窗口并标为已读"
+          >唤起</button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderSessions(filteredSessions) {
+  if (!state.hasSnapshot && filteredSessions.length === 0) {
+    els.sessionsRoot.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-spinner"></div>
+        <p class="empty-title">正在连接 TellMe Hub…</p>
+        <p class="empty-sub">正在等待实时会话快照</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (filteredSessions.length === 0) {
+    const scopeHint = state.selectedHost === 'all'
+      ? '尚未收到 AI 工具会话事件。运行 Claude、Codex、Antigravity、agy、DSH 或 ChatGPT 后将自动出现在这里。'
+      : `主机「${state.selectedHost}」当前暂无会话记录。`;
+    els.sessionsRoot.innerHTML = `
+      <div class="empty-state">
+        <p class="empty-title">暂无会话</p>
+        <p class="empty-sub">${escapeHtml(scopeHint)}</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (state.view === 'flat') {
+    const sorted = sortSessionsFlat(filteredSessions);
+    els.sessionsRoot.innerHTML = `
+      <div class="flat-list">
+        ${sorted.map((s) => renderSessionCardHtml(s, true)).join('')}
+      </div>
+    `;
+    return;
+  }
+
+  const groups = groupSessionsByTool(filteredSessions);
+  const groupsHtml = groups.map((group) => {
+    const unreadBadgeClass = group.counts.waiting_input > 0
+      ? 'has-waiting'
+      : (group.counts.error_unread > 0
+        ? 'has-error'
+        : (group.counts.completed_unread > 0 ? 'has-completed' : ''));
+    const unreadActionable = group.counts.unreadTotal > 0;
+    const badgeLabel = group.counts.unreadTotal > 0
+      ? `${group.counts.unreadTotal} 未读`
+      : `${group.counts.total} 项`;
+
+    return `
+      <section class="tool-group" data-tool="${escapeHtml(group.tool)}">
+        <header class="tool-group-header">
+          <div class="tool-group-title-wrap">
+            <span class="tool-badge">${escapeHtml(group.meta.shortLabel)}</span>
+            <h2 class="tool-name">${escapeHtml(group.meta.label)}</h2>
+          </div>
+          <div class="tool-group-meta">
+            <span class="group-unread-badge ${unreadBadgeClass}">${badgeLabel}</span>
+            <button
+              type="button"
+              class="group-read-all-btn"
+              data-action="group-read-all"
+              data-tool="${escapeHtml(group.tool)}"
+              ${unreadActionable ? '' : 'disabled'}
+              title="将该工具下的会话全部标为已读"
+            >本组已读</button>
+          </div>
+        </header>
+        <div class="tool-group-list">
+          ${group.items.map((s) => renderSessionCardHtml(s, false)).join('')}
+        </div>
+      </section>
+    `;
+  }).join('');
+
+  els.sessionsRoot.innerHTML = `<div class="groups-grid">${groupsHtml}</div>`;
+}
+
+function renderAll() {
+  const allSessions = getAllSessions();
+  renderHostFilter(allSessions);
+  const filtered = getFilteredSessions(allSessions);
+  renderSummaryCounts(filtered);
+  renderControls();
+  renderSessions(filtered);
+}
+
+// ============================================================
+// Live 1s Tick (Elapsed Time & Relative Timestamps)
+// ============================================================
+
+window.setInterval(() => {
+  const now = Date.now();
+  const elapsedNodes = els.sessionsRoot.querySelectorAll('[data-elapsed-start]');
+  for (const el of elapsedNodes) {
+    const start = Number(el.dataset.elapsedStart);
+    if (Number.isFinite(start) && start > 0) {
+      el.textContent = formatDuration(now - start);
+    }
+  }
+  const timeNodes = els.sessionsRoot.querySelectorAll('[data-updated-at]');
+  for (const el of timeNodes) {
+    const ts = Number(el.dataset.updatedAt);
+    if (Number.isFinite(ts) && ts > 0) {
+      el.textContent = formatRelativeTime(ts);
+    }
+  }
+}, 1000);
+
+// ============================================================
+// User Actions
+// ============================================================
+
+async function markSessionRead(sessionId) {
+  const existing = state.sessionsMap.get(sessionId);
+  if (!existing) return;
+
+  if (existing.unread) {
+    existing.unread = false;
+    renderAll();
+  }
+
+  try {
+    const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/read`, {
+      method: 'POST',
+    });
+    if (data && data.session) {
+      const normalized = normalizeSession(data.session);
+      if (normalized) {
+        state.sessionsMap.set(normalized.id, normalized);
+        renderAll();
+      }
+    }
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`标为已读失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function focusSessionWindow(sessionId) {
+  const existing = state.sessionsMap.get(sessionId);
+  if (existing && existing.unread) {
+    existing.unread = false;
+    renderAll();
+  }
+
+  try {
+    const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/focus`, {
+      method: 'POST',
+    });
+    if (data && data.session) {
+      const normalized = normalizeSession(data.session);
+      if (normalized) {
+        state.sessionsMap.set(normalized.id, normalized);
+        renderAll();
+      }
+    }
+    if (data && data.focused === false && data.reason === 'remote_host') {
+      const hostName = data.session?.host || existing?.host || '远端主机';
+      showToast(`该会话位于远端主机（${hostName}），已标为已读（无法跨机唤起本地窗口）`, 'warn', 3600);
+    } else if (data && data.focused) {
+      const toolLabel = TOOL_META[existing?.tool]?.label || '工具';
+      showToast(`已唤起 ${toolLabel} 窗口`, 'success', 2000);
+    } else {
+      showToast('已标为已读（未检测到可激活的本地窗口）', 'info', 2500);
+    }
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`唤起窗口失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function markGroupReadAll(tool) {
+  const hostFilter = state.selectedHost !== 'all' ? state.selectedHost : undefined;
+
+  for (const s of state.sessionsMap.values()) {
+    if (s.tool === tool && (!hostFilter || s.host === hostFilter)) {
+      s.unread = false;
+    }
+  }
+  renderAll();
+
+  try {
+    await apiFetch(`/api/tools/${encodeURIComponent(tool)}/read-all`, {
+      method: 'POST',
+      body: JSON.stringify(hostFilter ? { host: hostFilter } : {}),
+    });
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`本组已读失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function markAllRead() {
+  const hostFilter = state.selectedHost !== 'all' ? state.selectedHost : undefined;
+
+  for (const s of state.sessionsMap.values()) {
+    if (!hostFilter || s.host === hostFilter) {
+      s.unread = false;
+    }
+  }
+  renderAll();
+
+  try {
+    await apiFetch('/api/sessions/read-all', {
+      method: 'POST',
+      body: JSON.stringify(hostFilter ? { host: hostFilter } : {}),
+    });
+    showToast('已全部标为已读', 'success', 1800);
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`全部已读失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function toggleMute() {
+  const nextMuted = !state.muted;
+  state.muted = nextMuted;
+  safeStorageSet(STORAGE_KEYS.MUTED, String(nextMuted));
+  renderControls();
+
+  try {
+    const data = await apiFetch('/api/mute', {
+      method: 'POST',
+      body: JSON.stringify({ muted: nextMuted }),
+    });
+    if (typeof data.muted === 'boolean') {
+      state.muted = data.muted;
+      safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+      renderControls();
+    }
+    showToast(state.muted ? '已开启全局静音' : '已恢复提示音', 'info', 1800);
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`切换静音失败：${err.message}`, 'error');
+    }
+  }
+}
+
+// ============================================================
+// QR Code Modal
+// ============================================================
+
+function getActiveQrUrl() {
+  const info = state.qrInfo;
+  if (!info) return { url: '', reason: '正在获取地址信息…' };
+
+  const qrUrls = info.qrUrls || info.urls || {};
+  if (state.qrChannel === 'lan') {
+    const url = qrUrls.lan || '';
+    return {
+      url,
+      reason: url ? '请确保手机与电脑处于同一局域网 Wi-Fi' : '未检测到可用的局域网 Wi-Fi IP 地址',
+    };
+  }
+
+  // Tailscale channel
+  const hasTsIp = Boolean(qrUrls.tailscale);
+  const hasMagic = Boolean(qrUrls.magicDns);
+  if (state.qrTsKind === 'magicDns' && hasMagic) {
+    return { url: qrUrls.magicDns, reason: '通过 Tailscale MagicDNS 域名跨网络加密访问' };
+  }
+  if (hasTsIp) {
+    return { url: qrUrls.tailscale, reason: '通过 Tailscale 100.x 内网 IP 跨网络加密访问' };
+  }
+  if (hasMagic) {
+    return { url: qrUrls.magicDns, reason: '通过 Tailscale MagicDNS 域名跨网络加密访问' };
+  }
+  return { url: '', reason: '当前主机未检测到运行中的 Tailscale 节点' };
+}
+
+function renderQrModalContent() {
+  const info = state.qrInfo;
+  els.qrTabLan.classList.toggle('active', state.qrChannel === 'lan');
+  els.qrTabLan.setAttribute('aria-selected', String(state.qrChannel === 'lan'));
+  els.qrTabTailscale.classList.toggle('active', state.qrChannel === 'tailscale');
+  els.qrTabTailscale.setAttribute('aria-selected', String(state.qrChannel === 'tailscale'));
+
+  const qrUrls = info?.qrUrls || info?.urls || {};
+  const showTsSubtabs = state.qrChannel === 'tailscale' && Boolean(qrUrls.tailscale) && Boolean(qrUrls.magicDns);
+  els.qrTsSubtabs.classList.toggle('hidden', !showTsSubtabs);
+  if (showTsSubtabs) {
+    for (const btn of els.qrTsSubtabs.querySelectorAll('.qr-subtab')) {
+      btn.classList.toggle('active', btn.dataset.tsKind === state.qrTsKind);
+    }
+  }
+
+  const { url, reason } = getActiveQrUrl();
+  if (url) {
+    try {
+      els.qrSvgContainer.innerHTML = generateQrSvg(url, {
+        ariaLabel: `TellMe 扫码连接 ${url}`,
+      });
+    } catch (err) {
+      els.qrSvgContainer.innerHTML = `<div class="qr-unavailable">二维码生成失败：${escapeHtml(err.message)}</div>`;
+    }
+    els.qrUrlText.textContent = url;
+    els.qrCopyBtn.disabled = false;
+  } else {
+    els.qrSvgContainer.innerHTML = `<div class="qr-unavailable">${escapeHtml(reason)}</div>`;
+    els.qrUrlText.textContent = '不可用';
+    els.qrCopyBtn.disabled = true;
+  }
+
+  if (info?.authRequired && !info?.token && !state.token) {
+    els.qrHint.textContent = `${reason}。提示：当前 Hub 已启用 Token 鉴权，建议先输入 Token 再扫码以便自动免输密码。`;
+  } else {
+    els.qrHint.textContent = reason;
+  }
+}
+
+async function openQrModal() {
+  els.qrModal.classList.remove('hidden');
+  els.qrSvgContainer.innerHTML = '<div class="qr-unavailable">正在生成离线二维码…</div>';
+  els.qrUrlText.textContent = '加载中…';
+
+  try {
+    const info = await apiFetch('/api/info');
+    state.qrInfo = info;
+    const qrUrls = info.qrUrls || info.urls || {};
+    if (!qrUrls.lan && (qrUrls.tailscale || qrUrls.magicDns)) {
+      state.qrChannel = 'tailscale';
+    }
+    renderQrModalContent();
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      els.qrSvgContainer.innerHTML = `<div class="qr-unavailable">获取网络信息失败：${escapeHtml(err.message)}</div>`;
+      els.qrHint.textContent = '';
+    } else {
+      closeQrModal();
+    }
+  }
+}
+
+function closeQrModal() {
+  els.qrModal.classList.add('hidden');
+}
+
+async function copyActiveQrUrl() {
+  const { url } = getActiveQrUrl();
+  if (!url) return;
+
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(url);
+    } else {
+      const textarea = document.createElement('textarea');
+      textarea.value = url;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      textarea.remove();
+    }
+    showToast('连接地址已复制到剪贴板', 'success', 2000);
+  } catch {
+    showToast('复制失败，请手动选中链接复制', 'warn', 2400);
+  }
+}
+
+// ============================================================
+// Token Modal
+// ============================================================
+
+function openTokenModal(fromUnauthorized = false) {
+  els.tokenInput.value = state.token || '';
+  const desc = document.getElementById('token-desc');
+  if (desc) {
+    desc.textContent = fromUnauthorized
+      ? '鉴权未通过（401 Unauthorized），请输入正确的 TellMe 访问 Token。'
+      : '配置访问 TellMe Hub 的认证 Token（仅保存在当前浏览器 localStorage）。';
+  }
+  els.tokenModal.classList.remove('hidden');
+  window.setTimeout(() => els.tokenInput.focus(), 50);
+}
+
+function closeTokenModal() {
+  els.tokenModal.classList.add('hidden');
+}
+
+// ============================================================
+// Event Listeners
+// ============================================================
+
+els.viewGroupedBtn.addEventListener('click', () => {
+  state.view = 'grouped';
+  safeStorageSet(STORAGE_KEYS.VIEW, 'grouped');
+  renderAll();
+});
+
+els.viewFlatBtn.addEventListener('click', () => {
+  state.view = 'flat';
+  safeStorageSet(STORAGE_KEYS.VIEW, 'flat');
+  renderAll();
+});
+
+els.hostFilterSelect.addEventListener('change', (e) => {
+  state.selectedHost = e.target.value || 'all';
+  safeStorageSet(STORAGE_KEYS.HOST, state.selectedHost);
+  renderAll();
+});
+
+els.readAllBtn.addEventListener('click', markAllRead);
+els.dockReadAllBtn.addEventListener('click', markAllRead);
+
+els.muteBtn.addEventListener('click', toggleMute);
+els.dockMuteBtn.addEventListener('click', toggleMute);
+
+els.wakelockBtn.addEventListener('click', toggleWakeLock);
+els.dockWakelockBtn.addEventListener('click', toggleWakeLock);
+
+els.qrBtn.addEventListener('click', openQrModal);
+els.dockQrBtn.addEventListener('click', openQrModal);
+
+els.tokenBtn.addEventListener('click', () => openTokenModal(false));
+
+els.capabilityNoticeClose.addEventListener('click', () => {
+  els.capabilityNotice.classList.add('hidden');
+  safeStorageSet(STORAGE_KEYS.NOTICE_DISMISSED, '1');
+});
+
+// Delegated session & group clicks
+els.sessionsRoot.addEventListener('click', (e) => {
+  const groupBtn = e.target.closest('[data-action="group-read-all"]');
+  if (groupBtn) {
+    e.stopPropagation();
+    const tool = groupBtn.dataset.tool;
+    if (tool) markGroupReadAll(tool);
+    return;
+  }
+
+  const focusBtn = e.target.closest('[data-action="focus"]');
+  if (focusBtn) {
+    e.stopPropagation();
+    const sessionId = focusBtn.dataset.sessionId;
+    if (sessionId) focusSessionWindow(sessionId);
+    return;
+  }
+
+  const card = e.target.closest('.session-card[data-session-id]');
+  if (card) {
+    const sessionId = card.dataset.sessionId;
+    if (sessionId) markSessionRead(sessionId);
+  }
+});
+
+els.sessionsRoot.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const card = e.target.closest('.session-card[data-session-id]');
+  if (!card || e.target.closest('button')) return;
+  e.preventDefault();
+  const sessionId = card.dataset.sessionId;
+  if (sessionId) markSessionRead(sessionId);
+});
+
+// QR Modal events
+els.qrCloseBtn.addEventListener('click', closeQrModal);
+els.qrModal.addEventListener('click', (e) => {
+  if (e.target === els.qrModal) closeQrModal();
+});
+els.qrTabLan.addEventListener('click', () => {
+  state.qrChannel = 'lan';
+  renderQrModalContent();
+});
+els.qrTabTailscale.addEventListener('click', () => {
+  state.qrChannel = 'tailscale';
+  renderQrModalContent();
+});
+els.qrTsSubtabs.addEventListener('click', (e) => {
+  const btn = e.target.closest('.qr-subtab[data-ts-kind]');
+  if (!btn) return;
+  state.qrTsKind = btn.dataset.tsKind;
+  renderQrModalContent();
+});
+els.qrCopyBtn.addEventListener('click', copyActiveQrUrl);
+
+// Token Modal events
+els.tokenCloseBtn.addEventListener('click', closeTokenModal);
+els.tokenModal.addEventListener('click', (e) => {
+  if (e.target === els.tokenModal) closeTokenModal();
+});
+els.tokenClearBtn.addEventListener('click', () => {
+  state.token = '';
+  els.tokenInput.value = '';
+  safeStorageSet(STORAGE_KEYS.TOKEN, '');
+  closeTokenModal();
+  connectSSE();
+});
+els.tokenForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const val = els.tokenInput.value.trim();
+  state.token = val;
+  safeStorageSet(STORAGE_KEYS.TOKEN, val);
+  state.authBlocked = false;
+  closeTokenModal();
+  connectSSE();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!els.qrModal.classList.contains('hidden')) closeQrModal();
+    if (!els.tokenModal.classList.contains('hidden')) closeTokenModal();
+  }
+});
+
+// ============================================================
+// Service Worker Registration (Secure Context Only)
+// ============================================================
+
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Non-fatal if SW registration fails
+    });
+  });
+}
+
+// ============================================================
+// Boot
+// ============================================================
+
+renderControls();
+showCapabilityNoticeIfNeeded();
+connectSSE();

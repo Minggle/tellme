@@ -1,0 +1,821 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getDbPath, loadConfig } from './config.mjs';
+import { dispatchRemoteNotification } from './notifier-hook.mjs';
+import { focusToolWindow, getNetworkInfo, sendNativeNotification } from './platform.mjs';
+import {
+  ProtocolError,
+  TOOL_META,
+  groupSessionsByTool,
+  normalizeEvent,
+  normalizeTool,
+} from './protocol.mjs';
+import { createStore } from './store.mjs';
+import { createCodexSqliteWatcher } from './watchers/codex-sqlite.mjs';
+import { createMacosNotifyWatcher } from './watchers/macos-notify.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, '../public');
+const PACKAGE_JSON_PATH = path.resolve(__dirname, '../package.json');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+};
+
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
+    return pkg.version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function sendJson(res, statusCode, data) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TellMe-Token',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new ProtocolError('PAYLOAD_TOO_LARGE', 'Request body too large', 413));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new ProtocolError('INVALID_JSON', 'Invalid JSON request body', 400));
+      }
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function timingSafeMatch(candidate, expected) {
+  if (typeof candidate !== 'string' || typeof expected !== 'string' || !expected) {
+    return false;
+  }
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function hasProxyForwardingHeaders(req) {
+  const headers = req.headers || {};
+  return Boolean(
+    headers['x-forwarded-for'] ||
+      headers.forwarded ||
+      headers['x-real-ip'] ||
+      headers['x-forwarded-host'],
+  );
+}
+
+function isLoopbackRequest(req) {
+  const addr = req.socket?.remoteAddress || '';
+  return LOOPBACK_ADDRS.has(addr) && !hasProxyForwardingHeaders(req);
+}
+
+function extractRequestToken(req, urlObj) {
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  const customHeader = req.headers?.['x-tellme-token'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  const queryToken = urlObj.searchParams.get('token');
+  if (typeof queryToken === 'string' && queryToken.trim()) {
+    return queryToken.trim();
+  }
+  return '';
+}
+
+function isPublicRoute(method, pathname) {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (pathname === '/api/health') return true;
+  if (!pathname.startsWith('/api/')) return true;
+  return false;
+}
+
+function formatStatusLabel(status) {
+  switch (status) {
+    case 'waiting_input':
+      return '等待审批/确认';
+    case 'completed':
+      return '任务已完成';
+    case 'error':
+      return '执行异常';
+    default:
+      return status;
+  }
+}
+
+export function createTellMeServer(options = {}) {
+  const configOverrides = { ...(options.config || {}) };
+  if (options.dataDir !== undefined) configOverrides.dataDir = options.dataDir;
+  if (options.configPath !== undefined) configOverrides.configPath = options.configPath;
+  if (options.host !== undefined) configOverrides.listenHost = options.host;
+  if (options.listenHost !== undefined) configOverrides.listenHost = options.listenHost;
+  if (options.port !== undefined) configOverrides.listenPort = options.port;
+  if (options.listenPort !== undefined) configOverrides.listenPort = options.listenPort;
+  if (options.token !== undefined) configOverrides.token = options.token;
+  if (options.hostAlias !== undefined) configOverrides.hostAlias = options.hostAlias;
+  if (options.os !== undefined) configOverrides.os = options.os;
+  if (options.allowLoopbackWithoutToken !== undefined) {
+    configOverrides.allowLoopbackWithoutToken = options.allowLoopbackWithoutToken;
+  }
+  if (options.nativeNotifications !== undefined) {
+    configOverrides.nativeNotifications = options.nativeNotifications;
+  }
+
+  const config = loadConfig(configOverrides);
+  if (options.port === 0 || options.listenPort === 0) {
+    config.listenPort = 0;
+  }
+
+  const dbPath = options.dbPath || getDbPath(undefined, options.dataDir);
+  const store = options.store || createStore(dbPath);
+  const ownsStore = !options.store;
+  const publicDir = path.resolve(options.publicDir || DEFAULT_PUBLIC_DIR);
+  const version = readPackageVersion();
+  const startedAtMs = Date.now();
+
+  if (store.getState('muted', null) === null) {
+    store.setState('muted', Boolean(config.muted));
+  }
+
+  function getMuted() {
+    return Boolean(store.getState('muted', config.muted));
+  }
+
+  // SSE clients registry
+  const sseClients = new Map();
+  let nextClientId = 1;
+  let heartbeatTimer = null;
+  let actualPort = config.listenPort;
+
+  function getActiveClientTypes() {
+    const types = new Set();
+    for (const client of sseClients.values()) {
+      if (client.clientType) types.add(client.clientType);
+    }
+    return types;
+  }
+
+  function buildSnapshot() {
+    const sessions = store.listSessions();
+    return {
+      sessions,
+      groups: groupSessionsByTool(sessions),
+      counts: store.getCounts(),
+      hosts: store.getHosts(),
+      muted: getMuted(),
+      updatedAt: Date.now(),
+    };
+  }
+
+  function broadcast(eventName, payload) {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const [clientId, client] of sseClients.entries()) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        sseClients.delete(clientId);
+        continue;
+      }
+      try {
+        client.res.write(frame);
+      } catch {
+        sseClients.delete(clientId);
+      }
+    }
+  }
+
+  function notifyForResult(result) {
+    if (!result?.shouldNotify || getMuted()) return;
+    const session = result.session;
+    const toolLabel = TOOL_META[session.tool]?.label || session.tool;
+    const statusLabel = formatStatusLabel(session.status);
+    const title = `${toolLabel} · ${statusLabel}`;
+    const subtitle = session.title || '';
+    const body = session.summary || `${session.host} · ${statusLabel}`;
+
+    Promise.resolve()
+      .then(() =>
+        sendNativeNotification(
+          { title, subtitle, body, level: session.status },
+          {
+            config,
+            muted: getMuted(),
+            activeClients: getActiveClientTypes(),
+            platform: process.platform,
+            execFileAsync: options.execFileAsync,
+            forceInTest: options.forceNativeNotifyInTest,
+          },
+        ),
+      )
+      .catch(() => {});
+
+    Promise.resolve()
+      .then(() =>
+        dispatchRemoteNotification(
+          {
+            title,
+            subtitle,
+            body,
+            tool: session.tool,
+            status: session.status,
+            host: session.host,
+            sessionId: session.id,
+          },
+          { ...config, muted: getMuted() },
+        ),
+      )
+      .catch(() => {});
+  }
+
+  function handleIngestedResult(result) {
+    if (!result) return;
+    const payload = {
+      session: result.session,
+      previousStatus: result.previousStatus,
+      changed: result.changed,
+      shouldNotify: result.shouldNotify,
+      counts: store.getCounts(),
+      hosts: store.getHosts(),
+      muted: getMuted(),
+    };
+    broadcast('session_upsert', payload);
+    notifyForResult(result);
+  }
+
+  // Watchers
+  const startWatchersFlag = options.startWatchers !== false;
+  const codexWatcher = createCodexSqliteWatcher({
+    store,
+    config: {
+      ...config,
+      watchers: {
+        ...config.watchers,
+        codexSqlite:
+          options.watchCodex !== undefined
+            ? Boolean(options.watchCodex)
+            : startWatchersFlag && Boolean(config.watchers?.codexSqlite),
+      },
+    },
+    dbPath: options.codexDbPath || config.watchers?.codexSqlitePath,
+    host: config.hostAlias,
+    hostOs: config.os,
+    onEvent: handleIngestedResult,
+  });
+
+  const macosWatcher = createMacosNotifyWatcher({
+    store,
+    config: {
+      ...config,
+      watchers: {
+        ...config.watchers,
+        macosNotify:
+          options.watchMacosNotify !== undefined
+            ? Boolean(options.watchMacosNotify)
+            : startWatchersFlag && Boolean(config.watchers?.macosNotify),
+      },
+    },
+    dbPath: options.macosNotifyDbPath || config.watchers?.macosNotifyDbPath,
+    host: config.hostAlias,
+    hostOs: config.os,
+    onEvent: handleIngestedResult,
+  });
+
+  function isAuthorized(req, urlObj) {
+    if (!config.token) return true;
+    if (isPublicRoute(req.method, urlObj.pathname)) return true;
+    if (config.allowLoopbackWithoutToken !== false && isLoopbackRequest(req)) {
+      return true;
+    }
+    const candidate = extractRequestToken(req, urlObj);
+    return timingSafeMatch(candidate, config.token);
+  }
+
+  function serveStatic(req, res, pathname) {
+    let relPath = pathname === '/' ? '/index.html' : pathname;
+    try {
+      relPath = decodeURIComponent(relPath);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'bad_path' });
+      return;
+    }
+
+    if (relPath.includes('\0') || relPath.includes('\\')) {
+      sendJson(res, 403, { ok: false, error: 'forbidden' });
+      return;
+    }
+
+    const stripped = relPath.replace(/^\/+/, '');
+    const resolved = path.resolve(publicDir, stripped);
+    if (resolved !== publicDir && !resolved.startsWith(publicDir + path.sep)) {
+      sendJson(res, 403, { ok: false, error: 'forbidden' });
+      return;
+    }
+
+    if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+      sendJson(res, 404, { ok: false, error: 'not_found' });
+      return;
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = MIME_TYPES[ext] || 'application/octet-stream';
+    const data = fs.readFileSync(resolved);
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Length': data.length,
+      'Cache-Control': ext === '.html' || resolved.endsWith('sw.js') ? 'no-cache' : 'public, max-age=300',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+    } else {
+      res.end(data);
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const hostHeader = req.headers?.host || '127.0.0.1';
+      const urlObj = new URL(req.url || '/', `http://${hostHeader}`);
+      const pathname = urlObj.pathname;
+      const method = req.method || 'GET';
+
+      if (method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TellMe-Token',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        });
+        res.end();
+        return;
+      }
+
+      if (!isAuthorized(req, urlObj)) {
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+
+      // GET /api/health
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, {
+          ok: true,
+          version,
+          uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+          host: config.hostAlias,
+          os: config.os,
+        });
+        return;
+      }
+
+      // GET /api/info
+      if (method === 'GET' && pathname === '/api/info') {
+        const netInfo = options.getNetworkInfo
+          ? await options.getNetworkInfo(actualPort)
+          : await getNetworkInfo(actualPort);
+
+        const withToken = (baseUrl) => {
+          if (!baseUrl) return null;
+          if (!config.token) return baseUrl;
+          return `${baseUrl}/?token=${encodeURIComponent(config.token)}`;
+        };
+
+        sendJson(res, 200, {
+          ok: true,
+          host: config.hostAlias,
+          os: config.os,
+          port: actualPort,
+          authRequired: Boolean(config.token),
+          token: config.token,
+          urls: netInfo.urls,
+          qrUrls: {
+            lan: withToken(netInfo.urls.lan),
+            tailscale: withToken(netInfo.urls.tailscale),
+            magicDns: withToken(netInfo.urls.magicDns),
+          },
+          ips: {
+            lan: netInfo.lanIps,
+            tailscale: netInfo.tailscaleIps,
+          },
+          hosts: store.getHosts(),
+          counts: store.getCounts(),
+          muted: getMuted(),
+          watchers: {
+            codexSqlite: codexWatcher.getStatus(),
+            macosNotify: macosWatcher.getStatus(),
+          },
+        });
+        return;
+      }
+
+      // GET /api/sessions
+      if (method === 'GET' && pathname === '/api/sessions') {
+        const hostParam = urlObj.searchParams.get('host');
+        const toolParam = urlObj.searchParams.get('tool');
+        const view = urlObj.searchParams.get('view') || 'grouped';
+
+        const filters = {};
+        if (hostParam && hostParam !== 'all') filters.host = hostParam;
+        if (toolParam && toolParam !== 'all') filters.tool = toolParam;
+
+        const sessions = store.listSessions(filters);
+        const groups = groupSessionsByTool(sessions);
+        sendJson(res, 200, {
+          ok: true,
+          view,
+          sessions,
+          groups,
+          counts: store.getCounts(filters),
+          muted: getMuted(),
+          hosts: store.getHosts(),
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      // POST /api/events
+      if (method === 'POST' && pathname === '/api/events') {
+        const body = await readJsonBody(req);
+        const rawEvents = Array.isArray(body?.events) ? body.events : [body];
+        if (rawEvents.length === 0) {
+          sendJson(res, 400, { ok: false, error: 'EMPTY_EVENTS', message: 'No events provided' });
+          return;
+        }
+
+        const defaults = { host: config.hostAlias, hostOs: config.os };
+        const normalizedList = rawEvents.map((item) => normalizeEvent(item, defaults));
+        const results = normalizedList.map((ev) => store.ingestEvent(ev, defaults));
+
+        for (const result of results) {
+          handleIngestedResult(result);
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          accepted: results.length,
+          sessions: results.map((r) => r.session),
+        });
+        return;
+      }
+
+      // GET /api/stream
+      if (method === 'GET' && pathname === '/api/stream') {
+        const rawClient = (urlObj.searchParams.get('client') || 'web').trim().toLowerCase();
+        const clientType =
+          rawClient === 'menubar' || rawClient === 'tray' || rawClient === 'web'
+            ? rawClient
+            : 'web';
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          'Access-Control-Allow-Origin': '*',
+        });
+        res.flushHeaders?.();
+
+        const clientId = nextClientId++;
+        sseClients.set(clientId, { id: clientId, res, clientType, connectedAt: Date.now() });
+
+        const snapshot = buildSnapshot();
+        res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+
+        const cleanup = () => {
+          sseClients.delete(clientId);
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        return;
+      }
+
+      // POST /api/sessions/read-all
+      if (method === 'POST' && pathname === '/api/sessions/read-all') {
+        const body = await readJsonBody(req);
+        const host = body?.host && body.host !== 'all' ? String(body.host) : undefined;
+        const updated = store.markAllRead({ host });
+        const snap = buildSnapshot();
+        broadcast('state_change', {
+          reason: 'read_all',
+          updated,
+          ...(host ? { host } : {}),
+          ...snap,
+        });
+        sendJson(res, 200, { ok: true, updated });
+        return;
+      }
+
+      // POST /api/sessions/:id/read
+      const readMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/read$/);
+      if (method === 'POST' && readMatch) {
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(readMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          return;
+        }
+        const session = store.markRead(sessionId);
+        if (!session) {
+          sendJson(res, 404, { ok: false, error: 'not_found' });
+          return;
+        }
+        const snap = buildSnapshot();
+        broadcast('state_change', {
+          reason: 'mark_read',
+          updated: 1,
+          sessionId,
+          ...snap,
+        });
+        sendJson(res, 200, { ok: true, session });
+        return;
+      }
+
+      // POST /api/sessions/:id/focus
+      const focusMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/focus$/);
+      if (method === 'POST' && focusMatch) {
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(focusMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          return;
+        }
+        const existing = store.getSession(sessionId);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: 'not_found' });
+          return;
+        }
+        const session = store.markRead(sessionId);
+        const focusResult = options.focusToolWindow
+          ? await options.focusToolWindow(
+              { tool: session.tool, cwd: session.cwd, host: session.host },
+              { config },
+            )
+          : await focusToolWindow(
+              { tool: session.tool, cwd: session.cwd, host: session.host },
+              { config, execFileAsync: options.execFileAsync },
+            );
+
+        const snap = buildSnapshot();
+        broadcast('state_change', {
+          reason: 'focus',
+          updated: existing.unread ? 1 : 0,
+          sessionId,
+          ...snap,
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          focused: Boolean(focusResult.focused),
+          method: focusResult.method || 'none',
+          ...(focusResult.reason ? { reason: focusResult.reason } : {}),
+          session,
+        });
+        return;
+      }
+
+      // POST /api/tools/:tool/read-all
+      const toolReadMatch = pathname.match(/^\/api\/tools\/([^/]+)\/read-all$/);
+      if (method === 'POST' && toolReadMatch) {
+        let rawTool;
+        try {
+          rawTool = decodeURIComponent(toolReadMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          return;
+        }
+        const tool = normalizeTool(rawTool);
+        const body = await readJsonBody(req);
+        const host = body?.host && body.host !== 'all' ? String(body.host) : undefined;
+        const updated = store.markAllRead({ tool, host });
+        const snap = buildSnapshot();
+        broadcast('state_change', {
+          reason: 'tool_read_all',
+          updated,
+          tool,
+          ...(host ? { host } : {}),
+          ...snap,
+        });
+        sendJson(res, 200, { ok: true, tool, updated });
+        return;
+      }
+
+      // POST /api/mute
+      if (method === 'POST' && pathname === '/api/mute') {
+        const body = await readJsonBody(req);
+        const nextMuted = typeof body?.muted === 'boolean' ? body.muted : !getMuted();
+        store.setState('muted', nextMuted);
+        broadcast('mute_change', { muted: nextMuted });
+        sendJson(res, 200, { ok: true, muted: nextMuted });
+        return;
+      }
+
+      // Static frontend fallback
+      if (!pathname.startsWith('/api/') && (method === 'GET' || method === 'HEAD')) {
+        serveStatic(req, res, pathname);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'not_found' });
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        sendJson(res, err.statusCode || 400, {
+          ok: false,
+          error: err.code,
+          message: err.message,
+        });
+        return;
+      }
+      sendJson(res, 500, {
+        ok: false,
+        error: 'internal_error',
+        message: err?.message || 'Unexpected error',
+      });
+    }
+  });
+
+  async function start() {
+    if (startWatchersFlag) {
+      codexWatcher.start();
+      macosWatcher.start();
+    }
+
+    if (!heartbeatTimer) {
+      heartbeatTimer = setInterval(() => {
+        for (const [clientId, client] of sseClients.entries()) {
+          if (client.res.writableEnded || client.res.destroyed) {
+            sseClients.delete(clientId);
+            continue;
+          }
+          try {
+            client.res.write(': ping\n\n');
+          } catch {
+            sseClients.delete(clientId);
+          }
+        }
+      }, 20000);
+      heartbeatTimer.unref?.();
+    }
+
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('error', onError);
+        reject(err);
+      };
+      server.once('error', onError);
+      server.listen(config.listenPort, config.listenHost, () => {
+        server.off('error', onError);
+        const addr = server.address();
+        actualPort = typeof addr === 'object' && addr ? addr.port : config.listenPort;
+        resolve();
+      });
+    });
+
+    return {
+      port: actualPort,
+      host: config.listenHost,
+      url: `http://127.0.0.1:${actualPort}`,
+    };
+  }
+
+  async function stop() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+
+    codexWatcher.stop();
+    macosWatcher.stop();
+
+    for (const client of sseClients.values()) {
+      try {
+        client.res.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+
+    if (server.listening) {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+
+    if (ownsStore) {
+      store.close();
+    }
+  }
+
+  return {
+    server,
+    store,
+    config,
+    getPort: () => actualPort,
+    getActiveClients: () => Array.from(getActiveClientTypes()),
+    getWatcherStatus: () => ({
+      codexSqlite: codexWatcher.getStatus(),
+      macosNotify: macosWatcher.getStatus(),
+    }),
+    broadcast,
+    start,
+    stop,
+    close: stop,
+  };
+}
+
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  try {
+    const resolvedArg = fs.realpathSync(process.argv[1]);
+    const resolvedSelf = fs.realpathSync(__filename);
+    return pathToFileURL(resolvedArg).href === pathToFileURL(resolvedSelf).href;
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+
+if (isDirectRun()) {
+  const hub = createTellMeServer();
+  let stopping = false;
+
+  const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`[tellme] Received ${signal}, shutting down...`);
+    await hub.stop();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  hub
+    .start()
+    .then(async ({ port, host }) => {
+      const net = await getNetworkInfo(port);
+      console.log(`[tellme] Hub listening on http://${host}:${port}`);
+      console.log(`[tellme] Local:     ${net.urls.local}`);
+      if (net.urls.lan) console.log(`[tellme] LAN:       ${net.urls.lan}`);
+      if (net.urls.tailscale) console.log(`[tellme] Tailscale: ${net.urls.tailscale}`);
+      if (net.urls.magicDns) console.log(`[tellme] MagicDNS:  ${net.urls.magicDns}`);
+    })
+    .catch((err) => {
+      console.error('[tellme] Failed to start Hub:', err);
+      process.exit(1);
+    });
+}

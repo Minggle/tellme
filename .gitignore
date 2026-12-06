@@ -1,0 +1,24 @@
+# Dependencies & runtime artifacts
+node_modules/
+.DS_Store
+*.log
+npm-debug.log*
+
+# Runtime config, SQLite databases & backups (isolated under ~/.tellme/)
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+.tellme/
+config.json
+.env
+.env.*
+
+# Compiled native bundles
+menubar/TellMeBar.app/
+*.app/
+*.dSYM/
+
+# Temporary files
+*.tmp
+*.tmp.*

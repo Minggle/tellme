@@ -1,0 +1,859 @@
+﻿<#
+.SYNOPSIS
+    TellMe Windows System Tray & Compact Dashboard (PowerShell 5.1+)
+.DESCRIPTION
+    Connects to TellMe Hub SSE stream (/api/stream?client=tray), renders dynamic 5-state
+    tray icon & tooltip, shows frameless compact dashboard on click, and dispatches
+    native Windows Toast notifications (with BalloonTip fallback).
+#>
+[CmdletBinding()]
+param(
+    [string]$HubUrl = '',
+    [string]$Token = ''
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Net.Http
+
+# Ensure TLS 1.2+ if remote HTTPS is ever used
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+} catch {}
+
+# Enable DPI awareness on Win10/11
+try {
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+} catch {}
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class TellMeNative {
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public extern static bool DestroyIcon(IntPtr handle);
+}
+"@
+
+function Get-TellMeConfig {
+    param([string]$OverrideUrl, [string]$OverrideToken)
+
+    $dataDir = if ($env:TELLME_DATA_DIR) { $env:TELLME_DATA_DIR } else { Join-Path $env:USERPROFILE '.tellme' }
+    $configPath = if ($env:TELLME_CONFIG_PATH) { $env:TELLME_CONFIG_PATH } else { Join-Path $dataDir 'config.json' }
+
+    $cfgUrl = 'http://127.0.0.1:3789'
+    $cfgToken = ''
+
+    if (Test-Path -LiteralPath $configPath) {
+        try {
+            $raw = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
+            $json = $raw | ConvertFrom-Json
+            if ($json.PSObject.Properties['hubUrl'] -and -not [string]::IsNullOrWhiteSpace($json.hubUrl)) {
+                $cfgUrl = [string]$json.hubUrl
+            }
+            if ($json.PSObject.Properties['token'] -and $null -ne $json.token) {
+                $cfgToken = [string]$json.token
+            }
+        } catch {}
+    }
+
+    if ($env:TELLME_URL) { $cfgUrl = $env:TELLME_URL }
+    elseif ($env:TELLME_HUB_URL) { $cfgUrl = $env:TELLME_HUB_URL }
+    if ($null -ne $env:TELLME_TOKEN -and $env:TELLME_TOKEN -ne '') { $cfgToken = $env:TELLME_TOKEN }
+
+    if (-not [string]::IsNullOrWhiteSpace($OverrideUrl)) { $cfgUrl = $OverrideUrl }
+    if (-not [string]::IsNullOrWhiteSpace($OverrideToken)) { $cfgToken = $OverrideToken }
+
+    $cfgUrl = $cfgUrl.Trim().TrimEnd('/')
+    $cfgToken = $cfgToken.Trim()
+
+    return @{
+        HubUrl = $cfgUrl
+        Token  = $cfgToken
+    }
+}
+
+function Build-TellMeUrl {
+    param(
+        [string]$BaseUrl,
+        [string]$Path,
+        [string]$TokenValue,
+        [hashtable]$ExtraQuery = @{}
+    )
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $ExtraQuery.Keys) {
+        $v = [string]$ExtraQuery[$k]
+        $parts.Add(([Uri]::EscapeDataString([string]$k) + '=' + [Uri]::EscapeDataString($v)))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TokenValue)) {
+        $parts.Add(('token=' + [Uri]::EscapeDataString($TokenValue)))
+    }
+    if ($parts.Count -gt 0) {
+        return ($BaseUrl + $Path + '?' + ($parts -join '&'))
+    }
+    return ($BaseUrl + $Path)
+}
+
+function Invoke-TellMeApi {
+    param(
+        [hashtable]$Config,
+        [string]$Method,
+        [string]$Path,
+        [object]$Body = $null
+    )
+    $url = $Config.HubUrl + $Path
+    $headers = @{}
+    if (-not [string]::IsNullOrWhiteSpace($Config.Token)) {
+        $headers['Authorization'] = "Bearer $($Config.Token)"
+        $headers['X-TellMe-Token'] = $Config.Token
+    }
+    try {
+        if ($null -ne $Body) {
+            $jsonBody = ($Body | ConvertTo-Json -Compress -Depth 6)
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
+            return Invoke-RestMethod -Uri $url -Method $Method -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 3
+        } else {
+            return Invoke-RestMethod -Uri $url -Method $Method -Headers $headers -TimeoutSec 3
+        }
+    } catch {
+        return $null
+    }
+}
+
+function New-DotIcon {
+    param([System.Drawing.Color]$Color)
+
+    $bmp = New-Object System.Drawing.Bitmap(24, 24)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear([System.Drawing.Color]::Transparent)
+
+        $ringBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(220, 15, 23, 42))
+        $g.FillEllipse($ringBrush, 2, 2, 20, 20)
+        $ringBrush.Dispose()
+
+        $dotBrush = New-Object System.Drawing.SolidBrush($Color)
+        $g.FillEllipse($dotBrush, 4, 4, 16, 16)
+        $dotBrush.Dispose()
+
+        $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(140, 255, 255, 255), 1.2)
+        $g.DrawEllipse($pen, 4, 4, 16, 16)
+        $pen.Dispose()
+
+        $hIcon = $bmp.GetHicon()
+        $icon = [System.Drawing.Icon]::FromHandle($hIcon)
+        return @{
+            Icon   = $icon
+            Handle = $hIcon
+        }
+    } finally {
+        $g.Dispose()
+        $bmp.Dispose()
+    }
+}
+
+function Get-SafeProp {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -ne $prop) { return $prop.Value }
+    return $Default
+}
+
+function Convert-CountsObject {
+    param($CountsObj)
+    return @{
+        waiting_input    = [int](Get-SafeProp $CountsObj 'waiting_input' 0)
+        completed_unread = [int](Get-SafeProp $CountsObj 'completed_unread' 0)
+        error_unread     = [int](Get-SafeProp $CountsObj 'error_unread' 0)
+        running          = [int](Get-SafeProp $CountsObj 'running' 0)
+        read_idle        = [int](Get-SafeProp $CountsObj 'read_idle' 0)
+    }
+}
+
+function Get-VisualMeta {
+    param($Session)
+    $status = [string](Get-SafeProp $Session 'status' 'idle')
+    $unread = [bool](Get-SafeProp $Session 'unread' $false)
+    if ($status -eq 'waiting_input') {
+        return @{ Priority = 1; Color = [System.Drawing.ColorTranslator]::FromHtml('#F59E0B'); Badge = '[等待确认]' }
+    }
+    if ($status -eq 'completed' -and $unread) {
+        return @{ Priority = 2; Color = [System.Drawing.ColorTranslator]::FromHtml('#10B981'); Badge = '[已完成]' }
+    }
+    if ($status -eq 'error' -and $unread) {
+        return @{ Priority = 3; Color = [System.Drawing.ColorTranslator]::FromHtml('#EF4444'); Badge = '[异常]' }
+    }
+    if ($status -eq 'running') {
+        return @{ Priority = 4; Color = [System.Drawing.ColorTranslator]::FromHtml('#3B82F6'); Badge = '[进行中]' }
+    }
+    return @{ Priority = 5; Color = [System.Drawing.ColorTranslator]::FromHtml('#64748B'); Badge = '[已读/空闲]' }
+}
+
+function Get-ToolLabel {
+    param([string]$Tool)
+    switch ($Tool) {
+        'claude' { return 'Claude Code' }
+        'antigravity' { return 'Antigravity' }
+        'agy' { return 'agy CLI' }
+        'codex' { return 'Codex' }
+        'deepseek_harness' { return 'DSH' }
+        'chatgpt' { return 'ChatGPT' }
+        default { return $Tool }
+    }
+}
+
+function Send-TrayNotification {
+    param(
+        [System.Windows.Forms.NotifyIcon]$NotifyIcon,
+        $Session
+    )
+    $toolLabel = Get-ToolLabel ([string]$Session.tool)
+    $status = [string]$Session.status
+    $statusText = switch ($status) {
+        'waiting_input' { '需要确认' }
+        'error'         { '执行异常' }
+        default         { '任务完成' }
+    }
+    $title = "TellMe · $toolLabel $statusText"
+    $sessionTitle = if ($Session.PSObject.Properties['title'] -and $Session.title) { [string]$Session.title } else { '' }
+    $summary = if ($Session.PSObject.Properties['summary'] -and $Session.summary) { [string]$Session.summary } else { '' }
+    $hostName = if ($Session.PSObject.Properties['host'] -and $Session.host) { [string]$Session.host } else { '' }
+
+    $body = if (-not [string]::IsNullOrWhiteSpace($summary)) { $summary } elseif (-not [string]::IsNullOrWhiteSpace($sessionTitle)) { $sessionTitle } else { "$toolLabel 状态更新" }
+    if (-not [string]::IsNullOrWhiteSpace($hostName)) {
+        $body = "[$hostName] $body"
+    }
+
+    $toastSucceeded = $false
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+
+        $escTitle = [System.Security.SecurityElement]::Escape($title)
+        $escSub = [System.Security.SecurityElement]::Escape($sessionTitle)
+        $escBody = [System.Security.SecurityElement]::Escape($body)
+
+        $xmlStr = @"
+<toast>
+  <visual>
+    <binding template="ToastGeneric">
+      <text>$escTitle</text>
+      <text>$escSub</text>
+      <text>$escBody</text>
+    </binding>
+  </visual>
+</toast>
+"@
+        $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+        $doc.LoadXml($xmlStr)
+        $toast = New-Object Windows.UI.Notifications.ToastNotification $doc
+        $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
+        $notifier.Show($toast)
+        $toastSucceeded = $true
+    } catch {
+        $toastSucceeded = $false
+    }
+
+    if (-not $toastSucceeded) {
+        $tipIcon = if ($status -eq 'error') {
+            [System.Windows.Forms.ToolTipIcon]::Error
+        } elseif ($status -eq 'waiting_input') {
+            [System.Windows.Forms.ToolTipIcon]::Warning
+        } else {
+            [System.Windows.Forms.ToolTipIcon]::Info
+        }
+        try {
+            $NotifyIcon.ShowBalloonTip(5000, $title, $body, $tipIcon)
+        } catch {}
+    }
+}
+
+# Shared state synchronized between SSE worker runspace and WinForms UI thread
+$config = Get-TellMeConfig -OverrideUrl $HubUrl -OverrideToken $Token
+$shared = [hashtable]::Synchronized(@{
+    Queue     = New-Object 'System.Collections.Concurrent.ConcurrentQueue[hashtable]'
+    Connected = $false
+    Stop      = $false
+    HubUrl    = $config.HubUrl
+    Token     = $config.Token
+})
+
+$appState = @{
+    Config        = $config
+    Sessions      = @()
+    Counts        = @{ waiting_input = 0; completed_unread = 0; error_unread = 0; running = 0; read_idle = 0 }
+    Muted         = $false
+    Connected     = $false
+    Pinned        = $false
+    CurrentHandle = [IntPtr]::Zero
+    CurrentColor  = ''
+}
+
+# Initialize NotifyIcon
+$notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$initialDot = New-DotIcon ([System.Drawing.ColorTranslator]::FromHtml('#64748B'))
+$notifyIcon.Icon = $initialDot.Icon
+$appState.CurrentHandle = $initialDot.Handle
+$appState.CurrentColor = '#64748B'
+$notifyIcon.Text = 'TellMe - Connecting...'
+$notifyIcon.Visible = $true
+
+# Compact Popup Form (WinForms first-class implementation + optional WebView2 enhancement)
+$popup = New-Object System.Windows.Forms.Form
+$popup.Text = 'TellMe'
+$popup.Size = New-Object System.Drawing.Size(390, 510)
+$popup.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$popup.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$popup.ShowInTaskbar = $false
+$popup.TopMost = $true
+$popup.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$popup.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+
+$borderPanel = New-Object System.Windows.Forms.Panel
+$borderPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+$borderPanel.Padding = New-Object System.Windows.Forms.Padding(1)
+$borderPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+$popup.Controls.Add($borderPanel)
+
+$rootPanel = New-Object System.Windows.Forms.Panel
+$rootPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rootPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$borderPanel.Controls.Add($rootPanel)
+
+# Header Bar
+$headerPanel = New-Object System.Windows.Forms.Panel
+$headerPanel.Dock = [System.Windows.Forms.DockStyle]::Top
+$headerPanel.Height = 46
+$headerPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#131A26')
+$rootPanel.Controls.Add($headerPanel)
+
+$titleLabel = New-Object System.Windows.Forms.Label
+$titleLabel.Text = 'TellMe'
+$titleLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+$titleLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+$titleLabel.Location = New-Object System.Drawing.Point(12, 12)
+$titleLabel.AutoSize = $true
+$headerPanel.Controls.Add($titleLabel)
+
+$summaryLabel = New-Object System.Windows.Forms.Label
+$summaryLabel.Text = '空闲'
+$summaryLabel.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+$summaryLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+$summaryLabel.Location = New-Object System.Drawing.Point(72, 15)
+$summaryLabel.Size = New-Object System.Drawing.Size(120, 18)
+$headerPanel.Controls.Add($summaryLabel)
+
+function New-HeaderButton {
+    param([string]$Text, [int]$X, [int]$W)
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $Text
+    $btn.Location = New-Object System.Drawing.Point($X, 9)
+    $btn.Size = New-Object System.Drawing.Size($W, 28)
+    $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btn.FlatAppearance.BorderSize = 1
+    $btn.FlatAppearance.BorderColor = [System.Drawing.ColorTranslator]::FromHtml('#334155')
+    $btn.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+    $btn.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
+    $btn.Font = New-Object System.Drawing.Font('Segoe UI', 8)
+    return $btn
+}
+
+$btnReadAll = New-HeaderButton -Text '全部已读' -X 196 -W 64
+$btnMute    = New-HeaderButton -Text '静音'     -X 264 -W 44
+$btnWeb     = New-HeaderButton -Text '看板'     -X 312 -W 42
+$btnPin     = New-HeaderButton -Text '钉'       -X 358 -W 24
+$headerPanel.Controls.Add($btnReadAll)
+$headerPanel.Controls.Add($btnMute)
+$headerPanel.Controls.Add($btnWeb)
+$headerPanel.Controls.Add($btnPin)
+
+# Body container (WinForms native list by default; optional WebView2 if assembly available)
+$bodyPanel = New-Object System.Windows.Forms.Panel
+$bodyPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+$bodyPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$rootPanel.Controls.Add($bodyPanel)
+$bodyPanel.BringToFront()
+
+$sessionFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+$sessionFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
+$sessionFlow.AutoScroll = $true
+$sessionFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+$sessionFlow.WrapContents = $false
+$sessionFlow.Padding = New-Object System.Windows.Forms.Padding(8)
+$sessionFlow.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$bodyPanel.Controls.Add($sessionFlow)
+
+# Optional WebView2 enhancement when WebView2 WinForms assemblies are explicitly available
+$webViewControl = $null
+try {
+    $wvCandidates = @(@(
+        (Join-Path $PSScriptRoot 'webview2\Microsoft.Web.WebView2.WinForms.dll'),
+        $(if ($env:TELLME_WEBVIEW2_DIR) { Join-Path $env:TELLME_WEBVIEW2_DIR 'Microsoft.Web.WebView2.WinForms.dll' } else { '' })
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+
+    if ($wvCandidates.Count -gt 0) {
+        $wvDll = $wvCandidates[0]
+        $wvDir = Split-Path -Parent $wvDll
+        $coreDll = Join-Path $wvDir 'Microsoft.Web.WebView2.Core.dll'
+        if (Test-Path -LiteralPath $coreDll) {
+            Add-Type -Path $coreDll
+            Add-Type -Path $wvDll
+            $wv = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+            $wv.Dock = [System.Windows.Forms.DockStyle]::Fill
+            $wv.DefaultBackgroundColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+            $menubarUrl = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token -ExtraQuery @{ mode = 'menubar' }
+            $wv.Source = New-Object System.Uri($menubarUrl)
+            $bodyPanel.Controls.Clear()
+            $bodyPanel.Controls.Add($wv)
+            $webViewControl = $wv
+        }
+    }
+} catch {
+    $webViewControl = $null
+}
+
+function Update-TrayIndicator {
+    $c = $appState.Counts
+    $w = [int]$c.waiting_input
+    $g = [int]$c.completed_unread
+    $r = [int]$c.error_unread
+    $b = [int]$c.running
+
+    $hex = '#64748B'
+    if ($w -gt 0) { $hex = '#F59E0B' }
+    elseif ($g -gt 0) { $hex = '#10B981' }
+    elseif ($r -gt 0) { $hex = '#EF4444' }
+    elseif ($b -gt 0) { $hex = '#3B82F6' }
+
+    if ($appState.CurrentColor -ne $hex) {
+        $newDot = New-DotIcon ([System.Drawing.ColorTranslator]::FromHtml($hex))
+        $oldHandle = $appState.CurrentHandle
+        $notifyIcon.Icon = $newDot.Icon
+        $appState.CurrentHandle = $newDot.Handle
+        $appState.CurrentColor = $hex
+        if ($oldHandle -ne [IntPtr]::Zero) {
+            [TellMeNative]::DestroyIcon($oldHandle) | Out-Null
+        }
+    }
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($w -gt 0) { $parts.Add("待审批:$w") }
+    if ($g -gt 0) { $parts.Add("完成:$g") }
+    if ($r -gt 0) { $parts.Add("异常:$r") }
+    if ($b -gt 0) { $parts.Add("运行:$b") }
+
+    $stateText = if ($parts.Count -gt 0) { $parts -join ' ' } else { '全部空闲' }
+    $connText = if ($appState.Connected) { '在线' } else { '重连中' }
+    $muteText = if ($appState.Muted) { ' [静音]' } else { '' }
+
+    $summaryLabel.Text = "$stateText$muteText"
+    $btnMute.Text = if ($appState.Muted) { '解音' } else { '静音' }
+
+    $tip = "TellMe ($connText)$muteText - $stateText"
+    if ($tip.Length -gt 63) {
+        $tip = $tip.Substring(0, 60) + '...'
+    }
+    $notifyIcon.Text = $tip
+}
+
+function Render-SessionList {
+    if ($null -ne $webViewControl) { return }
+    $sessionFlow.SuspendLayout()
+    try {
+        while ($sessionFlow.Controls.Count -gt 0) {
+            $ctrl = $sessionFlow.Controls[0]
+            $sessionFlow.Controls.RemoveAt(0)
+            $ctrl.Dispose()
+        }
+
+        $sessions = @($appState.Sessions)
+        if ($sessions.Count -eq 0) {
+            $emptyLbl = New-Object System.Windows.Forms.Label
+            $emptyLbl.Text = if ($appState.Connected) { "暂无会话记录`r`n等待 AI 工具事件上报..." } else { "正在连接 TellMe Hub ($($appState.Config.HubUrl))..." }
+            $emptyLbl.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+            $emptyLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+            $emptyLbl.Size = New-Object System.Drawing.Size(356, 80)
+            $emptyLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+            $sessionFlow.Controls.Add($emptyLbl)
+            return
+        }
+
+        foreach ($s in $sessions) {
+            $meta = Get-VisualMeta $s
+            $card = New-Object System.Windows.Forms.Panel
+            $card.Width = 356
+            $card.Height = 68
+            $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+            $card.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#131A26')
+            $card.Cursor = [System.Windows.Forms.Cursors]::Hand
+
+            $bar = New-Object System.Windows.Forms.Panel
+            $bar.Dock = [System.Windows.Forms.DockStyle]::Left
+            $bar.Width = 5
+            $bar.BackColor = $meta.Color
+            $card.Controls.Add($bar)
+
+            $toolText = Get-ToolLabel ([string]$s.tool)
+            $hostText = if ($s.PSObject.Properties['host'] -and $s.host) { [string]$s.host } else { '' }
+            $topText = "$($meta.Badge) $toolText"
+            if ($hostText) { $topText += " · $hostText" }
+
+            $lblTop = New-Object System.Windows.Forms.Label
+            $lblTop.Text = $topText
+            $lblTop.ForeColor = $meta.Color
+            $lblTop.Font = New-Object System.Drawing.Font('Segoe UI', 8.2, [System.Drawing.FontStyle]::Bold)
+            $lblTop.Location = New-Object System.Drawing.Point(12, 6)
+            $lblTop.Size = New-Object System.Drawing.Size(336, 16)
+            $card.Controls.Add($lblTop)
+
+            $titleText = if ($s.PSObject.Properties['title'] -and $s.title) { [string]$s.title } else { $toolText }
+            $lblTitle = New-Object System.Windows.Forms.Label
+            $lblTitle.Text = $titleText
+            $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+            $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.2, [System.Drawing.FontStyle]::Bold)
+            $lblTitle.Location = New-Object System.Drawing.Point(12, 23)
+            $lblTitle.Size = New-Object System.Drawing.Size(336, 18)
+            $card.Controls.Add($lblTitle)
+
+            $sumText = if ($s.PSObject.Properties['summary'] -and $s.summary) { [string]$s.summary } elseif ($s.PSObject.Properties['cwd'] -and $s.cwd) { [string]$s.cwd } else { '' }
+            $lblSum = New-Object System.Windows.Forms.Label
+            $lblSum.Text = $sumText
+            $lblSum.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+            $lblSum.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
+            $lblSum.Location = New-Object System.Drawing.Point(12, 43)
+            $lblSum.Size = New-Object System.Drawing.Size(336, 18)
+            $card.Controls.Add($lblSum)
+
+            $sid = [string]$s.id
+            $clickAction = {
+                param($sender, $e)
+                $id = [string]$sender.Tag
+                if (-not [string]::IsNullOrWhiteSpace($id)) {
+                    Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path "/api/sessions/$([Uri]::EscapeDataString($id))/focus" | Out-Null
+                    $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
+                    if ($fresh -and (Get-SafeProp $fresh 'ok' $false)) {
+                        $appState.Sessions = @(Get-SafeProp $fresh 'sessions' @())
+                        $cObj = Get-SafeProp $fresh 'counts' $null
+                        if ($null -ne $cObj) {
+                            $appState.Counts = Convert-CountsObject $cObj
+                        }
+                        Update-TrayIndicator
+                        Render-SessionList
+                    }
+                }
+            }
+
+            foreach ($ctrl in @($card, $lblTop, $lblTitle, $lblSum)) {
+                $ctrl.Tag = $sid
+                $ctrl.Add_Click($clickAction)
+            }
+
+            $sessionFlow.Controls.Add($card)
+        }
+    } finally {
+        $sessionFlow.ResumeLayout()
+    }
+}
+
+function Show-PopupWindow {
+    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $x = [Math]::Max($workArea.Left + 8, $workArea.Right - $popup.Width - 12)
+    $y = [Math]::Max($workArea.Top + 8, $workArea.Bottom - $popup.Height - 12)
+    $popup.Location = New-Object System.Drawing.Point($x, $y)
+
+    if (-not $popup.Visible) {
+        $popup.Show()
+    }
+    $popup.Activate()
+    Render-SessionList
+}
+
+# Button & Form event handlers
+$btnReadAll.Add_Click({
+    Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path '/api/sessions/read-all' -Body @{} | Out-Null
+    $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
+    if ($fresh -and (Get-SafeProp $fresh 'ok' $false)) {
+        $appState.Sessions = @(Get-SafeProp $fresh 'sessions' @())
+        $cObj = Get-SafeProp $fresh 'counts' $null
+        if ($null -ne $cObj) {
+            $appState.Counts = Convert-CountsObject $cObj
+        }
+        Update-TrayIndicator
+        Render-SessionList
+    }
+})
+
+$btnMute.Add_Click({
+    $targetMuted = -not $appState.Muted
+    $res = Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path '/api/mute' -Body @{ muted = $targetMuted }
+    if ($res -and $res.PSObject.Properties['muted']) {
+        $appState.Muted = [bool]$res.muted
+        Update-TrayIndicator
+    }
+})
+
+$btnWeb.Add_Click({
+    $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
+    Start-Process $url | Out-Null
+})
+
+$btnPin.Add_Click({
+    $appState.Pinned = -not $appState.Pinned
+    $btnPin.BackColor = if ($appState.Pinned) {
+        [System.Drawing.ColorTranslator]::FromHtml('#3B82F6')
+    } else {
+        [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+    }
+})
+
+$popup.Add_Deactivate({
+    if (-not $appState.Pinned) {
+        $popup.Hide()
+    }
+})
+
+# Tray Context Menu
+$contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miOpen    = $contextMenu.Items.Add('打开紧凑面板')
+$miBrowser = $contextMenu.Items.Add('在浏览器打开完整看板')
+$miReadAll = $contextMenu.Items.Add('全部标为已读')
+$miMute    = $contextMenu.Items.Add('切换全局静音')
+$contextMenu.Items.Add('-') | Out-Null
+$miExit    = $contextMenu.Items.Add('退出 TellMeTray')
+
+$miOpen.Add_Click({ Show-PopupWindow })
+$miBrowser.Add_Click({
+    $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
+    Start-Process $url | Out-Null
+})
+$miReadAll.Add_Click({ $btnReadAll.PerformClick() })
+$miMute.Add_Click({ $btnMute.PerformClick() })
+
+$notifyIcon.ContextMenuStrip = $contextMenu
+$notifyIcon.Add_MouseClick({
+    param($sender, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        if ($popup.Visible) {
+            $popup.Hide()
+        } else {
+            Show-PopupWindow
+        }
+    }
+})
+
+# Background SSE + Polling Worker Runspace
+$runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+$runspace.Open()
+$psWorker = [System.Management.Automation.PowerShell]::Create()
+$psWorker.Runspace = $runspace
+$psWorker.AddScript({
+    param($Shared)
+    Add-Type -AssemblyName System.Net.Http
+    $backoffSec = 1
+
+    while (-not $Shared.Stop) {
+        $hubUrl = [string]$Shared.HubUrl
+        $token = [string]$Shared.Token
+
+        $sseUrl = $hubUrl + '/api/stream?client=tray'
+        if (-not [string]::IsNullOrWhiteSpace($token)) {
+            $sseUrl += '&token=' + [Uri]::EscapeDataString($token)
+        }
+
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+        try {
+            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $sseUrl)
+            $req.Headers.Accept.ParseAdd('text/event-stream') | Out-Null
+            if (-not [string]::IsNullOrWhiteSpace($token)) {
+                $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $token)
+                $req.Headers.Add('X-TellMe-Token', $token)
+            }
+
+            $respTask = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+            $resp = $respTask.GetAwaiter().GetResult()
+            if (-not $resp.IsSuccessStatusCode) {
+                throw "HTTP $([int]$resp.StatusCode)"
+            }
+
+            $Shared.Connected = $true
+            $Shared.Queue.Enqueue(@{ Type = '_conn'; Connected = $true })
+            $backoffSec = 1
+
+            $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+
+            $eventName = 'message'
+            $dataLines = New-Object System.Collections.Generic.List[string]
+
+            while (-not $Shared.Stop) {
+                $line = $reader.ReadLine()
+                if ($null -eq $line) { break }
+
+                if ($line -eq '') {
+                    if ($dataLines.Count -gt 0) {
+                        $payload = ($dataLines -join "`n")
+                        $Shared.Queue.Enqueue(@{
+                            Type = $eventName
+                            Data = $payload
+                        })
+                        $dataLines.Clear()
+                    }
+                    $eventName = 'message'
+                } elseif ($line.StartsWith(':')) {
+                    # heartbeat comment
+                } elseif ($line.StartsWith('event:')) {
+                    $eventName = $line.Substring(6).Trim()
+                } elseif ($line.StartsWith('data:')) {
+                    $val = $line.Substring(5)
+                    if ($val.StartsWith(' ')) { $val = $val.Substring(1) }
+                    $dataLines.Add($val)
+                }
+            }
+            $reader.Dispose()
+            $stream.Dispose()
+        } catch {
+            # Reconnect with backoff
+        } finally {
+            $client.Dispose()
+        }
+
+        if ($Shared.Stop) { break }
+        $Shared.Connected = $false
+        $Shared.Queue.Enqueue(@{ Type = '_conn'; Connected = $false })
+
+        # Fallback GET /api/sessions before next SSE retry
+        try {
+            $pollClient = New-Object System.Net.Http.HttpClient
+            $pollClient.Timeout = [TimeSpan]::FromSeconds(3)
+            $pollUrl = $hubUrl + '/api/sessions?view=flat'
+            if (-not [string]::IsNullOrWhiteSpace($token)) {
+                $pollClient.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $token)
+            }
+            $jsonStr = $pollClient.GetStringAsync($pollUrl).GetAwaiter().GetResult()
+            $Shared.Queue.Enqueue(@{ Type = '_poll'; Data = $jsonStr })
+            $pollClient.Dispose()
+        } catch {}
+
+        $sleepMs = $backoffSec * 1000
+        $elapsed = 0
+        while (-not $Shared.Stop -and $elapsed -lt $sleepMs) {
+            Start-Sleep -Milliseconds 250
+            $elapsed += 250
+        }
+        $backoffSec = [Math]::Min($backoffSec * 2, 30)
+    }
+}).AddArgument($shared) | Out-Null
+
+$workerAsync = $psWorker.BeginInvoke()
+
+# UI Timer draining SSE queue
+$uiTimer = New-Object System.Windows.Forms.Timer
+$uiTimer.Interval = 200
+$uiTimer.Add_Tick({
+    $item = $null
+    $needsRefresh = $false
+    while ($shared.Queue.TryDequeue([ref]$item)) {
+        $type = [string]$item.Type
+        if ($type -eq '_conn') {
+            $appState.Connected = [bool]$item.Connected
+            $needsRefresh = $true
+            continue
+        }
+
+        try {
+            $obj = ([string]$item.Data) | ConvertFrom-Json
+        } catch {
+            continue
+        }
+
+        switch ($type) {
+            { $_ -in @('snapshot', 'state_change', '_poll') } {
+                $sess = Get-SafeProp $obj 'sessions' $null
+                if ($null -ne $sess) {
+                    $appState.Sessions = @($sess)
+                }
+                $cObj = Get-SafeProp $obj 'counts' $null
+                if ($null -ne $cObj) {
+                    $appState.Counts = Convert-CountsObject $cObj
+                }
+                if ($obj.PSObject.Properties['muted']) {
+                    $appState.Muted = [bool]$obj.muted
+                }
+                $needsRefresh = $true
+            }
+            'session_upsert' {
+                $cObj = Get-SafeProp $obj 'counts' $null
+                if ($null -ne $cObj) {
+                    $appState.Counts = Convert-CountsObject $cObj
+                }
+                if ($obj.PSObject.Properties['muted']) {
+                    $appState.Muted = [bool]$obj.muted
+                }
+
+                # Refresh flat list when popup is visible or upsert arrives
+                $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
+                if ($fresh -and (Get-SafeProp $fresh 'ok' $false)) {
+                    $sess = Get-SafeProp $fresh 'sessions' $null
+                    if ($null -ne $sess) {
+                        $appState.Sessions = @($sess)
+                    }
+                }
+
+                $shouldNotify = [bool](Get-SafeProp $obj 'shouldNotify' $false)
+                $upSession = Get-SafeProp $obj 'session' $null
+                if ($shouldNotify -and (-not $appState.Muted) -and ($null -ne $upSession)) {
+                    Send-TrayNotification -NotifyIcon $notifyIcon -Session $upSession
+                }
+                $needsRefresh = $true
+            }
+            'mute_change' {
+                if ($obj.PSObject.Properties['muted']) {
+                    $appState.Muted = [bool]$obj.muted
+                    $needsRefresh = $true
+                }
+            }
+        }
+    }
+
+    if ($needsRefresh) {
+        Update-TrayIndicator
+        if ($popup.Visible) {
+            Render-SessionList
+        }
+    }
+})
+$uiTimer.Start()
+
+$appContext = New-Object System.Windows.Forms.ApplicationContext
+
+$miExit.Add_Click({
+    $shared.Stop = $true
+    $uiTimer.Stop()
+    $notifyIcon.Visible = $false
+    $notifyIcon.Dispose()
+    $popup.Close()
+    $appContext.ExitThread()
+})
+
+try {
+    [System.Windows.Forms.Application]::Run($appContext)
+} finally {
+    $shared.Stop = $true
+    $uiTimer.Stop()
+    $notifyIcon.Visible = $false
+    if ($appState.CurrentHandle -ne [IntPtr]::Zero) {
+        [TellMeNative]::DestroyIcon($appState.CurrentHandle) | Out-Null
+    }
+    try { $psWorker.Stop() } catch {}
+    try { $psWorker.Dispose() } catch {}
+    try { $runspace.Close() } catch {}
+}

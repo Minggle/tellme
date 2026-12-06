@@ -1,0 +1,487 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { encodeQrMatrix, generateQrSvg } from '../public/qrcode.js';
+import { sendNativeNotification } from '../src/platform.mjs';
+import { createTellMeServer } from '../src/server.mjs';
+
+const cleanups = [];
+
+function makeTempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tellme-server-test-'));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function connectSse(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { headers }, (res) => {
+      if (res.statusCode !== 200) {
+        reject(new Error(`SSE failed with HTTP ${res.statusCode}`));
+        res.resume();
+        return;
+      }
+
+      let buffer = '';
+      const events = [];
+      const waiters = [];
+
+      const dispatch = () => {
+        while (waiters.length > 0) {
+          const w = waiters[0];
+          const idx = events.findIndex(w.predicate);
+          if (idx === -1) break;
+          waiters.shift();
+          const [matched] = events.splice(idx, 1);
+          w.resolve(matched);
+        }
+      };
+
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buffer += chunk;
+        let sepIndex;
+        while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+          if (!frame.trim() || frame.startsWith(':')) continue;
+          let eventName = 'message';
+          const dataLines = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          const rawData = dataLines.join('\n');
+          let data = rawData;
+          try {
+            data = JSON.parse(rawData);
+          } catch {
+            // keep string
+          }
+          events.push({ event: eventName, data });
+          dispatch();
+        }
+      });
+
+      resolve({
+        res,
+        req,
+        waitForEvent(eventName, timeoutMs = 3000) {
+          const existingIdx = events.findIndex((e) => e.event === eventName);
+          if (existingIdx !== -1) {
+            const [matched] = events.splice(existingIdx, 1);
+            return Promise.resolve(matched);
+          }
+          return new Promise((resWait, rejWait) => {
+            const timer = setTimeout(() => {
+              const i = waiters.findIndex((w) => w.resolve === wrappedResolve);
+              if (i !== -1) waiters.splice(i, 1);
+              rejWait(new Error(`Timed out waiting for SSE event "${eventName}"`));
+            }, timeoutMs);
+            const wrappedResolve = (val) => {
+              clearTimeout(timer);
+              resWait(val);
+            };
+            waiters.push({
+              predicate: (e) => e.event === eventName,
+              resolve: wrappedResolve,
+            });
+          });
+        },
+        close() {
+          req.destroy();
+          res.destroy();
+        },
+      });
+    });
+
+    req.on('error', reject);
+  });
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    await fn();
+  }
+});
+
+describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
+  it('serves /api/health, /api/info, sessions CRUD, focus (local & remote), mute, and SSE stream', async () => {
+    const dataDir = makeTempDir();
+    const focusCalls = [];
+
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir,
+      hostAlias: 'Mac-Mini',
+      os: 'darwin',
+      token: 'secret-token-123',
+      startWatchers: false,
+      nativeNotifications: false,
+      getNetworkInfo: async (port) => ({
+        lanIps: ['192.168.1.50'],
+        tailscaleIps: ['100.114.173.27'],
+        primaryLanIp: '192.168.1.50',
+        primaryTailscaleIp: '100.114.173.27',
+        magicDns: 'mac-mini.tail.ts.net',
+        urls: {
+          local: `http://127.0.0.1:${port}`,
+          lan: `http://192.168.1.50:${port}`,
+          tailscale: `http://100.114.173.27:${port}`,
+          magicDns: `http://mac-mini.tail.ts.net:${port}`,
+        },
+      }),
+      focusToolWindow: async (target, ctx) => {
+        focusCalls.push(target);
+        if (target.host !== ctx.config.hostAlias) {
+          return { focused: false, reason: 'remote_host', method: 'none' };
+        }
+        return { focused: true, method: 'open:Terminal' };
+      },
+    });
+
+    const { port, url } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    // 1. /api/health
+    const healthRes = await fetch(`${url}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.host, 'Mac-Mini');
+    assert.equal(health.os, 'darwin');
+
+    // 2. /api/info (LAN + Tailscale + token + qrUrls)
+    const infoRes = await fetch(`${url}/api/info`);
+    assert.equal(infoRes.status, 200);
+    const info = await infoRes.json();
+    assert.equal(info.port, port);
+    assert.equal(info.authRequired, true);
+    assert.equal(info.token, 'secret-token-123');
+    assert.equal(info.qrUrls.lan, `http://192.168.1.50:${port}/?token=secret-token-123`);
+    assert.equal(info.qrUrls.tailscale, `http://100.114.173.27:${port}/?token=secret-token-123`);
+    assert.equal(info.qrUrls.magicDns, `http://mac-mini.tail.ts.net:${port}/?token=secret-token-123`);
+
+    // Verify offline QR generation for LAN & Tailscale URLs
+    const lanSvg = generateQrSvg(info.qrUrls.lan);
+    const tsSvg = generateQrSvg(info.qrUrls.tailscale);
+    assert.ok(lanSvg.startsWith('<svg ') && lanSvg.includes('</svg>'));
+    assert.ok(tsSvg.includes('<path d="M'));
+    const matrix = encodeQrMatrix(info.qrUrls.tailscale);
+    assert.ok(matrix.size >= 21 && matrix.modules.length === matrix.size);
+
+    // 3. Connect SSE clients (web + menubar)
+    const webSse = await connectSse(`${url}/api/stream?client=web`);
+    cleanups.push(() => webSse.close());
+    const snapFrame = await webSse.waitForEvent('snapshot');
+    assert.equal(snapFrame.data.sessions.length, 0);
+    assert.equal(snapFrame.data.muted, false);
+
+    const menubarSse = await connectSse(`${url}/api/stream?client=menubar`);
+    cleanups.push(() => menubarSse.close());
+    await menubarSse.waitForEvent('snapshot');
+    assert.ok(hub.getActiveClients().includes('menubar'));
+    assert.ok(hub.getActiveClients().includes('web'));
+
+    // Verify anti-double-notification suppression when menubar is connected on darwin
+    const supResult = await sendNativeNotification(
+      { title: 'Test', body: 'Done' },
+      {
+        platform: 'darwin',
+        activeClients: hub.getActiveClients(),
+        config: { nativeNotifications: true },
+        forceInTest: true,
+        execFileAsync: async () => {
+          throw new Error('Should not invoke osascript when menubar is active');
+        },
+      },
+    );
+    assert.equal(supResult.sent, false);
+    assert.equal(supResult.reason, 'suppressed_by_menubar');
+
+    // 4. POST /api/events single & batch
+    const singleRes = await fetch(`${url}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'claude',
+        sessionId: 'mac-c1',
+        event: 'PermissionRequest',
+        tool_name: 'Bash',
+        cwd: '/repo/tellme',
+      }),
+    });
+    assert.equal(singleRes.status, 200);
+    const singleBody = await singleRes.json();
+    assert.equal(singleBody.accepted, 1);
+    const macSessionId = singleBody.sessions[0].id;
+
+    const upsert1 = await webSse.waitForEvent('session_upsert');
+    assert.equal(upsert1.data.session.id, macSessionId);
+    assert.equal(upsert1.data.session.status, 'waiting_input');
+
+    const batchRes = await fetch(`${url}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        events: [
+          {
+            tool: 'codex',
+            host: 'Windows-PC',
+            hostOs: 'win32',
+            sessionId: 'win-x1',
+            event: 'turn-ended',
+            title: 'Win Codex',
+          },
+          {
+            tool: 'dsh',
+            host: 'Mac-Mini',
+            hostOs: 'darwin',
+            sessionId: 'mac-d1',
+            event: 'turn/end',
+            data: { reason: { kind: 'error' } },
+          },
+        ],
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchBody = await batchRes.json();
+    assert.equal(batchBody.accepted, 2);
+    const winSessionId = batchBody.sessions[0].id;
+    const dshSessionId = batchBody.sessions[1].id;
+
+    await webSse.waitForEvent('session_upsert');
+    await webSse.waitForEvent('session_upsert');
+
+    // 5. GET /api/sessions with filters & views
+    const sessAllRes = await fetch(`${url}/api/sessions?view=flat`);
+    const sessAll = await sessAllRes.json();
+    assert.equal(sessAll.sessions.length, 3);
+    assert.equal(sessAll.sessions[0].id, macSessionId); // P1 waiting_input first
+    assert.equal(sessAll.groups.length, 3);
+
+    const sessWinRes = await fetch(`${url}/api/sessions?host=Windows-PC`);
+    const sessWin = await sessWinRes.json();
+    assert.equal(sessWin.sessions.length, 1);
+    assert.equal(sessWin.sessions[0].id, winSessionId);
+
+    // 6. POST /api/sessions/:id/focus (local vs remote_host)
+    const focusLocalRes = await fetch(`${url}/api/sessions/${macSessionId}/focus`, {
+      method: 'POST',
+    });
+    const focusLocal = await focusLocalRes.json();
+    assert.equal(focusLocal.focused, true);
+    assert.equal(focusLocal.method, 'open:Terminal');
+    assert.equal(focusLocal.session.unread, false);
+    assert.equal(focusCalls.length, 1);
+
+    const stateFocus1 = await webSse.waitForEvent('state_change');
+    assert.equal(stateFocus1.data.reason, 'focus');
+
+    const focusRemoteRes = await fetch(`${url}/api/sessions/${winSessionId}/focus`, {
+      method: 'POST',
+    });
+    const focusRemote = await focusRemoteRes.json();
+    assert.equal(focusRemote.focused, false);
+    assert.equal(focusRemote.reason, 'remote_host');
+    assert.equal(focusRemote.session.unread, false);
+    await webSse.waitForEvent('state_change');
+
+    // 7. POST /api/sessions/:id/read, /api/tools/:tool/read-all, /api/sessions/read-all
+    const readRes = await fetch(`${url}/api/sessions/${dshSessionId}/read`, { method: 'POST' });
+    assert.equal(readRes.status, 200);
+    assert.equal((await readRes.json()).session.unread, false);
+    await webSse.waitForEvent('state_change');
+
+    const readMissing = await fetch(`${url}/api/sessions/non-existent/read`, { method: 'POST' });
+    assert.equal(readMissing.status, 404);
+
+    // Re-trigger unread on claude and codex to test tool read-all and global read-all
+    await fetch(`${url}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        events: [
+          { tool: 'claude', sessionId: 'mac-c1', event: 'Stop' },
+          { tool: 'codex', host: 'Windows-PC', sessionId: 'win-x1', event: 'turn-ended' },
+        ],
+      }),
+    });
+    await webSse.waitForEvent('session_upsert');
+    await webSse.waitForEvent('session_upsert');
+
+    const toolReadRes = await fetch(`${url}/api/tools/claude/read-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const toolRead = await toolReadRes.json();
+    assert.equal(toolRead.tool, 'claude');
+    assert.equal(toolRead.updated, 1);
+    await webSse.waitForEvent('state_change');
+
+    const readAllRes = await fetch(`${url}/api/sessions/read-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'Windows-PC' }),
+    });
+    const readAll = await readAllRes.json();
+    assert.equal(readAll.updated, 1);
+    await webSse.waitForEvent('state_change');
+
+    // 8. POST /api/mute
+    const muteRes = await fetch(`${url}/api/mute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal((await muteRes.json()).muted, true);
+    const muteEvent = await webSse.waitForEvent('mute_change');
+    assert.equal(muteEvent.data.muted, true);
+
+    const unmuteRes = await fetch(`${url}/api/mute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ muted: false }),
+    });
+    assert.equal((await unmuteRes.json()).muted, false);
+    const unmuteEvent = await webSse.waitForEvent('mute_change');
+    assert.equal(unmuteEvent.data.muted, false);
+  });
+
+  it('enforces TELLME_TOKEN auth, rejects spoofed X-Forwarded-For, and exempts health & static assets', async () => {
+    const dataDir = makeTempDir();
+    const token = 'super-secret-tellme-token';
+
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir,
+      token,
+      allowLoopbackWithoutToken: true,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+
+    const { url } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    // Spoofed X-Forwarded-For bypasses loopback exemption -> 401 without token
+    const spoofedNoToken = await fetch(`${url}/api/sessions`, {
+      headers: { 'X-Forwarded-For': '203.0.113.99' },
+    });
+    assert.equal(spoofedNoToken.status, 401);
+    assert.deepEqual(await spoofedNoToken.json(), { ok: false, error: 'unauthorized' });
+
+    // Spoofed X-Forwarded-For with wrong token -> 401
+    const spoofedBadToken = await fetch(`${url}/api/sessions`, {
+      headers: {
+        'X-Forwarded-For': '203.0.113.99',
+        Authorization: 'Bearer wrong-token',
+      },
+    });
+    assert.equal(spoofedBadToken.status, 401);
+
+    // Bearer header succeeds
+    const withBearer = await fetch(`${url}/api/sessions`, {
+      headers: {
+        'X-Forwarded-For': '100.64.0.5',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    assert.equal(withBearer.status, 200);
+
+    // X-TellMe-Token header succeeds
+    const withCustomHeader = await fetch(`${url}/api/sessions`, {
+      headers: {
+        'X-Forwarded-For': '100.64.0.5',
+        'X-TellMe-Token': token,
+      },
+    });
+    assert.equal(withCustomHeader.status, 200);
+
+    // ?token= query param succeeds (HTTP & SSE)
+    const withQuery = await fetch(`${url}/api/info?token=${encodeURIComponent(token)}`, {
+      headers: { 'X-Forwarded-For': '100.64.0.5' },
+    });
+    assert.equal(withQuery.status, 200);
+
+    const sseWithQuery = await connectSse(`${url}/api/stream?token=${encodeURIComponent(token)}`, {
+      'X-Forwarded-For': '100.64.0.5',
+    });
+    cleanups.push(() => sseWithQuery.close());
+    await sseWithQuery.waitForEvent('snapshot');
+
+    // Public endpoints exempt from auth even with X-Forwarded-For
+    const healthPublic = await fetch(`${url}/api/health`, {
+      headers: { 'X-Forwarded-For': '203.0.113.99' },
+    });
+    assert.equal(healthPublic.status, 200);
+
+    for (const assetPath of ['/', '/index.html', '/qrcode.js', '/styles.css', '/app.js', '/manifest.json']) {
+      const assetRes = await fetch(`${url}${assetPath}`, {
+        headers: { 'X-Forwarded-For': '203.0.113.99' },
+      });
+      assert.equal(assetRes.status, 200, `${assetPath} should be publicly accessible`);
+    }
+
+    // Direct loopback without proxy headers is exempted when allowLoopbackWithoutToken is true
+    const directLoopback = await fetch(`${url}/api/sessions`);
+    assert.equal(directLoopback.status, 200);
+  });
+
+  it('requires token even on loopback when allowLoopbackWithoutToken is false', async () => {
+    const dataDir = makeTempDir();
+    const token = 'strict-loopback-token';
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir,
+      token,
+      allowLoopbackWithoutToken: false,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    const { url } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const noToken = await fetch(`${url}/api/sessions`);
+    assert.equal(noToken.status, 401);
+
+    const withToken = await fetch(`${url}/api/sessions`, {
+      headers: { 'X-TellMe-Token': token },
+    });
+    assert.equal(withToken.status, 200);
+  });
+
+  it('returns 400 invalid_uri instead of 500 on malformed percent-encoded route params', async () => {
+    const dataDir = makeTempDir();
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    const { url } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    for (const badPath of [
+      '/api/sessions/%ZZ/read',
+      '/api/sessions/%ZZ/focus',
+      '/api/tools/%ZZ/read-all',
+    ]) {
+      const res = await fetch(`${url}${badPath}`, { method: 'POST' });
+      assert.equal(res.status, 400, `${badPath} should return HTTP 400`);
+      assert.deepEqual(await res.json(), { ok: false, error: 'invalid_uri' });
+    }
+  });
+});

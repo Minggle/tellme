@@ -1,0 +1,25 @@
+{
+  "name": "@tellme/dsh-plugin",
+  "version": "1.0.0",
+  "description": "TellMe Cordis plugin for DeepSeek Harness (DSH) session progress and approval monitoring",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "tellme",
+  "version": "1.0.0",
+  "description": "Lightweight local-first cross-platform AI tool session monitor and notification hub",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "install:adapters": "node adapters/install-adapters.mjs",
+    "uninstall:adapters": "node adapters/install-adapters.mjs --uninstall"
+  }
+}

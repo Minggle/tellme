@@ -1,0 +1,373 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { normalizeEvent } from '../protocol.mjs';
+
+const RECENT_INITIAL_WINDOW_MS = 10 * 60 * 1000;
+const ACTIVE_WRITE_WINDOW_MS = 5000;
+const COMPLETED_ANTI_REGRESSION_GRACE_MS = 2000;
+
+function isBusyError(err) {
+  const msg = String(err?.message || err || '');
+  return (
+    err?.code === 'ERR_SQLITE_ERROR' &&
+    (/SQLITE_BUSY|database is locked/i.test(msg))
+  ) || /SQLITE_BUSY|database is locked/i.test(msg);
+}
+
+function getRolloutMtimeMs(rolloutPath) {
+  if (!rolloutPath || typeof rolloutPath !== 'string') return 0;
+  try {
+    const stat = fs.statSync(rolloutPath);
+    return Number(stat.mtimeMs) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readSessionIndexTitles(dbPath) {
+  const indexPath = path.join(path.dirname(dbPath), 'session_index.jsonl');
+  const map = new Map();
+  if (!fs.existsSync(indexPath)) return map;
+  try {
+    const raw = fs.readFileSync(indexPath, 'utf8');
+    const lines = raw.split(/\r?\n/);
+    const start = Math.max(0, lines.length - 300);
+    for (let i = start; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.id && entry?.thread_name) {
+          map.set(String(entry.id), String(entry.thread_name));
+        }
+      } catch {
+        // Ignore malformed JSONL line
+      }
+    }
+  } catch {
+    // Ignore unreadable index
+  }
+  return map;
+}
+
+function pickThreadTitle(row, indexTitles) {
+  const fromIndex = indexTitles.get(String(row.id)) || '';
+  const candidates = [row.name, row.title, fromIndex, row.first_user_message];
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim()) {
+      const cleaned = cand.trim().replace(/\s+/g, ' ');
+      return cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned;
+    }
+  }
+  if (row.cwd) {
+    return path.basename(String(row.cwd));
+  }
+  return 'Codex';
+}
+
+function toTimestampMs(row) {
+  if (row.updated_at_ms !== undefined && row.updated_at_ms !== null) {
+    const ms = Number(row.updated_at_ms);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  if (row.updated_at !== undefined && row.updated_at !== null) {
+    const sec = Number(row.updated_at);
+    if (Number.isFinite(sec) && sec > 0) return sec < 1e12 ? sec * 1000 : sec;
+  }
+  if (row.created_at_ms !== undefined && row.created_at_ms !== null) {
+    const ms = Number(row.created_at_ms);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return Date.now();
+}
+
+export function createCodexSqliteWatcher(options = {}) {
+  const {
+    store,
+    config = {},
+    dbPath = options.dbPath || config?.watchers?.codexSqlitePath || '',
+    pollMs = Number(options.pollMs || config?.watchers?.codexPollMs) || 2500,
+    host = options.host || config?.hostAlias,
+    hostOs = options.hostOs || config?.os || process.platform,
+    onEvent,
+  } = options;
+
+  let timer = null;
+  let running = false;
+  let initialized = false;
+  let watermarkMs = 0;
+
+  const status = {
+    name: 'codex-sqlite',
+    enabled: Boolean(config?.watchers?.codexSqlite ?? true),
+    status: 'idle',
+    dbPath,
+    lastPollAt: null,
+    watermarkMs: 0,
+    error: null,
+  };
+
+  function resolveColumns(db) {
+    const cols = new Set();
+    const info = db.prepare('PRAGMA table_info(threads)').all();
+    for (const row of info) {
+      if (row?.name) cols.add(String(row.name));
+    }
+    return cols;
+  }
+
+  function ingestRow(row, indexTitles, { isInitialRecent = false } = {}) {
+    if (!store) return null;
+    const rowTs = toTimestampMs(row);
+    const title = pickThreadTitle(row, indexTitles);
+    const cwd = row.cwd ? String(row.cwd) : '';
+    const rolloutPath = row.rollout_path ? String(row.rollout_path) : '';
+    const rolloutMtimeMs = getRolloutMtimeMs(rolloutPath);
+    const now = Date.now();
+
+    const probeNormalized = normalizeEvent(
+      {
+        tool: 'codex',
+        host,
+        hostOs,
+        sessionId: String(row.id),
+        event: 'thread-active',
+        title,
+        cwd,
+        transcriptPath: rolloutPath,
+        timestamp: rowTs,
+      },
+      { host, hostOs },
+    );
+
+    const existing = store.getSession(probeNormalized.id);
+
+    // Anti-regression invariant: never overwrite a completed session back to running
+    // unless the rollout file was genuinely modified significantly after completion.
+    const isCompletedLocked =
+      existing &&
+      existing.status === 'completed' &&
+      rolloutMtimeMs <= (Number(existing.completedAt) || 0) + COMPLETED_ANTI_REGRESSION_GRACE_MS;
+
+    const isActivelyWriting =
+      !isInitialRecent &&
+      !isCompletedLocked &&
+      ((rolloutMtimeMs > 0 && now - rolloutMtimeMs <= ACTIVE_WRITE_WINDOW_MS) ||
+        (!rolloutPath && now - rowTs <= ACTIVE_WRITE_WINDOW_MS));
+
+    let payload;
+    if (isInitialRecent) {
+      payload = existing
+        ? {
+            tool: 'codex',
+            host,
+            hostOs,
+            sessionId: String(row.id),
+            metadataOnly: true,
+            title,
+            cwd,
+            transcriptPath: rolloutPath,
+            timestamp: rowTs,
+          }
+        : {
+            tool: 'codex',
+            host,
+            hostOs,
+            sessionId: String(row.id),
+            event: 'idle',
+            status: 'idle',
+            title,
+            cwd,
+            transcriptPath: rolloutPath,
+            timestamp: rowTs,
+          };
+    } else if (isCompletedLocked || !isActivelyWriting) {
+      payload = {
+        tool: 'codex',
+        host,
+        hostOs,
+        sessionId: String(row.id),
+        metadataOnly: true,
+        title,
+        cwd,
+        transcriptPath: rolloutPath,
+        timestamp: rowTs,
+      };
+    } else {
+      payload = {
+        tool: 'codex',
+        host,
+        hostOs,
+        sessionId: String(row.id),
+        event: 'thread-active',
+        status: 'running',
+        title,
+        cwd,
+        transcriptPath: rolloutPath,
+        timestamp: Math.max(rowTs, rolloutMtimeMs || 0),
+      };
+    }
+
+    const result = store.ingestEvent(payload, { host, hostOs });
+    if (result && typeof onEvent === 'function' && result.changed) {
+      onEvent(result);
+    }
+    return result;
+  }
+
+  function pollOnce() {
+    status.lastPollAt = Date.now();
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      status.status = 'missing';
+      status.error = null;
+      return { polled: false, reason: 'missing', ingested: 0 };
+    }
+
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const cols = resolveColumns(db);
+      if (!cols.has('id')) {
+        status.status = 'invalid_schema';
+        return { polled: false, reason: 'missing_threads_table', ingested: 0 };
+      }
+
+      const selectCols = [
+        'id',
+        cols.has('rollout_path') ? 'rollout_path' : "'' AS rollout_path",
+        cols.has('cwd') ? 'cwd' : "'' AS cwd",
+        cols.has('title') ? 'title' : "'' AS title",
+        cols.has('first_user_message') ? 'first_user_message' : "'' AS first_user_message",
+        cols.has('name') ? 'name' : "'' AS name",
+        cols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at',
+        cols.has('updated_at_ms') ? 'updated_at_ms' : 'NULL AS updated_at_ms',
+        cols.has('created_at_ms') ? 'created_at_ms' : 'NULL AS created_at_ms',
+        cols.has('archived') ? 'archived' : '0 AS archived',
+      ].join(', ');
+
+      const tsExpr =
+        cols.has('updated_at_ms') && cols.has('updated_at')
+          ? 'COALESCE(updated_at_ms, updated_at * 1000)'
+          : cols.has('updated_at_ms')
+            ? 'updated_at_ms'
+            : cols.has('updated_at')
+              ? 'updated_at * 1000'
+              : 'created_at_ms';
+      const archivedWhere = cols.has('archived') ? 'archived = 0' : '1 = 1';
+
+      const indexTitles = readSessionIndexTitles(dbPath);
+      let ingested = 0;
+
+      if (!initialized) {
+        const persistedWatermark = store?.getState?.('watcher:codex_watermark_ms', null);
+        const maxRow = db
+          .prepare(`SELECT MAX(${tsExpr}) AS maxTs FROM threads WHERE ${archivedWhere}`)
+          .get();
+        const maxTs = Number(maxRow?.maxTs) || 0;
+
+        if (typeof persistedWatermark === 'number' && persistedWatermark > 0) {
+          watermarkMs = Math.max(persistedWatermark, maxTs);
+        } else {
+          watermarkMs = maxTs;
+          const recentCutoff = Date.now() - RECENT_INITIAL_WINDOW_MS;
+          const recentRows = db
+            .prepare(
+              `SELECT ${selectCols} FROM threads
+               WHERE ${archivedWhere} AND ${tsExpr} >= ?
+               ORDER BY ${tsExpr} ASC
+               LIMIT 20`,
+            )
+            .all(recentCutoff);
+          for (const row of recentRows) {
+            const res = ingestRow(row, indexTitles, { isInitialRecent: true });
+            if (res) ingested += 1;
+          }
+        }
+
+        initialized = true;
+        status.watermarkMs = watermarkMs;
+        store?.setState?.('watcher:codex_watermark_ms', watermarkMs);
+        status.status = 'watching';
+        status.error = null;
+        return { polled: true, initial: true, watermarkMs, ingested };
+      }
+
+      const rows = db
+        .prepare(
+          `SELECT ${selectCols} FROM threads
+           WHERE ${archivedWhere} AND ${tsExpr} > ?
+           ORDER BY ${tsExpr} ASC
+           LIMIT 50`,
+        )
+        .all(watermarkMs);
+
+      for (const row of rows) {
+        const rowTs = toTimestampMs(row);
+        if (rowTs > watermarkMs) {
+          watermarkMs = rowTs;
+        }
+        const res = ingestRow(row, indexTitles, { isInitialRecent: false });
+        if (res) ingested += 1;
+      }
+
+      if (rows.length > 0) {
+        status.watermarkMs = watermarkMs;
+        store?.setState?.('watcher:codex_watermark_ms', watermarkMs);
+      }
+
+      status.status = 'watching';
+      status.error = null;
+      return { polled: true, initial: false, watermarkMs, ingested };
+    } catch (err) {
+      if (isBusyError(err)) {
+        status.status = 'busy_retry';
+        status.error = err.message;
+        return { polled: false, reason: 'busy', ingested: 0 };
+      }
+      status.status = 'error';
+      status.error = err?.message || String(err);
+      return { polled: false, reason: 'error', error: status.error, ingested: 0 };
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+  }
+
+  function start() {
+    if (running || !status.enabled) return;
+    running = true;
+    pollOnce();
+    timer = setInterval(() => {
+      if (running) pollOnce();
+    }, Math.max(500, pollMs));
+    timer.unref?.();
+  }
+
+  function stop() {
+    running = false;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (status.status === 'watching') {
+      status.status = 'stopped';
+    }
+  }
+
+  function getStatus() {
+    return { ...status };
+  }
+
+  return {
+    start,
+    stop,
+    pollOnce,
+    getStatus,
+  };
+}

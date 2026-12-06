@@ -1,0 +1,634 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  detectAntigravityTool,
+  mapAntigravityHook,
+  resolveAntigravityEvent,
+} from '../adapters/antigravity-adapter.mjs';
+import { mapClaudeHook } from '../adapters/claude-adapter.mjs';
+import {
+  extractCodexPayloadFromArgv,
+  mapCodexPayload,
+} from '../adapters/codex-notify-wrapper.mjs';
+import dshPlugin from '../adapters/dsh-plugin/index.js';
+import {
+  findTopLevelCodexNotify,
+  installAdapters,
+  parseTomlStringArray,
+  uninstallAdapters,
+} from '../adapters/install-adapters.mjs';
+import { reportEvent } from '../adapters/report.mjs';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+const cleanups = [];
+
+function makeTempDir(prefix = 'tellme-adapters-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function runNodeScript(scriptPath, args = [], { stdinText = '', env = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      process.execPath,
+      [scriptPath, ...args],
+      {
+        env: { ...process.env, ...env },
+        timeout: 8000,
+      },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error ? error.code ?? 1 : 0,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          error,
+        });
+      },
+    );
+    if (stdinText !== undefined && child.stdin) {
+      child.stdin.end(stdinText);
+    }
+  });
+}
+
+async function startMockHub(handler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try {
+        json = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        // keep null
+      }
+      requests.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: json,
+      });
+      if (handler) {
+        handler(req, res, json);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+  return {
+    port,
+    url: `http://127.0.0.1:${port}`,
+    requests,
+  };
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    await fn();
+  }
+});
+
+describe('adapters: report.mjs', () => {
+  it('posts payload with Bearer token and succeeds against Hub', async () => {
+    const dataDir = makeTempDir();
+    const hub = await startMockHub();
+
+    const ok = await reportEvent(
+      {
+        tool: 'claude',
+        event: 'Stop',
+        sessionId: 'rep-1',
+        summary: 'All good',
+      },
+      {
+        dataDir,
+        hubUrl: hub.url,
+        token: 'report-token-xyz',
+        hostAlias: 'Test-Host',
+      },
+    );
+
+    assert.equal(ok, true);
+    assert.equal(hub.requests.length, 1);
+    assert.equal(hub.requests[0].url, '/api/events');
+    assert.equal(hub.requests[0].headers.authorization, 'Bearer report-token-xyz');
+    assert.equal(hub.requests[0].body.host, 'Test-Host');
+    assert.equal(hub.requests[0].body.tool, 'claude');
+  });
+
+  it('silently degrades on 1.5s timeout or unreachable hub and exits with code 0 via CLI', async () => {
+    const dataDir = makeTempDir();
+
+    // Hanging server to trigger timeout
+    const hangingServer = http.createServer(() => {
+      // intentionally never respond
+    });
+    await new Promise((resolve) => hangingServer.listen(0, '127.0.0.1', resolve));
+    const hangingPort = hangingServer.address().port;
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          hangingServer.closeAllConnections?.();
+          hangingServer.close(resolve);
+        }),
+    );
+
+    // Default 1.5s timeout silent degradation
+    const started = Date.now();
+    const okTimeout = await reportEvent(
+      { tool: 'claude', event: 'Stop', sessionId: 'timeout-1' },
+      { dataDir, hubUrl: `http://127.0.0.1:${hangingPort}` },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(okTimeout, false);
+    assert.ok(elapsed >= 1300 && elapsed < 3500, `expected ~1500ms timeout, got ${elapsed}ms`);
+
+    // CLI mode against closed/unreachable port exits 0
+    const closedHub = await startMockHub();
+    const unreachableUrl = closedHub.url;
+    await cleanups.pop()(); // close immediately to simulate connection refused
+
+    const cliRes = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'report.mjs'),
+      ['--tool', 'codex', '--event', 'turn-ended', '--session-id', 'cli-1', '--url', unreachableUrl],
+      {
+        env: { TELLME_DATA_DIR: dataDir },
+      },
+    );
+    assert.equal(cliRes.code, 0);
+  });
+});
+
+describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
+  it('maps Claude hook JSON and delivers via CLI', async () => {
+    const dataDir = makeTempDir();
+    const hub = await startMockHub();
+
+    const mapped = mapClaudeHook({
+      session_id: 'claude-h1',
+      hook_event_name: 'PermissionRequest',
+      tool_name: 'Bash',
+      cwd: '/tmp/workspace',
+      transcript_path: '/tmp/t.jsonl',
+    });
+    assert.equal(mapped.tool, 'claude');
+    assert.equal(mapped.event, 'PermissionRequest');
+    assert.equal(mapped.tool_name, 'Bash');
+
+    const res = await runNodeScript(path.join(REPO_ROOT, 'adapters', 'claude-adapter.mjs'), [], {
+      stdinText: JSON.stringify({
+        session_id: 'claude-cli-1',
+        hook_event_name: 'Stop',
+        cwd: '/tmp/proj-a',
+      }),
+      env: {
+        TELLME_DATA_DIR: dataDir,
+        TELLME_URL: hub.url,
+        TELLME_TOKEN: 'tok-claude',
+      },
+    });
+    assert.equal(res.code, 0);
+    assert.equal(hub.requests.length, 1);
+    assert.equal(hub.requests[0].body.tool, 'claude');
+    assert.equal(hub.requests[0].body.event, 'Stop');
+    assert.equal(hub.requests[0].body.sessionId, 'claude-cli-1');
+  });
+
+  it('distinguishes antigravity vs agy and ALWAYS writes {} to stdout on all exit paths', async () => {
+    assert.equal(
+      detectAntigravityTool({ transcriptPath: '/u/.gemini/antigravity/conversations/1.pb' }),
+      'antigravity',
+    );
+    assert.equal(
+      detectAntigravityTool({ transcriptPath: '/u/.gemini/antigravity-cli/sess.json' }),
+      'agy',
+    );
+    assert.equal(
+      resolveAntigravityEvent(['--event', 'Stop', 'PreInvocation'], { event: 'SessionStart' }),
+      'Stop',
+    );
+    const mapped = mapAntigravityHook(
+      {
+        conversationId: 'agy-c1',
+        transcriptPath: '/u/.gemini/antigravity-cli/s1.json',
+      },
+      ['PostInvocation'],
+    );
+    assert.equal(mapped.tool, 'agy');
+    assert.equal(mapped.event, 'PostInvocation');
+
+    const dataDir = makeTempDir();
+    const hub = await startMockHub();
+
+    // Path 1: Normal agy event
+    const res1 = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['PreInvocation'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'agy-cli-1',
+          transcriptPath: '/Users/dev/.gemini/antigravity-cli/conv.json',
+          cwd: '/tmp/demo',
+        }),
+        env: {
+          TELLME_DATA_DIR: dataDir,
+          TELLME_URL: hub.url,
+        },
+      },
+    );
+    assert.equal(res1.code, 0);
+    assert.equal(res1.stdout, '{}\n');
+    assert.equal(hub.requests.length, 1);
+    assert.equal(hub.requests[0].body.tool, 'agy');
+    assert.equal(hub.requests[0].body.event, 'PreInvocation');
+
+    // Path 2: Unreachable hub + malformed stdin JSON -> still outputs {}\n and exits 0
+    const res2 = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['--event', 'Stop'],
+      {
+        stdinText: '{broken-json',
+        env: {
+          TELLME_DATA_DIR: dataDir,
+          TELLME_URL: 'http://127.0.0.1:1',
+          TELLME_TIMEOUT_MS: '100',
+        },
+      },
+    );
+    assert.equal(res2.code, 0);
+    assert.equal(res2.stdout, '{}\n');
+  });
+
+  it('uses lastUserInput as title and skips internal subagent transcripts by default', async () => {
+    const mapped = mapAntigravityHook({
+      conversationId: 'conv-user-1',
+      cwd: '/Volumes/Data-SSD/coding-space/tellme',
+      lastUserInput: '  帮我优化一下 Antigravity 的会话标题显示\n不要全都叫目录名  ',
+    });
+    assert.equal(mapped.title, '帮我优化一下 Antigravity 的会话标题显示 不要全都叫目录名');
+
+    const dataDir = makeTempDir();
+    const hub = await startMockHub();
+    const subTranscript = path.join(dataDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      subTranscript,
+      `${JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', content: 'internal subagent' })}\n`,
+    );
+
+    // Default: subagent transcript is skipped, still prints {}\n and exits 0
+    const resSkip = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['Stop'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'sub-1',
+          transcriptPath: subTranscript,
+          cwd: '/tmp/proj',
+        }),
+        env: { TELLME_DATA_DIR: dataDir, TELLME_URL: hub.url },
+      },
+    );
+    assert.equal(resSkip.code, 0);
+    assert.equal(resSkip.stdout, '{}\n');
+    assert.equal(hub.requests.length, 0);
+
+    // Opt-in via TELLME_INCLUDE_SUBAGENTS=1 reports normally
+    const resOptIn = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['Stop'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'sub-1',
+          transcriptPath: subTranscript,
+          cwd: '/tmp/proj',
+        }),
+        env: {
+          TELLME_DATA_DIR: dataDir,
+          TELLME_URL: hub.url,
+          TELLME_INCLUDE_SUBAGENTS: '1',
+        },
+      },
+    );
+    assert.equal(resOptIn.code, 0);
+    assert.equal(resOptIn.stdout, '{}\n');
+    assert.equal(hub.requests.length, 1);
+  });
+});
+
+describe('adapters: codex-notify-wrapper.mjs & dsh-plugin', () => {
+  it('parses Codex JSON argv, forwards upstream command, and reports to Hub', async () => {
+    const dataDir = makeTempDir();
+    const hub = await startMockHub();
+
+    const parsed = extractCodexPayloadFromArgv([
+      '--flag',
+      JSON.stringify({
+        type: 'agent-turn-complete',
+        'thread-id': 'thr-1',
+        cwd: '/repo/a',
+        'last-assistant-message': 'Done!',
+      }),
+    ]);
+    assert.equal(parsed['thread-id'], 'thr-1');
+    const mapped = mapCodexPayload(parsed, ['arg1']);
+    assert.equal(mapped.tool, 'codex');
+    assert.equal(mapped.status, 'completed');
+    assert.equal(mapped.summary, 'Done!');
+
+    // Mock upstream command script that writes received args to a marker file
+    const markerPath = path.join(dataDir, 'upstream-called.json');
+    const mockUpstreamScript = path.join(dataDir, 'mock-upstream.mjs');
+    fs.writeFileSync(
+      mockUpstreamScript,
+      `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
+      'utf8',
+    );
+    const upstreamConfigPath = path.join(dataDir, 'codex-notify-upstream.json');
+    fs.writeFileSync(
+      upstreamConfigPath,
+      JSON.stringify([process.execPath, mockUpstreamScript, 'turn-ended']),
+      'utf8',
+    );
+
+    const codexArgJson = JSON.stringify({
+      type: 'agent-turn-complete',
+      'thread-id': 'codex-thr-42',
+      cwd: '/tmp/codex-proj',
+      'last-assistant-message': 'Implemented feature X',
+    });
+
+    const res = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'codex-notify-wrapper.mjs'),
+      [codexArgJson],
+      {
+        env: {
+          TELLME_DATA_DIR: dataDir,
+          TELLME_URL: hub.url,
+          TELLME_TOKEN: 'tok-codex',
+        },
+      },
+    );
+    assert.equal(res.code, 0);
+
+    // Upstream command must have been invoked with base arg + passthrough argv
+    assert.equal(fs.existsSync(markerPath), true);
+    const upstreamArgs = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    assert.deepEqual(upstreamArgs, ['turn-ended', codexArgJson]);
+
+    // Hub also received normalized codex report
+    assert.equal(hub.requests.length, 1);
+    assert.equal(hub.requests[0].body.tool, 'codex');
+    assert.equal(hub.requests[0].body.sessionId, 'codex-thr-42');
+    assert.equal(hub.requests[0].body.status, 'completed');
+    assert.equal(hub.requests[0].body.summary, 'Implemented feature X');
+  });
+
+  it('dispatches DSH Cordis session/event and session/disposed and ignores subagent by default', async () => {
+    const hub = await startMockHub();
+    const handlers = new Map();
+    const fakeCtx = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+    };
+
+    assert.equal(dshPlugin.name, 'tellme-dsh-plugin');
+    dshPlugin.apply(fakeCtx, {
+      hubUrl: hub.url,
+      token: 'dsh-tok',
+      hostAlias: 'Mac-DSH',
+      timeoutMs: 1000,
+    });
+
+    const onSessionEvent = handlers.get('session/event');
+    const onDisposed = handlers.get('session/disposed');
+    assert.equal(typeof onSessionEvent, 'function');
+    assert.equal(typeof onDisposed, 'function');
+
+    // Subagent should be skipped by default
+    onSessionEvent(
+      { header: { id: 'sub-1', origin: 'subagent', cwd: '/tmp' } },
+      { type: 'turn/start', data: {} },
+    );
+
+    // Main session events
+    onSessionEvent(
+      { header: { id: 'main-1', origin: 'user', cwd: '/tmp/dsh', title: 'DSH Task' } },
+      { type: 'approval/asked', data: { id: 'app-1', toolName: 'bash', reason: 'Run tests' } },
+    );
+    onSessionEvent(
+      { header: { id: 'main-1', origin: 'user', cwd: '/tmp/dsh', title: 'DSH Task' } },
+      { type: 'turn/end', data: { reason: { kind: 'error', message: 'Failed' } } },
+    );
+    onDisposed({ header: { id: 'main-1', origin: 'user', cwd: '/tmp/dsh' } });
+
+    // Wait briefly for async fire-and-forget fetch calls
+    for (let i = 0; i < 30 && hub.requests.length < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    assert.equal(hub.requests.length, 3);
+    assert.equal(hub.requests[0].headers.authorization, 'Bearer dsh-tok');
+    assert.equal(hub.requests[0].body.tool, 'deepseek_harness');
+    assert.equal(hub.requests[0].body.event, 'approval/asked');
+    assert.equal(hub.requests[0].body.summary, 'bash: Run tests');
+    assert.equal(hub.requests[1].body.event, 'turn/end');
+    assert.equal(hub.requests[2].body.event, 'session/disposed');
+  });
+});
+
+describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and uninstall', () => {
+  it('merges Claude, Antigravity, and single-line Codex configs in --home tmpdir without touching herdr or SkyComputerUseClient', async () => {
+    const fakeHome = makeTempDir('tellme-fake-home-');
+    const claudeDir = path.join(fakeHome, '.claude');
+    const geminiDir = path.join(fakeHome, '.gemini', 'config');
+    const codexDir = path.join(fakeHome, '.codex');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const claudeInitial = {
+      env: { ANTHROPIC_MODEL: 'claude-sonnet-4-5' },
+      modelPicker: { recent: ['sonnet'] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: '^(startup|resume|clear|compact|fork)$',
+            hooks: [
+              {
+                type: 'command',
+                command: "bash '/Users/minggle/.claude/hooks/herdr-agent-state.sh' session",
+                timeout: 10,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const claudePath = path.join(claudeDir, 'settings.json');
+    fs.writeFileSync(claudePath, `${JSON.stringify(claudeInitial, null, 2)}\n`, 'utf8');
+
+    const geminiInitial = {
+      herdr: {
+        PreInvocation: [
+          {
+            command: "bash '/Users/minggle/.gemini/config/hooks/herdr-agent-state.sh' session",
+            timeout: 10,
+            type: 'command',
+          },
+        ],
+      },
+    };
+    const geminiPath = path.join(geminiDir, 'hooks.json');
+    fs.writeFileSync(geminiPath, `${JSON.stringify(geminiInitial, null, 2)}\n`, 'utf8');
+
+    const skyBin =
+      '/Users/minggle/.codex/computer-use/Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient';
+    const codexInitialToml = [
+      `notify = ["${skyBin}", "turn-ended"]`,
+      'model_provider = "magpie"',
+      '',
+      '[mcp_servers.demo]',
+      'command = "node"',
+      'notify = ["keep-section-notify"]',
+      '',
+    ].join('\n');
+    const codexPath = path.join(codexDir, 'config.toml');
+    fs.writeFileSync(codexPath, codexInitialToml, 'utf8');
+
+    // Use a path with spaces to verify Windows/macOS quoting compatibility
+    const spacedNodePath = 'C:\\Program Files\\nodejs\\node.exe';
+
+    const installSummary = installAdapters({
+      homeDir: fakeHome,
+      nodePath: spacedNodePath,
+    });
+    assert.equal(installSummary.claude.action, 'updated');
+    assert.equal(installSummary.antigravity.action, 'updated');
+    assert.equal(installSummary.codex.action, 'updated');
+
+    // Verify backups created strictly inside fakeHome/.tellme/backups
+    const backupDir = path.join(fakeHome, '.tellme', 'backups');
+    assert.ok(fs.existsSync(path.join(backupDir, 'initial', 'claude-settings.json')));
+    assert.ok(fs.existsSync(path.join(backupDir, 'initial', 'gemini-hooks.json')));
+    assert.ok(fs.existsSync(path.join(backupDir, 'initial', 'codex-config.toml')));
+
+    // Verify Claude preserves herdr-agent-state.sh and env/modelPicker, and quotes spaced nodePath
+    const claudeAfter = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+    assert.deepEqual(claudeAfter.env, claudeInitial.env);
+    assert.deepEqual(claudeAfter.modelPicker, claudeInitial.modelPicker);
+    assert.equal(claudeAfter.hooks.SessionStart.length, 2);
+    assert.ok(claudeAfter.hooks.SessionStart[0].hooks[0].command.includes('herdr-agent-state.sh'));
+    const tellmeCmd = claudeAfter.hooks.SessionStart[1].hooks[0].command;
+    assert.ok(tellmeCmd.startsWith(`"${spacedNodePath}" "`));
+    assert.ok(tellmeCmd.includes('claude-adapter.mjs"'));
+    assert.equal(claudeAfter.hooks.Stop.length, 1);
+
+    // Verify Antigravity preserves herdr intact and adds tellme
+    const geminiAfter = JSON.parse(fs.readFileSync(geminiPath, 'utf8'));
+    assert.deepEqual(geminiAfter.herdr, geminiInitial.herdr);
+    assert.ok(geminiAfter.tellme.PreInvocation[0].command.startsWith(`"${spacedNodePath}" "`));
+    assert.ok(geminiAfter.tellme.Stop[0].command.endsWith('Stop'));
+
+    // Verify Codex saved upstream and preserved sections & section-level notify
+    const upstreamJson = JSON.parse(
+      fs.readFileSync(path.join(fakeHome, '.tellme', 'codex-notify-upstream.json'), 'utf8'),
+    );
+    assert.deepEqual(upstreamJson, [skyBin, 'turn-ended']);
+    const codexAfter = fs.readFileSync(codexPath, 'utf8');
+    assert.ok(codexAfter.includes('codex-notify-wrapper.mjs'));
+    assert.ok(codexAfter.includes('[mcp_servers.demo]'));
+    assert.ok(codexAfter.includes('notify = ["keep-section-notify"]'));
+
+    // Idempotent second install does not duplicate hooks
+    const secondInstall = installAdapters({ homeDir: fakeHome, nodePath: spacedNodePath });
+    assert.equal(secondInstall.claude.action, 'unchanged');
+    assert.equal(secondInstall.antigravity.action, 'unchanged');
+    assert.equal(secondInstall.codex.action, 'unchanged');
+
+    // Uninstall via CLI --home <tmpdir> --uninstall
+    const uninstallCli = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'install-adapters.mjs'),
+      ['--home', fakeHome, '--uninstall'],
+    );
+    assert.equal(uninstallCli.code, 0);
+    const uninstallSummary = JSON.parse(uninstallCli.stdout);
+    assert.equal(uninstallSummary.claude.action, 'uninstalled');
+    assert.equal(uninstallSummary.antigravity.action, 'uninstalled');
+    assert.equal(uninstallSummary.codex.action, 'uninstalled');
+
+    // Verify exact restoration
+    const claudeRestored = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+    assert.deepEqual(claudeRestored, claudeInitial);
+
+    const geminiRestored = JSON.parse(fs.readFileSync(geminiPath, 'utf8'));
+    assert.deepEqual(geminiRestored, geminiInitial);
+
+    const codexRestored = fs.readFileSync(codexPath, 'utf8');
+    assert.equal(codexRestored, codexInitialToml);
+  });
+
+  it('parses and restores multiline TOML notify arrays with comments cleanly', () => {
+    const fakeHome = makeTempDir('tellme-multiline-toml-');
+    const codexDir = path.join(fakeHome, '.codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const multilineToml = [
+      '# Top-level Codex config',
+      'notify = [',
+      '  "/Applications/SkyComputerUseClient", # upstream binary',
+      '  "turn-ended",',
+      ']',
+      'model_reasoning_effort = "high"',
+      '',
+      '[hooks.state]',
+      'enabled = true',
+      '',
+    ].join('\n');
+    const codexPath = path.join(codexDir, 'config.toml');
+    fs.writeFileSync(codexPath, multilineToml, 'utf8');
+
+    const block = findTopLevelCodexNotify(multilineToml);
+    assert.ok(block);
+    assert.deepEqual(parseTomlStringArray(multilineToml.slice(block.arrayStart, block.arrayEnd)), [
+      '/Applications/SkyComputerUseClient',
+      'turn-ended',
+    ]);
+
+    const res = installAdapters({ homeDir: fakeHome });
+    assert.equal(res.codex.action, 'updated');
+    assert.deepEqual(res.codex.upstream, ['/Applications/SkyComputerUseClient', 'turn-ended']);
+
+    const afterInstall = fs.readFileSync(codexPath, 'utf8');
+    assert.ok(afterInstall.includes('codex-notify-wrapper.mjs'));
+    assert.ok(afterInstall.includes('model_reasoning_effort = "high"'));
+    assert.ok(afterInstall.includes('[hooks.state]'));
+
+    const unRes = uninstallAdapters({ homeDir: fakeHome });
+    assert.equal(unRes.codex.action, 'uninstalled');
+    const afterUninstall = fs.readFileSync(codexPath, 'utf8');
+    assert.ok(afterUninstall.includes('notify = ["/Applications/SkyComputerUseClient", "turn-ended"]'));
+    assert.ok(afterUninstall.includes('model_reasoning_effort = "high"'));
+    assert.ok(afterUninstall.includes('[hooks.state]'));
+  });
+});
