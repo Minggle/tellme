@@ -782,14 +782,12 @@ final class FloatingToastManager {
         switch status {
         case "waiting_input":
             accentColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-            autoDismissSeconds = nil // Sticky until clicked or closed
         case "error":
             accentColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
-            autoDismissSeconds = nil // Sticky until clicked or closed
         default:
             accentColor = NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0)
-            autoDismissSeconds = 20.0
         }
+        autoDismissSeconds = nil // All notifications stay until manually clicked or dismissed
 
         let width: CGFloat = 352
         let height: CGFloat = 92
@@ -862,9 +860,7 @@ final class FloatingToastManager {
         subField.lineBreakMode = .byTruncatingTail
         container.addSubview(subField)
 
-        let footerText = (autoDismissSeconds == nil)
-            ? (subtitle.isEmpty ? "需确认 · 点击卡片打开面板或点 ✕ 关闭" : body)
-            : (subtitle.isEmpty ? "点击查看会话列表（20s 后自动隐藏）" : body)
+        let footerText = subtitle.isEmpty ? "点击卡片打开面板或点 ✕ 关闭" : body
         let bodyField = NSTextField(labelWithString: footerText)
         bodyField.frame = NSRect(x: 16, y: 12, width: width - 28, height: 18)
         bodyField.font = NSFont.systemFont(ofSize: 11)

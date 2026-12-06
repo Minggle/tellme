@@ -84,6 +84,42 @@ export function isSubagentTranscript(transcriptPath) {
   return false;
 }
 
+export function readAnnotationTitle(sessionId, transcriptPath = '') {
+  if (!sessionId || typeof sessionId !== 'string') return '';
+  const candidates = [];
+  if (transcriptPath && typeof transcriptPath === 'string') {
+    const m = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
+    if (m) {
+      candidates.push(path.join(m[1], 'annotations', `${sessionId}.pbtxt`));
+    }
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  if (home) {
+    candidates.push(path.join(home, '.gemini', 'antigravity', 'annotations', `${sessionId}.pbtxt`));
+    candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'annotations', `${sessionId}.pbtxt`));
+    candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'annotations', `${sessionId}.pbtxt`));
+  }
+
+  const seen = new Set();
+  for (const filePath of candidates) {
+    if (seen.has(filePath)) continue;
+    seen.add(filePath);
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const text = fs.readFileSync(filePath, 'utf8');
+      const match = text.match(/\btitle\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (match && match[1]) {
+        const unescaped = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+        const cleaned = cleanTitleText(unescaped, 60);
+        if (cleaned) return cleaned;
+      }
+    } catch {
+      // Ignore unreadable annotation file
+    }
+  }
+  return '';
+}
+
 export function readFirstUserInput(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return '';
   const candidates = [transcriptPath];
@@ -177,6 +213,7 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
   const sessionName =
     cleanTitleText(resolvedSessionName) ||
     cleanTitleText(data.title) ||
+    readAnnotationTitle(sessionId, transcriptPath) ||
     readFirstUserInput(transcriptPath);
   const title = formatProjectSessionTitle(cwd, sessionName);
 

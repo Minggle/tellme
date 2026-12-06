@@ -807,12 +807,24 @@ function renderControls() {
   updateWakeLockUI();
 }
 
+function formatDisplayTitle(session) {
+  const rawTitle = String(session.title || '').trim();
+  const project = basename(session.cwd);
+  if (!project) return rawTitle || TOOL_META[session.tool]?.label || session.tool;
+  if (rawTitle.startsWith('【')) return rawTitle;
+  if (!rawTitle || rawTitle.toLowerCase() === project.toLowerCase()) {
+    return `【${project}】新会话`;
+  }
+  return `【${project}】${rawTitle}`;
+}
+
 function renderSessionCardHtml(session, showToolTag) {
   const vs = getVisualState(session);
   const toolMeta = TOOL_META[session.tool] || { label: session.tool, shortLabel: session.tool };
   const osTag = formatHostOsTag(session.hostOs);
   const hostLabel = osTag ? `${session.host} · ${osTag}` : session.host;
   const cwdShort = basename(session.cwd);
+  const displayTitle = formatDisplayTitle(session);
   const summaryText = session.summary || (cwdShort ? `工作目录：${session.cwd}` : '');
   const isRunning = session.status === 'running';
   const startTs = session.startedAt || session.updatedAt;
@@ -826,12 +838,12 @@ function renderSessionCardHtml(session, showToolTag) {
       data-visual="${vs.key}"
       tabindex="0"
       role="button"
-      aria-label="${escapeHtml(session.title)} - ${vs.label}"
+      aria-label="${escapeHtml(displayTitle)} - ${vs.label}"
     >
       <div class="session-top">
         <div class="session-title-row">
           <span class="state-dot" aria-hidden="true"></span>
-          <span class="session-title" title="${escapeHtml(session.title)}">${escapeHtml(session.title)}</span>
+          <span class="session-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
         </div>
         <div class="session-right-meta">
           ${isRunning ? `<span class="elapsed-badge" data-elapsed-start="${startTs}">${elapsedText}</span>` : ''}
