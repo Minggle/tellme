@@ -850,6 +850,14 @@ function renderSessionCardHtml(session, showToolTag) {
             data-session-id="${escapeHtml(session.id)}"
             title="唤起对应工具窗口并标为已读"
           >唤起</button>
+          <button
+            type="button"
+            class="dismiss-btn"
+            data-action="delete"
+            data-session-id="${escapeHtml(session.id)}"
+            title="关闭并移除此会话记录"
+            aria-label="移除会话"
+          >✕</button>
         </div>
       </div>
     </article>
@@ -1055,6 +1063,18 @@ async function markGroupReadAll(tool) {
   } catch (err) {
     if (err.message !== 'unauthorized') {
       showToast(`本组已读失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function deleteSessionRecord(sessionId) {
+  try {
+    state.sessionsMap.delete(sessionId);
+    renderAll();
+    await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      showToast(`移除会话失败：${err.message}`, 'error');
     }
   }
 }
@@ -1428,6 +1448,14 @@ els.sessionsRoot.addEventListener('click', (e) => {
     e.stopPropagation();
     const tool = groupBtn.dataset.tool;
     if (tool) markGroupReadAll(tool);
+    return;
+  }
+
+  const deleteBtn = e.target.closest('[data-action="delete"]');
+  if (deleteBtn) {
+    e.stopPropagation();
+    const sessionId = deleteBtn.dataset.sessionId;
+    if (sessionId) deleteSessionRecord(sessionId);
     return;
   }
 

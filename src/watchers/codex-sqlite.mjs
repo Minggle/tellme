@@ -54,16 +54,19 @@ function readSessionIndexTitles(dbPath) {
 function pickThreadTitle(row, indexTitles) {
   const fromIndex = indexTitles.get(String(row.id)) || '';
   const candidates = [row.name, row.title, fromIndex, row.first_user_message];
+  let sessionName = '';
   for (const cand of candidates) {
     if (typeof cand === 'string' && cand.trim()) {
       const cleaned = cand.trim().replace(/\s+/g, ' ');
-      return cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned;
+      sessionName = cleaned.length > 60 ? `${cleaned.slice(0, 59)}…` : cleaned;
+      break;
     }
   }
-  if (row.cwd) {
-    return path.basename(String(row.cwd));
+  const project = row.cwd ? path.basename(String(row.cwd)) : '';
+  if (project && sessionName && !sessionName.startsWith('【') && sessionName.toLowerCase() !== project.toLowerCase()) {
+    return `【${project}】${sessionName}`;
   }
-  return 'Codex';
+  return sessionName || (project ? `【${project}】` : 'Codex');
 }
 
 function toTimestampMs(row) {
@@ -88,6 +91,7 @@ export function createCodexSqliteWatcher(options = {}) {
     config = {},
     dbPath = options.dbPath || config?.watchers?.codexSqlitePath || '',
     pollMs = Number(options.pollMs || config?.watchers?.codexPollMs) || 2500,
+    staleRunningMs = Number(options.staleRunningMs || config?.watchers?.codexStaleRunningMs) || 90_000,
     host = options.host || config?.hostAlias,
     hostOs = options.hostOs || config?.os || process.platform,
     onEvent,
@@ -316,6 +320,9 @@ export function createCodexSqliteWatcher(options = {}) {
         store?.setState?.('watcher:codex_watermark_ms', watermarkMs);
       }
 
+      // Reconcile stale running Codex sessions (e.g. force-quit without turn-ended)
+      reconcileStaleRunning();
+
       status.status = 'watching';
       status.error = null;
       return { polled: true, initial: false, watermarkMs, ingested };
@@ -334,6 +341,37 @@ export function createCodexSqliteWatcher(options = {}) {
           db.close();
         } catch {
           // ignore close error
+        }
+      }
+    }
+  }
+
+  function reconcileStaleRunning() {
+    if (!store || typeof store.listSessions !== 'function') return;
+    const now = Date.now();
+    const codexSessions = store.listSessions({ tool: 'codex', host });
+    for (const sess of codexSessions) {
+      if (sess.status !== 'running') continue;
+      const rolloutMtime = getRolloutMtimeMs(sess.transcriptPath);
+      const lastActivity = Math.max(Number(sess.updatedAt) || 0, rolloutMtime || 0);
+      if (lastActivity > 0 && now - lastActivity >= staleRunningMs) {
+        const res = store.ingestEvent(
+          {
+            tool: 'codex',
+            host: sess.host,
+            hostOs: sess.hostOs,
+            sessionId: sess.rawSessionId,
+            event: 'session_idle',
+            status: 'idle',
+            title: sess.title,
+            cwd: sess.cwd,
+            transcriptPath: sess.transcriptPath,
+            timestamp: now,
+          },
+          { host: sess.host, hostOs: sess.hostOs },
+        );
+        if (res && typeof onEvent === 'function') {
+          onEvent(res);
         }
       }
     }

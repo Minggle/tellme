@@ -628,6 +628,31 @@ export function createTellMeServer(options = {}) {
         return;
       }
 
+      // DELETE /api/sessions/:id
+      const deleteSessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+      if (method === 'DELETE' && deleteSessionMatch) {
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(deleteSessionMatch[1]);
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          return;
+        }
+        const deleted = store.deleteSession(sessionId);
+        if (!deleted) {
+          sendJson(res, 404, { ok: false, error: 'not_found' });
+          return;
+        }
+        const snap = buildSnapshot();
+        broadcast('state_change', {
+          reason: 'delete',
+          sessionId,
+          ...snap,
+        });
+        sendJson(res, 200, { ok: true, deleted: true, sessionId });
+        return;
+      }
+
       // POST /api/tools/:tool/read-all
       const toolReadMatch = pathname.match(/^\/api\/tools\/([^/]+)\/read-all$/);
       if (method === 'POST' && toolReadMatch) {

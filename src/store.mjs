@@ -451,6 +451,11 @@ export class TellMeStore {
     }));
   }
 
+  deleteSession(sessionId) {
+    const info = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(String(sessionId));
+    return Number(info?.changes || 0) > 0;
+  }
+
   close() {
     if (!this._closed) {
       this._closed = true;

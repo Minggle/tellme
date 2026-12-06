@@ -1382,3 +1382,28 @@ body.mode-menubar .pair-qr-box {
   width: 168px;
   height: 168px;
 }
+
+.session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dismiss-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(30, 41, 59, 0.65);
+  color: #94A3B8;
+  border-radius: 7px;
+  padding: 4px 7px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.dismiss-btn:hover {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #FCA5A5;
+}
