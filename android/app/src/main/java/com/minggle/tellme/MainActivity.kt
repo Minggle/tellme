@@ -232,7 +232,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val urlInput = EditText(this).apply {
-            hint = "Hub 地址（例如 http://100.114.173.27:3789）"
+            hint = "Hub 地址（例如 http://100.64.0.10:3789）"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setText(prefs.hubUrl)
         }

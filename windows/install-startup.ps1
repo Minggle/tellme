@@ -5,7 +5,7 @@
     'hub'    - Starts local TellMe Hub (node src/server.mjs), TellMeTray, and win-notify-watcher.
     'client' - Starts TellMeTray and win-notify-watcher only (e.g. connecting to Mac Hub over Tailscale).
 .PARAMETER HubUrl
-    Optional Hub URL to persist into ~/.tellme/config.json (e.g. http://100.114.173.27:3789).
+    Optional Hub URL to persist into ~/.tellme/config.json (e.g. http://100.64.0.10:3789).
 .PARAMETER Token
     Optional shared TELLME_TOKEN to persist into ~/.tellme/config.json.
 .PARAMETER NoStartNow
