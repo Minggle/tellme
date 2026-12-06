@@ -218,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private var openHoverTimer: Timer?
     private var closeHoverTimer: Timer?
+    private var outsideClickMonitor: Any?
 
     private var isPinned = false
     private var isMuted = false
@@ -247,6 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sseTask?.cancel()
         openHoverTimer?.invalidate()
         closeHoverTimer?.invalidate()
+        removeOutsideClickMonitor()
     }
 
     // MARK: - Setup
@@ -379,6 +381,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
     }
 
+    private func installOutsideClickMonitor() {
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.popover.isShown else { return }
+                self.isPinned = false
+                self.closePopover()
+                self.updateStatusDisplay()
+            }
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
     private func showPopover() {
         guard let button = statusItem.button else { return }
         openHoverTimer?.invalidate()
@@ -390,11 +411,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 popoverController.load(url: url)
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            installOutsideClickMonitor()
         }
     }
 
     private func closePopover() {
         cancelCloseTimer()
+        removeOutsideClickMonitor()
         if popover.isShown {
             popover.performClose(nil)
         }
