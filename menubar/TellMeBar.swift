@@ -711,16 +711,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 content: content,
                 trigger: nil
             )
-            UNUserNotificationCenter.current().add(request) { error in
-                if error != nil {
-                    Task { @MainActor in
-                        Self.sendOsascriptNotification(title: title, subtitle: subtitle, body: body)
-                    }
-                }
-            }
-        } else {
-            Self.sendOsascriptNotification(title: title, subtitle: subtitle, body: body)
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
         }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor [weak self] in
+            self?.isPinned = true
+            self?.showPopover()
+        }
+        completionHandler()
     }
 
     private static func displayToolName(_ tool: String) -> String {
@@ -733,27 +737,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         case "chatgpt": return "ChatGPT"
         default: return tool
         }
-    }
-
-    private static func sendOsascriptNotification(title: String, subtitle: String, body: String) {
-        let script = """
-        on run argv
-          set notifBody to item 1 of argv
-          set notifTitle to item 2 of argv
-          set notifSub to item 3 of argv
-          if notifSub is "" then
-            display notification notifBody with title notifTitle sound name "Glass"
-          else
-            display notification notifBody with title notifTitle subtitle notifSub sound name "Glass"
-          end if
-        end run
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script, body, title, subtitle]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
     }
 
     @objc private func menuOpenPairTab() {
