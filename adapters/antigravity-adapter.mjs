@@ -84,7 +84,79 @@ export function isSubagentTranscript(transcriptPath) {
   return false;
 }
 
-export function mapAntigravityHook(stdinData = {}, argv = []) {
+export function readFirstUserInput(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  const candidates = [transcriptPath];
+  if (transcriptPath.endsWith('transcript_full.jsonl')) {
+    candidates.unshift(transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl'));
+  }
+
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(8192);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        if (bytesRead <= 0) return '';
+        const firstLine = buf.toString('utf8', 0, bytesRead).split(/\r?\n/, 1)[0]?.trim();
+        if (!firstLine) return '';
+        const parsed = JSON.parse(firstLine);
+        if (parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
+          return cleanTitleText(parsed.content, 48);
+        }
+        return '';
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Ignore unreadable transcript
+    }
+  }
+  return '';
+}
+
+export async function fetchConversationTitle(sessionId, env = process.env) {
+  const addr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!addr || !csrf || !sessionId) return '';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 350);
+  try {
+    const res = await fetch(`http://${addr}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify({ conversationId: sessionId }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return '';
+    const json = await res.json();
+    const conv = json?.conversation || json || {};
+    const title = cleanTitleText(conv?.annotations?.title || conv?.metadata?.title || '', 60);
+    if (title) return title;
+    return cleanTitleText(conv?.state?.summary || '', 48);
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function formatProjectSessionTitle(cwd, sessionName) {
+  const project = cwd ? path.basename(cwd) : '';
+  const name = cleanTitleText(sessionName, 60);
+  if (project && name && name.toLowerCase() !== project.toLowerCase()) {
+    return `${project} - ${name}`;
+  }
+  return name || project;
+}
+
+export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionName = '') {
   const data = stdinData && typeof stdinData === 'object' && !Array.isArray(stdinData) ? stdinData : {};
   const transcriptPath = String(
     data.transcriptPath ||
@@ -99,10 +171,11 @@ export function mapAntigravityHook(stdinData = {}, argv = []) {
   ).trim();
   const event = resolveAntigravityEvent(argv, data);
   const tool = detectAntigravityTool(data);
-  const title =
+  const sessionName =
+    cleanTitleText(resolvedSessionName) ||
     cleanTitleText(data.title) ||
-    cleanTitleText(data.lastUserInput || data.last_user_input) ||
-    (cwd ? path.basename(cwd) : '');
+    readFirstUserInput(transcriptPath);
+  const title = formatProjectSessionTitle(cwd, sessionName);
 
   return {
     tool,
@@ -123,12 +196,16 @@ async function runCli() {
   try {
     const raw = await readStdinText(400);
     const parsed = tryParseJson(raw) || {};
-    const payload = mapAntigravityHook(parsed, process.argv.slice(2));
+    const initial = mapAntigravityHook(parsed, process.argv.slice(2));
     const includeSubagents = process.env.TELLME_INCLUDE_SUBAGENTS === '1';
-    if (!includeSubagents && isSubagentTranscript(payload.transcriptPath)) {
-      debugLog('Skipping internal subagent session:', payload.sessionId);
+    if (!includeSubagents && isSubagentTranscript(initial.transcriptPath)) {
+      debugLog('Skipping internal subagent session:', initial.sessionId);
       return;
     }
+    const fetchedTitle = await fetchConversationTitle(initial.sessionId);
+    const payload = fetchedTitle
+      ? mapAntigravityHook(parsed, process.argv.slice(2), fetchedTitle)
+      : initial;
     await reportEvent(payload);
   } catch (err) {
     debugLog('Adapter error:', err?.message || err);

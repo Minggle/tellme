@@ -279,13 +279,17 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
     assert.equal(res2.stdout, '{}\n');
   });
 
-  it('uses lastUserInput as title and skips internal subagent transcripts by default', async () => {
-    const mapped = mapAntigravityHook({
-      conversationId: 'conv-user-1',
-      cwd: '/Volumes/Data-SSD/coding-space/tellme',
-      lastUserInput: '  帮我优化一下 Antigravity 的会话标题显示\n不要全都叫目录名  ',
-    });
-    assert.equal(mapped.title, '帮我优化一下 Antigravity 的会话标题显示 不要全都叫目录名');
+  it('formats title as project - sessionName (ignoring transient lastUserInput) and skips subagents', async () => {
+    const mapped = mapAntigravityHook(
+      {
+        conversationId: 'conv-user-1',
+        cwd: '/Volumes/Data-SSD/coding-space/tellme',
+        lastUserInput: '这一句上一轮对话不应该当标题',
+      },
+      [],
+      'AI Tool Session Monitor Solution',
+    );
+    assert.equal(mapped.title, 'tellme - AI Tool Session Monitor Solution');
 
     const dataDir = makeTempDir();
     const hub = await startMockHub();
