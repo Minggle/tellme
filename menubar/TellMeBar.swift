@@ -663,16 +663,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     // MARK: - Native Notifications
 
     private func dispatchNotification(for session: [String: Any]) {
+        let sessionId = (session["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? UUID().uuidString
         let tool = (session["tool"] as? String) ?? "AI"
         let status = (session["status"] as? String) ?? ""
-        let sessionTitle = (session["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTitle = (session["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cwd = (session["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let summary = (session["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let host = (session["host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let sessionTitle = Self.formatProjectSessionTitle(rawTitle: rawTitle, cwd: cwd)
 
         let statusLabel: String
         switch status {
         case "waiting_input":
-            statusLabel = "需要确认"
+            statusLabel = "等待确认"
         case "error":
             statusLabel = "执行异常"
         default:
@@ -680,12 +684,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
 
         let toolLabel = Self.displayToolName(tool)
-        let title = "TellMe · \(toolLabel)\(statusLabel)"
-        let subtitle = host.isEmpty ? sessionTitle : (sessionTitle.isEmpty ? host : "\(sessionTitle) (\(host))")
-        let body = summary.isEmpty ? (sessionTitle.isEmpty ? "\(toolLabel) 状态更新：\(statusLabel)" : sessionTitle) : summary
+        let localHost = ProcessInfo.processInfo.hostName
+        let isRemoteHost = !host.isEmpty && host.lowercased() != localHost.lowercased()
+        let title = isRemoteHost ? "\(toolLabel) · \(statusLabel) [\(host)]" : "\(toolLabel) · \(statusLabel)"
+        let subtitle = sessionTitle.isEmpty ? (isRemoteHost ? host : toolLabel) : sessionTitle
+        let body = summary.isEmpty ? "点击卡片打开面板或点 ✕ 关闭" : summary
 
-        // Always show a non-activating floating banner at top-right so notifications are never silently swallowed by macOS Focus/permissions
+        // Always show a stacked non-activating floating banner at top-right (never overwrites other sessions)
         FloatingToastManager.shared.show(
+            key: sessionId,
             status: status,
             title: title,
             subtitle: subtitle,
@@ -727,6 +734,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         completionHandler()
     }
 
+    private static func formatProjectSessionTitle(rawTitle: String, cwd: String) -> String {
+        let project = cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent
+        if project.isEmpty { return rawTitle }
+        if rawTitle.hasPrefix("【") { return rawTitle }
+        if rawTitle.isEmpty || rawTitle.lowercased() == project.lowercased() {
+            return "【\(project)】新会话"
+        }
+        return "【\(project)】\(rawTitle)"
+    }
+
     private static func displayToolName(_ tool: String) -> String {
         switch tool {
         case "claude": return "Claude Code"
@@ -754,29 +771,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     @objc private func menuSendTestNotification() {
         dispatchNotification(for: [
+            "id": "test-\(UUID().uuidString)",
             "tool": "antigravity",
             "status": "completed",
-            "title": "TellMe 测试通知",
-            "summary": "右上角悬浮通知与提示音工作正常（点击可展开列表）",
-            "host": Host.current().localizedName ?? "Mac"
+            "cwd": "/Volumes/Data-SSD/coding-space/tellme",
+            "title": "测试多卡堆叠通知",
+            "summary": "多条通知会从右上角依次堆叠，互不挤掉，点 ✕ 手工关闭"
         ])
     }
 }
 
-// MARK: - Non-Activating Top-Right Floating Notification Banner
+// MARK: - Stacked Non-Activating Top-Right Floating Notification Banners
 
 @MainActor
 final class FloatingToastManager {
     static let shared = FloatingToastManager()
 
-    private var activePanel: NSPanel?
-    private var dismissTimer: Timer?
-    private var autoDismissSeconds: TimeInterval?
+    private struct ToastItem {
+        let key: String
+        let panel: NSPanel
+    }
+
+    private var items: [ToastItem] = []
+    private let cardWidth: CGFloat = 356
+    private let cardHeight: CGFloat = 92
+    private let cardGap: CGFloat = 10
+    private let maxVisibleCards = 6
 
     private init() {}
 
-    func show(status: String, title: String, subtitle: String, body: String, onClick: @escaping () -> Void) {
-        dismiss()
+    func show(key: String, status: String, title: String, subtitle: String, body: String, onClick: @escaping () -> Void) {
+        // Replace existing card for the same session key without disturbing other sessions
+        if let existingIdx = items.firstIndex(where: { $0.key == key }) {
+            let old = items.remove(at: existingIdx)
+            old.panel.orderOut(nil)
+        }
+
+        // Keep stack bounded to maxVisibleCards (drop oldest at bottom if exceeded)
+        while items.count >= maxVisibleCards {
+            let dropped = items.removeLast()
+            dropped.panel.orderOut(nil)
+        }
 
         let accentColor: NSColor
         switch status {
@@ -787,21 +822,9 @@ final class FloatingToastManager {
         default:
             accentColor = NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0)
         }
-        autoDismissSeconds = nil // All notifications stay until manually clicked or dismissed
-
-        let width: CGFloat = 352
-        let height: CGFloat = 92
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let frame = NSRect(
-            x: visible.maxX - width - 16,
-            y: visible.maxY - height - 12,
-            width: width,
-            height: height
-        )
 
         let panel = NSPanel(
-            contentRect: frame,
+            contentRect: NSRect(x: 0, y: 0, width: cardWidth, height: cardHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -813,20 +836,10 @@ final class FloatingToastManager {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        let container = ToastClickView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let container = ToastClickView(frame: NSRect(x: 0, y: 0, width: cardWidth, height: cardHeight))
         container.onClick = { [weak self] in
-            self?.dismiss()
+            self?.dismiss(key: key)
             onClick()
-        }
-        container.onHoverChanged = { [weak self] hovering in
-            Task { @MainActor in
-                if hovering {
-                    self?.dismissTimer?.invalidate()
-                    self?.dismissTimer = nil
-                } else {
-                    self?.scheduleAutoDismissIfNeeded()
-                }
-            }
         }
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.10, blue: 0.16, alpha: 0.96).cgColor
@@ -834,44 +847,45 @@ final class FloatingToastManager {
         container.layer?.borderWidth = 1
         container.layer?.borderColor = accentColor.withAlphaComponent(0.55).cgColor
 
-        let accentBar = NSView(frame: NSRect(x: 0, y: 0, width: 5, height: height))
+        let accentBar = NSView(frame: NSRect(x: 0, y: 0, width: 5, height: cardHeight))
         accentBar.wantsLayer = true
         accentBar.layer?.backgroundColor = accentColor.cgColor
         container.addSubview(accentBar)
 
         let titleField = NSTextField(labelWithString: title)
-        titleField.frame = NSRect(x: 16, y: height - 28, width: width - 48, height: 20)
+        titleField.frame = NSRect(x: 16, y: cardHeight - 28, width: cardWidth - 48, height: 20)
         titleField.font = NSFont.boldSystemFont(ofSize: 13)
         titleField.textColor = .white
         titleField.lineBreakMode = .byTruncatingTail
         container.addSubview(titleField)
 
-        let closeBtn = ToastCloseButton(frame: NSRect(x: width - 28, y: height - 28, width: 20, height: 20))
+        let closeBtn = ToastCloseButton(frame: NSRect(x: cardWidth - 28, y: cardHeight - 28, width: 20, height: 20))
         closeBtn.onClose = { [weak self] in
-            self?.dismiss()
+            self?.dismiss(key: key)
         }
         container.addSubview(closeBtn)
 
-        let subText = subtitle.isEmpty ? body : subtitle
-        let subField = NSTextField(labelWithString: subText)
-        subField.frame = NSRect(x: 16, y: height - 51, width: width - 28, height: 18)
-        subField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        subField.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
+        let subField = NSTextField(labelWithString: subtitle)
+        subField.frame = NSRect(x: 16, y: cardHeight - 51, width: cardWidth - 28, height: 18)
+        subField.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        subField.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
         subField.lineBreakMode = .byTruncatingTail
         container.addSubview(subField)
 
-        let footerText = subtitle.isEmpty ? "点击卡片打开面板或点 ✕ 关闭" : body
-        let bodyField = NSTextField(labelWithString: footerText)
-        bodyField.frame = NSRect(x: 16, y: 12, width: width - 28, height: 18)
+        let bodyField = NSTextField(labelWithString: body)
+        bodyField.frame = NSRect(x: 16, y: 12, width: cardWidth - 28, height: 18)
         bodyField.font = NSFont.systemFont(ofSize: 11)
-        bodyField.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        bodyField.textColor = NSColor(calibratedWhite: 0.68, alpha: 1.0)
         bodyField.lineBreakMode = .byTruncatingTail
         container.addSubview(bodyField)
 
         panel.contentView = container
         panel.alphaValue = 0
+
+        // Insert newest at top of stack
+        items.insert(ToastItem(key: key, panel: panel), at: 0)
+        relayout(animated: true)
         panel.orderFrontRegardless()
-        activePanel = panel
 
         NSSound(named: NSSound.Name("Glass"))?.play()
 
@@ -879,59 +893,45 @@ final class FloatingToastManager {
             ctx.duration = 0.18
             panel.animator().alphaValue = 1
         }
-
-        scheduleAutoDismissIfNeeded()
     }
 
-    private func scheduleAutoDismissIfNeeded() {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
-        guard let seconds = autoDismissSeconds else { return }
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.dismiss()
-            }
+    func dismiss(key: String) {
+        guard let idx = items.firstIndex(where: { $0.key == key }) else { return }
+        let removed = items.remove(at: idx)
+        removed.panel.orderOut(nil)
+        relayout(animated: true)
+    }
+
+    func dismissAll() {
+        for item in items {
+            item.panel.orderOut(nil)
         }
+        items.removeAll()
     }
 
-    func dismiss() {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
-        autoDismissSeconds = nil
-        if let panel = activePanel {
-            panel.orderOut(nil)
-            activePanel = nil
+    private func relayout(animated: Bool) {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = visible.maxX - cardWidth - 16
+        var topY = visible.maxY - 12
+
+        for item in items {
+            let target = NSRect(x: x, y: topY - cardHeight, width: cardWidth, height: cardHeight)
+            if animated && item.panel.isVisible {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    item.panel.animator().setFrame(target, display: true)
+                }
+            } else {
+                item.panel.setFrame(target, display: true)
+            }
+            topY -= (cardHeight + cardGap)
         }
     }
 }
 
 private final class ToastClickView: NSView {
     var onClick: (() -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
-    private var tracking: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = tracking {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onHoverChanged?(false)
-    }
 
     override func mouseDown(with event: NSEvent) {
         onClick?()

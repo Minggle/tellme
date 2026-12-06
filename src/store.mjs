@@ -98,10 +98,29 @@ function nonEmpty(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : '';
 }
 
+function isGenericTitle(title, fromCwd, fromTool) {
+  const t = nonEmpty(title);
+  if (!t) return true;
+  const lower = t.toLowerCase();
+  if (fromCwd && (lower === fromCwd.toLowerCase() || lower === `【${fromCwd.toLowerCase()}】`)) {
+    return true;
+  }
+  if (fromTool && lower === fromTool.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
 function resolveTitle({ eventTitle, existingTitle, cwd, tool }) {
   const fromCwd = cwd ? path.basename(cwd) : '';
   const fromTool = TOOL_META[tool]?.label || tool;
-  return nonEmpty(eventTitle) || nonEmpty(existingTitle) || nonEmpty(fromCwd) || fromTool;
+  const incoming = nonEmpty(eventTitle);
+  const existing = nonEmpty(existingTitle);
+  // Never downgrade a specific session title back to a bare directory/tool name
+  if (existing && !isGenericTitle(existing, fromCwd, fromTool) && isGenericTitle(incoming, fromCwd, fromTool)) {
+    return existing;
+  }
+  return incoming || existing || nonEmpty(fromCwd) || fromTool;
 }
 
 export class TellMeStore {
