@@ -1324,3 +1324,61 @@ body.mode-menubar .toast-container {
   bottom: 8px;
   max-width: none;
 }
+
+/* =========================================================
+   Inline Mobile Pairing Tab Panel (Menubar, Tray & Web)
+   ========================================================= */
+.pair-panel {
+  max-width: 460px;
+  margin: 0 auto;
+}
+
+.pair-card {
+  background: var(--bg-surface, #131A26);
+  border: 1px solid var(--border-subtle, #1E293B);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pair-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pair-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary, #F8FAFC);
+}
+
+.pair-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #34D399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.pair-qr-box {
+  width: 196px;
+  height: 196px;
+  margin: 0 auto;
+}
+
+body.mode-menubar .pair-card {
+  padding: 10px;
+  gap: 8px;
+}
+
+body.mode-menubar .pair-qr-box {
+  width: 168px;
+  height: 168px;
+}

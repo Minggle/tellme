@@ -138,20 +138,38 @@ class MainActivity : AppCompatActivity() {
         applyKeepScreenOn()
         requestNotificationPermissionIfNeeded()
 
-        if (prefs.isConfigured()) {
-            loadDashboard()
-            syncBackgroundService()
-        } else {
-            showSettingsDialog()
+        if (!handlePairingIntent(intent)) {
+            if (prefs.isConfigured()) {
+                loadDashboard()
+                syncBackgroundService()
+            } else {
+                showSettingsDialog()
+            }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (prefs.isConfigured()) {
+        if (!handlePairingIntent(intent) && prefs.isConfigured()) {
             webView.reload()
         }
+    }
+
+    private fun handlePairingIntent(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (data.scheme != "tellme" || data.host != "pair") return false
+        val rawUrl = data.getQueryParameter("url")?.trim().orEmpty()
+        if (rawUrl.isEmpty()) return false
+        val rawToken = data.getQueryParameter("token")?.trim().orEmpty()
+
+        prefs.hubUrl = rawUrl
+        prefs.token = rawToken
+        prefs.backgroundServiceEnabled = true
+        syncBackgroundService()
+        loadDashboard()
+        Toast.makeText(this, "已扫码配对：${prefs.hubUrl}", Toast.LENGTH_LONG).show()
+        return true
     }
 
     override fun onDestroy() {

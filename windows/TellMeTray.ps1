@@ -366,11 +366,13 @@ function New-HeaderButton {
     return $btn
 }
 
-$btnReadAll = New-HeaderButton -Text '全部已读' -X 196 -W 64
-$btnMute    = New-HeaderButton -Text '静音'     -X 264 -W 44
-$btnWeb     = New-HeaderButton -Text '看板'     -X 312 -W 42
-$btnPin     = New-HeaderButton -Text '钉'       -X 358 -W 24
+$btnReadAll = New-HeaderButton -Text '已读' -X 176 -W 44
+$btnPair    = New-HeaderButton -Text '手机' -X 224 -W 44
+$btnMute    = New-HeaderButton -Text '静音' -X 272 -W 44
+$btnWeb     = New-HeaderButton -Text '看板' -X 320 -W 40
+$btnPin     = New-HeaderButton -Text '钉'   -X 362 -W 22
 $headerPanel.Controls.Add($btnReadAll)
+$headerPanel.Controls.Add($btnPair)
 $headerPanel.Controls.Add($btnMute)
 $headerPanel.Controls.Add($btnWeb)
 $headerPanel.Controls.Add($btnPin)
@@ -605,6 +607,15 @@ $btnWeb.Add_Click({
     Start-Process $url | Out-Null
 })
 
+$btnPair.Add_Click({
+    $pairUrl = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token -ExtraQuery @{ mode = 'menubar'; tab = 'pair' }
+    if ($null -ne $webViewControl) {
+        $webViewControl.Source = New-Object System.Uri($pairUrl)
+    } else {
+        Start-Process $pairUrl | Out-Null
+    }
+})
+
 $btnPin.Add_Click({
     $appState.Pinned = -not $appState.Pinned
     $btnPin.BackColor = if ($appState.Pinned) {
@@ -623,23 +634,52 @@ $popup.Add_Deactivate({
 # Tray Context Menu
 $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen    = $contextMenu.Items.Add('打开紧凑面板')
+$miPair    = $contextMenu.Items.Add('手机扫码对接 (Web / APK)')
 $miBrowser = $contextMenu.Items.Add('在浏览器打开完整看板')
+$miTest    = $contextMenu.Items.Add('发送测试通知')
 $miReadAll = $contextMenu.Items.Add('全部标为已读')
 $miMute    = $contextMenu.Items.Add('切换全局静音')
 $contextMenu.Items.Add('-') | Out-Null
 $miExit    = $contextMenu.Items.Add('退出 TellMeTray')
 
 $miOpen.Add_Click({ Show-PopupWindow })
+$miPair.Add_Click({ $btnPair.PerformClick() })
 $miBrowser.Add_Click({
     $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
     Start-Process $url | Out-Null
 })
+$miTest.Add_Click({
+    $demoSession = [PSCustomObject]@{
+        tool    = 'antigravity'
+        status  = 'completed'
+        title   = 'TellMe 测试通知'
+        summary = 'Windows 托盘通知工作正常'
+        host    = $env:COMPUTERNAME
+    }
+    Send-TrayNotification -NotifyIcon $notifyIcon -Session $demoSession
+})
 $miReadAll.Add_Click({ $btnReadAll.PerformClick() })
 $miMute.Add_Click({ $btnMute.PerformClick() })
 
+# Hover-to-open support on tray icon (matches macOS TellMeBar hover UX)
+$hoverOpenTimer = New-Object System.Windows.Forms.Timer
+$hoverOpenTimer.Interval = 320
+$hoverOpenTimer.Add_Tick({
+    $hoverOpenTimer.Stop()
+    if (-not $popup.Visible) {
+        Show-PopupWindow
+    }
+})
+
 $notifyIcon.ContextMenuStrip = $contextMenu
+$notifyIcon.Add_MouseMove({
+    if (-not $popup.Visible -and -not $hoverOpenTimer.Enabled) {
+        $hoverOpenTimer.Start()
+    }
+})
 $notifyIcon.Add_MouseClick({
     param($sender, $e)
+    $hoverOpenTimer.Stop()
     if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
         if ($popup.Visible) {
             $popup.Hide()

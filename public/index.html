@@ -51,6 +51,7 @@
           <div class="segmented" role="group" aria-label="视图模式">
             <button type="button" class="seg-btn active" id="view-grouped-btn" data-view="grouped" title="按工具分组视图">按工具</button>
             <button type="button" class="seg-btn" id="view-flat-btn" data-view="flat" title="全局优先级列表视图">优先级</button>
+            <button type="button" class="seg-btn" id="view-pair-btn" data-view="pair" title="手机端 Web / APK 扫码对接">📱 手机</button>
           </div>
 
           <div class="host-filter-wrap">
@@ -104,6 +105,48 @@
           <p class="empty-sub">正在等待实时会话快照</p>
         </div>
       </div>
+
+      <!-- Inline Mobile Pairing Tab Panel (Works in macOS Menubar, Windows Tray & Web) -->
+      <section id="pair-panel" class="pair-panel hidden" aria-label="手机端扫码对接">
+        <div class="pair-card">
+          <div class="pair-header">
+            <h2 class="pair-title">📱 手机端扫码对接</h2>
+            <span class="pair-badge" id="pair-mode-badge">Web / PWA</span>
+          </div>
+
+          <div class="qr-tabs" role="tablist" aria-label="对接类型">
+            <button type="button" class="qr-tab active" id="pair-target-web" role="tab" aria-selected="true" data-target="web">
+              🌐 Web / PWA
+            </button>
+            <button type="button" class="qr-tab" id="pair-target-apk" role="tab" aria-selected="false" data-target="apk">
+              🤖 安卓 APK 配对
+            </button>
+          </div>
+
+          <div class="qr-tabs" role="tablist" aria-label="网络通道">
+            <button type="button" class="qr-tab active" id="pair-tab-lan" role="tab" aria-selected="true" data-channel="lan">
+              📶 局域网 Wi-Fi
+            </button>
+            <button type="button" class="qr-tab" id="pair-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
+              🌐 Tailscale
+            </button>
+          </div>
+
+          <div id="pair-ts-subtabs" class="qr-subtabs hidden">
+            <button type="button" class="qr-subtab active" data-ts-kind="tailscale">Tailscale IP</button>
+            <button type="button" class="qr-subtab" data-ts-kind="magicDns">MagicDNS</button>
+          </div>
+
+          <div class="qr-body">
+            <div class="qr-box pair-qr-box" id="pair-svg-container"></div>
+            <div class="qr-url-row">
+              <code class="qr-url-text" id="pair-url-text">加载中…</code>
+              <button type="button" class="btn btn-secondary btn-sm" id="pair-copy-btn">复制</button>
+            </div>
+            <p class="qr-hint" id="pair-hint"></p>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- Mobile Portrait Sticky Bottom Action Bar (<480px, hidden in menubar mode) -->

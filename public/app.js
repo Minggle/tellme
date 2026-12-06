@@ -229,6 +229,7 @@ function safeStorageSet(key, val) {
 
 const params = new URLSearchParams(window.location.search);
 const urlMode = params.get('mode') || '';
+const urlTab = params.get('tab') || '';
 const urlToken = params.get('token');
 
 if (urlToken) {
@@ -248,9 +249,10 @@ if (isMenubarMode) {
   document.body.classList.add('mode-menubar');
 }
 
+const initialSavedView = safeStorageGet(STORAGE_KEYS.VIEW, 'grouped') === 'flat' ? 'flat' : 'grouped';
 const state = {
   token: safeStorageGet(STORAGE_KEYS.TOKEN, ''),
-  view: safeStorageGet(STORAGE_KEYS.VIEW, 'grouped') === 'flat' ? 'flat' : 'grouped',
+  view: urlTab === 'pair' ? 'pair' : initialSavedView,
   selectedHost: safeStorageGet(STORAGE_KEYS.HOST, 'all'),
   muted: safeStorageGet(STORAGE_KEYS.MUTED, 'false') === 'true',
   sessionsMap: new Map(),
@@ -262,6 +264,7 @@ const state = {
   qrInfo: null,
   qrChannel: 'lan',
   qrTsKind: 'tailscale',
+  qrTarget: 'web', // 'web' | 'apk'
   authBlocked: false,
 };
 
@@ -278,6 +281,18 @@ const els = {
   countRunning: document.getElementById('count-running'),
   viewGroupedBtn: document.getElementById('view-grouped-btn'),
   viewFlatBtn: document.getElementById('view-flat-btn'),
+  viewPairBtn: document.getElementById('view-pair-btn'),
+  pairPanel: document.getElementById('pair-panel'),
+  pairModeBadge: document.getElementById('pair-mode-badge'),
+  pairTargetWeb: document.getElementById('pair-target-web'),
+  pairTargetApk: document.getElementById('pair-target-apk'),
+  pairTabLan: document.getElementById('pair-tab-lan'),
+  pairTabTailscale: document.getElementById('pair-tab-tailscale'),
+  pairTsSubtabs: document.getElementById('pair-ts-subtabs'),
+  pairSvgContainer: document.getElementById('pair-svg-container'),
+  pairUrlText: document.getElementById('pair-url-text'),
+  pairCopyBtn: document.getElementById('pair-copy-btn'),
+  pairHint: document.getElementById('pair-hint'),
   hostFilterSelect: document.getElementById('host-filter-select'),
   readAllBtn: document.getElementById('read-all-btn'),
   muteBtn: document.getElementById('mute-btn'),
@@ -768,6 +783,9 @@ function renderSummaryCounts(sessions) {
 function renderControls() {
   els.viewGroupedBtn.classList.toggle('active', state.view === 'grouped');
   els.viewFlatBtn.classList.toggle('active', state.view === 'flat');
+  if (els.viewPairBtn) {
+    els.viewPairBtn.classList.toggle('active', state.view === 'pair');
+  }
 
   const muted = Boolean(state.muted);
   els.muteBtn.setAttribute('aria-pressed', String(muted));
@@ -920,7 +938,16 @@ function renderAll() {
   const filtered = getFilteredSessions(allSessions);
   renderSummaryCounts(filtered);
   renderControls();
-  renderSessions(filtered);
+  const isPairView = state.view === 'pair';
+  if (els.pairPanel) {
+    els.pairPanel.classList.toggle('hidden', !isPairView);
+    els.sessionsRoot.classList.toggle('hidden', isPairView);
+  }
+  if (isPairView) {
+    ensurePairInfoLoaded();
+  } else {
+    renderSessions(filtered);
+  }
 }
 
 // ============================================================
@@ -1111,6 +1138,95 @@ function getActiveQrUrl() {
   return { url: '', reason: '当前主机未检测到运行中的 Tailscale 节点' };
 }
 
+function buildPairingPayload(rawUrl, target = state.qrTarget) {
+  if (!rawUrl) return '';
+  if (target !== 'apk') return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    const token = parsed.searchParams.get('token') || state.token || '';
+    parsed.searchParams.delete('token');
+    const cleanBase = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    const qp = new URLSearchParams();
+    qp.set('url', cleanBase);
+    if (token) qp.set('token', token);
+    return `tellme://pair?${qp.toString()}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function renderPairPanelContent() {
+  if (!els.pairPanel) return;
+  const info = state.qrInfo;
+  const isApk = state.qrTarget === 'apk';
+  els.pairModeBadge.textContent = isApk ? '安卓 APK 一键配对' : 'Web / PWA 扫码直连';
+  els.pairTargetWeb.classList.toggle('active', !isApk);
+  els.pairTargetWeb.setAttribute('aria-selected', String(!isApk));
+  els.pairTargetApk.classList.toggle('active', isApk);
+  els.pairTargetApk.setAttribute('aria-selected', String(isApk));
+
+  els.pairTabLan.classList.toggle('active', state.qrChannel === 'lan');
+  els.pairTabLan.setAttribute('aria-selected', String(state.qrChannel === 'lan'));
+  els.pairTabTailscale.classList.toggle('active', state.qrChannel === 'tailscale');
+  els.pairTabTailscale.setAttribute('aria-selected', String(state.qrChannel === 'tailscale'));
+
+  const qrUrls = info?.qrUrls || info?.urls || {};
+  const showTsSubtabs = state.qrChannel === 'tailscale' && Boolean(qrUrls.tailscale) && Boolean(qrUrls.magicDns);
+  els.pairTsSubtabs.classList.toggle('hidden', !showTsSubtabs);
+  if (showTsSubtabs) {
+    for (const btn of els.pairTsSubtabs.querySelectorAll('.qr-subtab')) {
+      btn.classList.toggle('active', btn.dataset.tsKind === state.qrTsKind);
+    }
+  }
+
+  const { url: rawUrl, reason } = getActiveQrUrl();
+  const payload = buildPairingPayload(rawUrl, state.qrTarget);
+  if (payload) {
+    try {
+      els.pairSvgContainer.innerHTML = generateQrSvg(payload, {
+        ariaLabel: isApk ? `TellMe APK 扫码配对 ${payload}` : `TellMe Web 扫码连接 ${payload}`,
+      });
+    } catch (err) {
+      els.pairSvgContainer.innerHTML = `<div class="qr-unavailable">二维码生成失败：${escapeHtml(err.message)}</div>`;
+    }
+    els.pairUrlText.textContent = payload;
+    els.pairCopyBtn.disabled = false;
+  } else {
+    els.pairSvgContainer.innerHTML = `<div class="qr-unavailable">${escapeHtml(reason)}</div>`;
+    els.pairUrlText.textContent = '不可用';
+    els.pairCopyBtn.disabled = true;
+  }
+
+  const targetHint = isApk
+    ? '安装 TellMe APK 后，用手机系统相机扫描此码即可自动唤起 App、填入地址并开启锁屏后台通知。'
+    : '用安卓 Chrome 或系统相机扫码打开网页，点“添加到主屏幕”即可作为副屏 PWA 常驻。';
+  els.pairHint.textContent = `${reason}。${targetHint}`;
+}
+
+async function ensurePairInfoLoaded(forceRefresh = false) {
+  if (!els.pairPanel) return;
+  if (state.qrInfo && !forceRefresh) {
+    renderPairPanelContent();
+    return;
+  }
+  els.pairSvgContainer.innerHTML = '<div class="qr-unavailable">正在生成离线二维码…</div>';
+  els.pairUrlText.textContent = '加载中…';
+  try {
+    const info = await apiFetch('/api/info');
+    state.qrInfo = info;
+    const qrUrls = info.qrUrls || info.urls || {};
+    if (!qrUrls.lan && (qrUrls.tailscale || qrUrls.magicDns)) {
+      state.qrChannel = 'tailscale';
+    }
+    renderPairPanelContent();
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      els.pairSvgContainer.innerHTML = `<div class="qr-unavailable">获取网络信息失败：${escapeHtml(err.message)}</div>`;
+      els.pairHint.textContent = '';
+    }
+  }
+}
+
 function renderQrModalContent() {
   const info = state.qrInfo;
   els.qrTabLan.classList.toggle('active', state.qrChannel === 'lan');
@@ -1237,6 +1353,49 @@ els.viewFlatBtn.addEventListener('click', () => {
   renderAll();
 });
 
+if (els.viewPairBtn) {
+  els.viewPairBtn.addEventListener('click', () => {
+    state.view = 'pair';
+    renderAll();
+  });
+}
+
+if (els.pairTargetWeb && els.pairTargetApk) {
+  els.pairTargetWeb.addEventListener('click', () => {
+    state.qrTarget = 'web';
+    renderPairPanelContent();
+  });
+  els.pairTargetApk.addEventListener('click', () => {
+    state.qrTarget = 'apk';
+    renderPairPanelContent();
+  });
+  els.pairTabLan.addEventListener('click', () => {
+    state.qrChannel = 'lan';
+    renderPairPanelContent();
+  });
+  els.pairTabTailscale.addEventListener('click', () => {
+    state.qrChannel = 'tailscale';
+    renderPairPanelContent();
+  });
+  els.pairTsSubtabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('.qr-subtab[data-ts-kind]');
+    if (!btn) return;
+    state.qrTsKind = btn.dataset.tsKind;
+    renderPairPanelContent();
+  });
+  els.pairCopyBtn.addEventListener('click', async () => {
+    const { url: rawUrl } = getActiveQrUrl();
+    const payload = buildPairingPayload(rawUrl, state.qrTarget);
+    if (!payload) return;
+    try {
+      await navigator.clipboard.writeText(payload);
+      showToast(state.qrTarget === 'apk' ? '已复制 APK 配对链接' : '已复制访问链接', 'success', 2000);
+    } catch {
+      showToast('复制失败，请手动选中复制', 'warn', 2400);
+    }
+  });
+}
+
 els.hostFilterSelect.addEventListener('change', (e) => {
   state.selectedHost = e.target.value || 'all';
   safeStorageSet(STORAGE_KEYS.HOST, state.selectedHost);
@@ -1362,6 +1521,6 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 // Boot
 // ============================================================
 
-renderControls();
+renderAll();
 showCapabilityNoticeIfNeeded();
 connectSSE();

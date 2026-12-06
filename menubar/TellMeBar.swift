@@ -446,6 +446,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         openWebItem.target = self
         menu.addItem(openWebItem)
 
+        let pairItem = NSMenuItem(
+            title: "📱 手机扫码对接",
+            action: #selector(menuOpenPairTab),
+            keyEquivalent: ""
+        )
+        pairItem.target = self
+        menu.addItem(pairItem)
+
+        let testNotifyItem = NSMenuItem(
+            title: "🔔 发送测试通知",
+            action: #selector(menuSendTestNotification),
+            keyEquivalent: ""
+        )
+        testNotifyItem.target = self
+        menu.addItem(testNotifyItem)
+
         let muteItem = NSMenuItem(
             title: isMuted ? "取消静音通知" : "全局静音通知",
             action: #selector(menuToggleMute),
@@ -658,6 +674,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let subtitle = host.isEmpty ? sessionTitle : (sessionTitle.isEmpty ? host : "\(sessionTitle) (\(host))")
         let body = summary.isEmpty ? (sessionTitle.isEmpty ? "\(toolLabel) 状态更新：\(statusLabel)" : sessionTitle) : summary
 
+        // Always show a non-activating floating banner at top-right so notifications are never silently swallowed by macOS Focus/permissions
+        FloatingToastManager.shared.show(
+            status: status,
+            title: title,
+            subtitle: subtitle,
+            body: body
+        ) { [weak self] in
+            Task { @MainActor in
+                self?.isPinned = true
+                self?.showPopover()
+            }
+        }
+
         if notificationsAuthorized, Bundle.main.bundleIdentifier != nil {
             let content = UNMutableNotificationContent()
             content.title = title
@@ -715,5 +744,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()
+    }
+
+    @objc private func menuOpenPairTab() {
+        isPinned = true
+        if let pairUrl = config.url(path: "/", queryItems: [
+            URLQueryItem(name: "mode", value: "menubar"),
+            URLQueryItem(name: "tab", value: "pair")
+        ]) {
+            popoverController.load(url: pairUrl, forceReload: true)
+        }
+        showPopover()
+    }
+
+    @objc private func menuSendTestNotification() {
+        dispatchNotification(for: [
+            "tool": "antigravity",
+            "status": "completed",
+            "title": "TellMe 测试通知",
+            "summary": "右上角悬浮通知与提示音工作正常（点击可展开列表）",
+            "host": Host.current().localizedName ?? "Mac"
+        ])
+    }
+}
+
+// MARK: - Non-Activating Top-Right Floating Notification Banner
+
+@MainActor
+final class FloatingToastManager {
+    static let shared = FloatingToastManager()
+
+    private var activePanel: NSPanel?
+    private var dismissTimer: Timer?
+
+    private init() {}
+
+    func show(status: String, title: String, subtitle: String, body: String, onClick: @escaping () -> Void) {
+        dismiss()
+
+        let accentColor: NSColor
+        switch status {
+        case "waiting_input":
+            accentColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+        case "error":
+            accentColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
+        default:
+            accentColor = NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0)
+        }
+
+        let width: CGFloat = 340
+        let height: CGFloat = 88
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = NSRect(
+            x: visible.maxX - width - 16,
+            y: visible.maxY - height - 12,
+            width: width,
+            height: height
+        )
+
+        let panel = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.hidesOnDeactivate = false
+
+        let container = ToastClickView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        container.onClick = { [weak self] in
+            self?.dismiss()
+            onClick()
+        }
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.10, blue: 0.16, alpha: 0.96).cgColor
+        container.layer?.cornerRadius = 12
+        container.layer?.borderWidth = 1
+        container.layer?.borderColor = accentColor.withAlphaComponent(0.55).cgColor
+
+        let accentBar = NSView(frame: NSRect(x: 0, y: 0, width: 5, height: height))
+        accentBar.wantsLayer = true
+        accentBar.layer?.backgroundColor = accentColor.cgColor
+        container.addSubview(accentBar)
+
+        let titleField = NSTextField(labelWithString: title)
+        titleField.frame = NSRect(x: 16, y: height - 28, width: width - 28, height: 20)
+        titleField.font = NSFont.boldSystemFont(ofSize: 13)
+        titleField.textColor = .white
+        titleField.lineBreakMode = .byTruncatingTail
+        container.addSubview(titleField)
+
+        let subText = subtitle.isEmpty ? body : subtitle
+        let subField = NSTextField(labelWithString: subText)
+        subField.frame = NSRect(x: 16, y: height - 50, width: width - 28, height: 18)
+        subField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        subField.textColor = NSColor(calibratedWhite: 0.85, alpha: 1.0)
+        subField.lineBreakMode = .byTruncatingTail
+        container.addSubview(subField)
+
+        let bodyField = NSTextField(labelWithString: subtitle.isEmpty ? "点击查看会话列表" : body)
+        bodyField.frame = NSRect(x: 16, y: 12, width: width - 28, height: 18)
+        bodyField.font = NSFont.systemFont(ofSize: 11)
+        bodyField.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        bodyField.lineBreakMode = .byTruncatingTail
+        container.addSubview(bodyField)
+
+        panel.contentView = container
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        activePanel = panel
+
+        NSSound(named: NSSound.Name("Glass"))?.play()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            panel.animator().alphaValue = 1
+        }
+
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.dismiss()
+            }
+        }
+    }
+
+    func dismiss() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        if let panel = activePanel {
+            panel.orderOut(nil)
+            activePanel = nil
+        }
+    }
+}
+
+private final class ToastClickView: NSView {
+    var onClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
     }
 }
