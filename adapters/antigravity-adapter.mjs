@@ -103,7 +103,10 @@ export function readFirstUserInput(transcriptPath) {
         if (!firstLine) return '';
         const parsed = JSON.parse(firstLine);
         if (parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
-          return cleanTitleText(parsed.content, 48);
+          const stripped = parsed.content
+            .replace(/<\/?USER_REQUEST>/gi, '')
+            .replace(/^\s*\/[a-z0-9_-]+\s+/i, '');
+          return cleanTitleText(stripped, 48);
         }
         return '';
       } finally {
@@ -122,7 +125,7 @@ export async function fetchConversationTitle(sessionId, env = process.env) {
   if (!addr || !csrf || !sessionId) return '';
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 350);
+  const timer = setTimeout(() => controller.abort(), 1000);
   try {
     const res = await fetch(`http://${addr}/product.v1.ConversationService/GetConversation`, {
       method: 'POST',
@@ -151,9 +154,9 @@ export function formatProjectSessionTitle(cwd, sessionName) {
   const project = cwd ? path.basename(cwd) : '';
   const name = cleanTitleText(sessionName, 60);
   if (project && name && name.toLowerCase() !== project.toLowerCase()) {
-    return `${project} - ${name}`;
+    return `【${project}】${name}`;
   }
-  return name || project;
+  return project ? `【${project}】` : name;
 }
 
 export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionName = '') {

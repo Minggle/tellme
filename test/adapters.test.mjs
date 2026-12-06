@@ -289,7 +289,7 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
       [],
       'AI Tool Session Monitor Solution',
     );
-    assert.equal(mapped.title, 'tellme - AI Tool Session Monitor Solution');
+    assert.equal(mapped.title, '【tellme】AI Tool Session Monitor Solution');
 
     const dataDir = makeTempDir();
     const hub = await startMockHub();
