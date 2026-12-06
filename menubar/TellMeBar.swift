@@ -735,6 +735,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         case "codex": return "Codex"
         case "deepseek_harness": return "DeepSeek Harness"
         case "chatgpt": return "ChatGPT"
+        case "kimi_code": return "Kimi Code"
+        case "opencode": return "OpenCode"
         default: return tool
         }
     }

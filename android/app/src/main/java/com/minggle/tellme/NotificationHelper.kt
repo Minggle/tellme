@@ -24,6 +24,8 @@ object NotificationHelper {
         "codex" to "Codex",
         "deepseek_harness" to "DeepSeek Harness",
         "chatgpt" to "ChatGPT",
+        "kimi_code" to "Kimi Code",
+        "opencode" to "OpenCode",
         "other" to "AI 工具"
     )
 

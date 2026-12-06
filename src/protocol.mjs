@@ -8,6 +8,8 @@ export const CANONICAL_TOOLS = [
   'codex',
   'deepseek_harness',
   'chatgpt',
+  'kimi_code',
+  'opencode',
 ];
 
 export const CANONICAL_STATUSES = [
@@ -67,6 +69,22 @@ export const TOOL_META = {
     macosApps: ['ChatGPT'],
     winProcessNames: ['ChatGPT'],
   },
+  kimi_code: {
+    tool: 'kimi_code',
+    label: 'Kimi Code',
+    shortLabel: 'Kimi',
+    macosApp: 'Terminal',
+    macosApps: ['Ghostty', 'iTerm2', 'iTerm', 'Terminal', 'Warp'],
+    winProcessNames: ['WindowsTerminal', 'pwsh', 'kimi'],
+  },
+  opencode: {
+    tool: 'opencode',
+    label: 'OpenCode',
+    shortLabel: 'OpenCode',
+    macosApp: 'Terminal',
+    macosApps: ['Ghostty', 'iTerm2', 'iTerm', 'Terminal', 'Warp'],
+    winProcessNames: ['WindowsTerminal', 'pwsh', 'opencode'],
+  },
 };
 
 export class ProtocolError extends Error {
@@ -123,6 +141,20 @@ export function normalizeTool(rawTool, context = {}) {
 
   if (key === 'chatgpt' || key === 'chatgpt.app' || key === 'com.openai.chat') {
     return 'chatgpt';
+  }
+
+  if (
+    key === 'kimi_code' ||
+    key === 'kimi-code' ||
+    key === 'kimi code' ||
+    key === 'kimi-cli' ||
+    key === 'kimi'
+  ) {
+    return 'kimi_code';
+  }
+
+  if (key === 'opencode' || key === 'open-code' || key === 'open_code' || key === 'opencode-cli') {
+    return 'opencode';
   }
 
   throw new ProtocolError('UNKNOWN_TOOL', `Unsupported tool: ${rawTool}`, 400);

@@ -14,6 +14,7 @@ import {
 } from '../src/notifier-hook.mjs';
 import { createStore } from '../src/store.mjs';
 import { createCodexSqliteWatcher } from '../src/watchers/codex-sqlite.mjs';
+import { createHerdrWatcher } from '../src/watchers/herdr.mjs';
 import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
 
 const cleanups = [];
@@ -445,6 +446,130 @@ describe('watchers: macos-notify', () => {
     assert.equal(sessions[0].updatedAt, expectedUnixMs);
 
     db.close();
+  });
+});
+
+describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc.)', () => {
+  it('monitors remote Kimi Code & OpenCode lifecycles (working -> blocked -> done) and reconciles closed panes', async () => {
+    const store = createStore(':memory:');
+    let phase = 1;
+    const events = [];
+
+    const mockExec = async (_bin, args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') {
+        return { stdout: JSON.stringify({ result: { agents: [] } }) };
+      }
+      if (cmd === 'machine list --json') {
+        return {
+          stdout: JSON.stringify([
+            { id: 'gpu-box', label: 'gpu-box', os: 'linux', enabled: true },
+            { id: 'disabled-box', label: 'disabled-box', os: 'linux', enabled: false },
+          ]),
+        };
+      }
+      if (cmd === '--machine gpu-box agent list') {
+        if (phase === 1) {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                agents: [
+                  {
+                    pane_id: 'w1:p1',
+                    kind: 'kimi-code',
+                    name: 'refactor-auth',
+                    cwd: '/srv/app-api',
+                    state: 'working',
+                  },
+                  {
+                    pane_id: 'w1:p2',
+                    kind: 'opencode',
+                    title: 'fix-build',
+                    cwd: '/srv/web-ui',
+                    state: 'blocked',
+                    message: 'Approve shell command?',
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (phase === 2) {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                agents: [
+                  {
+                    pane_id: 'w1:p1',
+                    kind: 'kimi-code',
+                    name: 'refactor-auth',
+                    cwd: '/srv/app-api',
+                    state: 'done',
+                  },
+                ],
+              },
+            }),
+          };
+        }
+      }
+      return { stdout: '{}' };
+    };
+
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: 'herdr',
+      host: 'Mac-Mini',
+      hostOs: 'darwin',
+      execFileAsync: mockExec,
+      onEvent: (res) => events.push(res),
+    });
+
+    const r1 = await watcher.pollOnce();
+    assert.equal(r1.polled, true);
+    assert.equal(r1.ingested, 2);
+    assert.deepEqual(r1.machines, ['gpu-box']);
+
+    const sessions1 = store.listSessions({ host: 'gpu-box' });
+    assert.equal(sessions1.length, 2);
+    const opencode = sessions1.find((s) => s.tool === 'opencode');
+    const kimi = sessions1.find((s) => s.tool === 'kimi_code');
+    assert.ok(opencode && kimi);
+    assert.equal(opencode.status, 'waiting_input');
+    assert.equal(opencode.title, '【web-ui】fix-build');
+    assert.equal(kimi.status, 'running');
+    assert.equal(kimi.title, '【app-api】refactor-auth');
+
+    phase = 2;
+    const r2 = await watcher.pollOnce();
+    assert.equal(r2.polled, true);
+    assert.equal(r2.ingested, 2);
+
+    const sessions2 = store.listSessions({ host: 'gpu-box' });
+    const kimi2 = sessions2.find((s) => s.tool === 'kimi_code');
+    const opencode2 = sessions2.find((s) => s.tool === 'opencode');
+    assert.equal(kimi2.status, 'completed');
+    assert.equal(kimi2.unread, true);
+    assert.equal(opencode2.status, 'idle');
+
+    store.close();
+  });
+
+  it('degrades gracefully when herdr binary is missing', async () => {
+    const store = createStore(':memory:');
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: '/nonexistent/herdr',
+      execFileAsync: async () => {
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+    });
+    const res = await watcher.pollOnce();
+    assert.equal(res.polled, false);
+    assert.equal(res.reason, 'missing');
+    assert.equal(watcher.getStatus().status, 'missing');
+    store.close();
   });
 });
 

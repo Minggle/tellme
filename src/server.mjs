@@ -15,6 +15,7 @@ import {
 } from './protocol.mjs';
 import { createStore } from './store.mjs';
 import { createCodexSqliteWatcher } from './watchers/codex-sqlite.mjs';
+import { createHerdrWatcher } from './watchers/herdr.mjs';
 import { createMacosNotifyWatcher } from './watchers/macos-notify.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -336,6 +337,24 @@ export function createTellMeServer(options = {}) {
     onEvent: handleIngestedResult,
   });
 
+  const herdrWatcher = createHerdrWatcher({
+    store,
+    config: {
+      ...config,
+      watchers: {
+        ...config.watchers,
+        herdr:
+          options.watchHerdr !== undefined
+            ? Boolean(options.watchHerdr)
+            : startWatchersFlag && (config.watchers?.herdr ?? true),
+      },
+    },
+    host: config.hostAlias,
+    hostOs: config.os,
+    execFileAsync: options.herdrExecFileAsync,
+    onEvent: handleIngestedResult,
+  });
+
   function isAuthorized(req, urlObj) {
     if (!config.token) return true;
     if (isPublicRoute(req.method, urlObj.pathname)) return true;
@@ -456,6 +475,7 @@ export function createTellMeServer(options = {}) {
           watchers: {
             codexSqlite: codexWatcher.getStatus(),
             macosNotify: macosWatcher.getStatus(),
+            herdr: herdrWatcher.getStatus(),
           },
         });
         return;
@@ -717,6 +737,7 @@ export function createTellMeServer(options = {}) {
     if (startWatchersFlag) {
       codexWatcher.start();
       macosWatcher.start();
+      herdrWatcher.start();
     }
 
     if (!heartbeatTimer) {
@@ -765,6 +786,7 @@ export function createTellMeServer(options = {}) {
 
     codexWatcher.stop();
     macosWatcher.stop();
+    herdrWatcher.stop();
 
     for (const client of sseClients.values()) {
       try {

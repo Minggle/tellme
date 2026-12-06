@@ -470,7 +470,7 @@ describe('protocol: 5-state priorities, sorting, grouping, and cross-host compos
     assert.equal(macId, buildSessionKey('Mac-Mini', 'claude', 'default'));
     assert.notEqual(macId, winId);
     assert.notEqual(macId, codexId);
-    assert.equal(CANONICAL_TOOLS.length, 6);
+    assert.equal(CANONICAL_TOOLS.length, 8);
     assert.equal(CANONICAL_STATUSES.length, 5);
   });
 });

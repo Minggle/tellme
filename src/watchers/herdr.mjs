@@ -1,0 +1,374 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { normalizeTool } from '../protocol.mjs';
+
+const defaultExecFileAsync = promisify(execFile);
+
+const LOCAL_NATIVE_HOOK_TOOLS = new Set(['claude', 'antigravity', 'agy', 'codex']);
+
+function resolveHerdrBinary(customBin) {
+  if (customBin && typeof customBin === 'string') {
+    return customBin;
+  }
+  const homeBin = path.join(os.homedir(), '.local', 'bin', 'herdr');
+  if (fs.existsSync(homeBin)) {
+    return homeBin;
+  }
+  return 'herdr';
+}
+
+export function mapHerdrAgentTool(agent) {
+  const rawKind = String(
+    agent?.kind ||
+      agent?.agent_kind ||
+      agent?.agentKind ||
+      agent?.tool ||
+      agent?.provider ||
+      agent?.command ||
+      '',
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!rawKind) return null;
+  if (rawKind.includes('kimi')) return 'kimi_code';
+  if (rawKind.includes('opencode') || rawKind.includes('open-code') || rawKind.includes('open_code')) {
+    return 'opencode';
+  }
+  if (rawKind.includes('claude')) return 'claude';
+  if (rawKind.includes('codex')) return 'codex';
+  if (rawKind.includes('antigravity_cli') || rawKind.includes('antigravity-cli') || rawKind === 'agy') {
+    return 'agy';
+  }
+  if (rawKind.includes('antigravity') || rawKind.includes('gemini')) return 'antigravity';
+  if (rawKind.includes('deepseek') || rawKind === 'dsh') return 'deepseek_harness';
+
+  try {
+    return normalizeTool(rawKind);
+  } catch {
+    return null;
+  }
+}
+
+export function mapHerdrState(rawState) {
+  const s = String(rawState || '').trim().toLowerCase();
+  if (s === 'working' || s === 'running' || s === 'busy') {
+    return { status: 'running', event: 'herdr_working' };
+  }
+  if (s === 'blocked' || s === 'waiting' || s === 'waiting_input' || s === 'approval') {
+    return { status: 'waiting_input', event: 'herdr_blocked' };
+  }
+  if (s === 'done' || s === 'completed' || s === 'finished') {
+    return { status: 'completed', event: 'herdr_done' };
+  }
+  if (s === 'idle') {
+    return { status: 'idle', event: 'herdr_idle' };
+  }
+  return null;
+}
+
+export function extractHerdrAgents(parsed) {
+  if (!parsed) return [];
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed.agents)) return parsed.agents;
+  if (Array.isArray(parsed.result?.agents)) return parsed.result.agents;
+  if (Array.isArray(parsed.result)) return parsed.result;
+  return [];
+}
+
+export function extractHerdrMachines(parsed) {
+  if (!parsed) return [];
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed.machines)) return parsed.machines;
+  if (Array.isArray(parsed.result?.machines)) return parsed.result.machines;
+  if (Array.isArray(parsed.result)) return parsed.result;
+  return [];
+}
+
+function formatHerdrTitle(agent, fallbackTool) {
+  const cwd = String(agent?.cwd || agent?.workdir || agent?.working_dir || '').trim();
+  const project = cwd ? path.basename(cwd) : '';
+  const rawName = String(
+    agent?.title ||
+      agent?.name ||
+      agent?.agent_name ||
+      agent?.pane_title ||
+      agent?.pane_id ||
+      agent?.paneId ||
+      '',
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortName = rawName.length > 56 ? `${rawName.slice(0, 55)}…` : rawName;
+  if (project && shortName && !shortName.startsWith('【') && shortName.toLowerCase() !== project.toLowerCase()) {
+    return `【${project}】${shortName}`;
+  }
+  if (project) return `【${project}】${fallbackTool}`;
+  return shortName || fallbackTool;
+}
+
+function safeParseJson(text) {
+  if (!text || typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+export function createHerdrWatcher(options = {}) {
+  const {
+    store,
+    config = {},
+    herdrBin = resolveHerdrBinary(options.herdrBin || config?.watchers?.herdrBin),
+    pollMs = Number(options.pollMs || config?.watchers?.herdrPollMs) || 4000,
+    timeoutMs = Number(options.timeoutMs) || 3000,
+    localHost = options.host || config?.hostAlias || os.hostname(),
+    localHostOs = options.hostOs || config?.os || process.platform,
+    includeLocalHooked = Boolean(options.includeLocalHooked),
+    execFileAsync = defaultExecFileAsync,
+    onEvent,
+  } = options;
+
+  let timer = null;
+  let running = false;
+  let polling = false;
+  const trackedByTarget = new Map(); // targetKey -> Map<sessionKey, { host, hostOs, tool, rawSessionId, title, cwd, status }>
+
+  const status = {
+    name: 'herdr',
+    enabled: Boolean(config?.watchers?.herdr ?? true),
+    status: 'idle',
+    herdrBin,
+    machines: [],
+    lastPollAt: null,
+    error: null,
+  };
+
+  async function runHerdr(args) {
+    try {
+      const { stdout } = await execFileAsync(herdrBin, args, {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const parsed = safeParseJson(stdout);
+      if (parsed?.error) {
+        return { ok: false, error: parsed.error.code || parsed.error.message || 'herdr_error' };
+      }
+      return { ok: true, data: parsed };
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { ok: false, missing: true, error: 'missing_herdr' };
+      }
+      const stdoutParsed = safeParseJson(err?.stdout);
+      if (stdoutParsed?.error) {
+        return { ok: false, error: stdoutParsed.error.code || stdoutParsed.error.message || 'herdr_error' };
+      }
+      return { ok: false, error: err?.message || 'exec_failed' };
+    }
+  }
+
+  function processTargetAgents({ targetKey, hostName, hostOsName, isRemote, agents }) {
+    if (!store) return 0;
+    const prevTracked = trackedByTarget.get(targetKey) || new Map();
+    const nextTracked = new Map();
+    const now = Date.now();
+    let ingested = 0;
+
+    for (const agent of agents) {
+      const tool = mapHerdrAgentTool(agent);
+      if (!tool) continue;
+      if (!isRemote && !includeLocalHooked && LOCAL_NATIVE_HOOK_TOOLS.has(tool)) {
+        continue;
+      }
+
+      const mappedState = mapHerdrState(agent?.state ?? agent?.status ?? agent?.lifecycle_state);
+      if (!mappedState) continue;
+
+      const paneId = String(agent?.pane_id || agent?.paneId || agent?.id || agent?.name || '').trim();
+      if (!paneId) continue;
+
+      const rawSessionId = `herdr:${targetKey}:${paneId}`;
+      const cwd = String(agent?.cwd || agent?.workdir || agent?.working_dir || '').trim();
+      const title = formatHerdrTitle(agent, tool);
+      const summary = String(agent?.summary || agent?.message || '').trim();
+
+      const prev = prevTracked.get(rawSessionId);
+      nextTracked.set(rawSessionId, {
+        host: hostName,
+        hostOs: hostOsName,
+        tool,
+        rawSessionId,
+        title,
+        cwd,
+        status: mappedState.status,
+      });
+
+      // Avoid emitting duplicate idle/running events if nothing changed
+      if (prev && prev.status === mappedState.status && prev.title === title) {
+        continue;
+      }
+
+      const res = store.ingestEvent(
+        {
+          tool,
+          host: hostName,
+          hostOs: hostOsName,
+          sessionId: rawSessionId,
+          event: mappedState.event,
+          status: mappedState.status,
+          title,
+          summary,
+          cwd,
+          timestamp: now,
+          meta: {
+            source: 'herdr',
+            machine: isRemote ? targetKey : 'local',
+            paneId,
+          },
+        },
+        { host: hostName, hostOs: hostOsName },
+      );
+
+      if (res) {
+        ingested += 1;
+        if (typeof onEvent === 'function') {
+          onEvent(res);
+        }
+      }
+    }
+
+    // Reconcile vanished panes that were previously running or waiting_input
+    for (const [rawSessionId, prev] of prevTracked.entries()) {
+      if (nextTracked.has(rawSessionId)) continue;
+      if (prev.status === 'running' || prev.status === 'waiting_input') {
+        const res = store.ingestEvent(
+          {
+            tool: prev.tool,
+            host: prev.host,
+            hostOs: prev.hostOs,
+            sessionId: rawSessionId,
+            event: 'herdr_pane_closed',
+            status: 'idle',
+            title: prev.title,
+            cwd: prev.cwd,
+            timestamp: now,
+          },
+          { host: prev.host, hostOs: prev.hostOs },
+        );
+        if (res) {
+          ingested += 1;
+          if (typeof onEvent === 'function') {
+            onEvent(res);
+          }
+        }
+      }
+    }
+
+    trackedByTarget.set(targetKey, nextTracked);
+    return ingested;
+  }
+
+  async function pollOnce() {
+    if (!status.enabled || polling) {
+      return { polled: false, reason: polling ? 'in_flight' : 'disabled', ingested: 0 };
+    }
+    polling = true;
+    status.lastPollAt = Date.now();
+    let totalIngested = 0;
+
+    try {
+      // 1. Poll local herdr agents
+      const localRes = await runHerdr(['agent', 'list']);
+      if (localRes.missing) {
+        status.status = 'missing';
+        status.error = 'herdr binary not found';
+        return { polled: false, reason: 'missing', ingested: 0 };
+      }
+      if (localRes.ok) {
+        totalIngested += processTargetAgents({
+          targetKey: 'local',
+          hostName: localHost,
+          hostOsName: localHostOs,
+          isRemote: false,
+          agents: extractHerdrAgents(localRes.data),
+        });
+      }
+
+      // 2. Poll saved remote SSH machines
+      const machinesRes = await runHerdr(['machine', 'list', '--json']);
+      const machines = machinesRes.ok ? extractHerdrMachines(machinesRes.data) : [];
+      const activeMachineNames = [];
+
+      for (const machine of machines) {
+        if (machine?.enabled === false) continue;
+        const selector = String(machine?.id || machine?.label || machine?.name || '').trim();
+        if (!selector) continue;
+        const label = String(machine?.label || machine?.name || machine?.ssh_target || selector).trim();
+        activeMachineNames.push(label);
+
+        const remoteRes = await runHerdr(['--machine', selector, 'agent', 'list']);
+        if (!remoteRes.ok) continue;
+
+        totalIngested += processTargetAgents({
+          targetKey: selector,
+          hostName: label,
+          hostOsName: String(machine?.os || 'linux'),
+          isRemote: true,
+          agents: extractHerdrAgents(remoteRes.data),
+        });
+      }
+
+      status.machines = activeMachineNames;
+      status.status = localRes.ok || activeMachineNames.length > 0 ? 'watching' : 'idle';
+      status.error = null;
+      return { polled: true, ingested: totalIngested, machines: activeMachineNames };
+    } catch (err) {
+      status.status = 'error';
+      status.error = err?.message || String(err);
+      return { polled: false, reason: 'error', error: status.error, ingested: totalIngested };
+    } finally {
+      polling = false;
+    }
+  }
+
+  function start() {
+    if (running || !status.enabled) return;
+    running = true;
+    pollOnce().catch(() => {});
+    timer = setInterval(() => {
+      if (running) {
+        pollOnce().catch(() => {});
+      }
+    }, Math.max(1000, pollMs));
+    timer.unref?.();
+  }
+
+  function stop() {
+    running = false;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (status.status === 'watching') {
+      status.status = 'stopped';
+    }
+  }
+
+  function getStatus() {
+    return { ...status };
+  }
+
+  return {
+    start,
+    stop,
+    pollOnce,
+    getStatus,
+  };
+}

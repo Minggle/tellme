@@ -94,20 +94,33 @@ async function postToHub(payload, pluginConfig = {}) {
   }
 }
 
+function formatProjectSessionTitle(cwd, sessionTitle) {
+  const project = cwd ? path.basename(cwd) : '';
+  const cleanTitle = String(sessionTitle || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortTitle = cleanTitle.length > 60 ? `${cleanTitle.slice(0, 59)}…` : cleanTitle;
+  if (project && shortTitle && !shortTitle.startsWith('【') && shortTitle.toLowerCase() !== project.toLowerCase()) {
+    return `【${project}】${shortTitle}`;
+  }
+  if (shortTitle) return shortTitle;
+  return project ? `【${project}】` : '';
+}
+
 function buildPayload(session, eventType, eventData = {}) {
   const header = session?.header || {};
   const sessionId = String(header.id || session?.id || '').trim();
-  const cwd = String(header.cwd || '').trim();
-  const headerTitle = String(header.title || '').trim();
+  const cwd = String(header.cwd || session?.cwd || '').trim();
+  const headerTitle = String(header.title || session?.title || header.name || '').trim();
 
-  let title = headerTitle;
+  let rawTitle = headerTitle;
   let summary = '';
   const meta = {
     origin: header.origin || '',
   };
 
   if (eventType === 'session/title') {
-    title = String(eventData?.title || headerTitle).trim();
+    rawTitle = String(eventData?.title || headerTitle).trim();
   } else if (eventType === 'turn/end') {
     const reason = eventData?.reason;
     meta.reason = reason;
@@ -126,6 +139,8 @@ function buildPayload(session, eventType, eventData = {}) {
   } else if (eventType === 'approval/resolved') {
     meta.approvalId = eventData?.id || '';
   }
+
+  const title = formatProjectSessionTitle(cwd, rawTitle);
 
   return {
     tool: 'deepseek_harness',

@@ -15,6 +15,8 @@ const CANONICAL_TOOLS = [
   'codex',
   'deepseek_harness',
   'chatgpt',
+  'kimi_code',
+  'opencode',
 ];
 
 const TOOL_META = {
@@ -24,6 +26,8 @@ const TOOL_META = {
   codex: { label: 'Codex', shortLabel: 'Codex' },
   deepseek_harness: { label: 'DeepSeek Harness', shortLabel: 'DSH' },
   chatgpt: { label: 'ChatGPT', shortLabel: 'ChatGPT' },
+  kimi_code: { label: 'Kimi Code', shortLabel: 'Kimi' },
+  opencode: { label: 'OpenCode', shortLabel: 'OpenCode' },
 };
 
 const VISUAL_STATES = {
