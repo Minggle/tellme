@@ -196,6 +196,43 @@ function Get-VisualMeta {
     return @{ Priority = 5; Color = [System.Drawing.ColorTranslator]::FromHtml('#64748B'); Badge = '[已读/空闲]' }
 }
 
+function Open-SafeHttpUrl {
+    param([string]$Url)
+    if (-not [string]::IsNullOrWhiteSpace($Url) -and ($Url -match '^https?://')) {
+        try {
+            Start-Process -FilePath $Url | Out-Null
+        } catch {}
+    }
+}
+
+function Format-ProjectSessionTitle {
+    param(
+        [string]$RawTitle,
+        [string]$Cwd,
+        [string]$FallbackLabel = ''
+    )
+    $cleanTitle = if ($RawTitle) { ($RawTitle -replace '\s+', ' ').Trim() } else { '' }
+    $project = ''
+    if (-not [string]::IsNullOrWhiteSpace($Cwd)) {
+        $trimmedCwd = $Cwd.Trim().TrimEnd('\', '/')
+        if ($trimmedCwd) {
+            $parts = $trimmedCwd -split '[/\\]'
+            if ($parts.Length -gt 0) {
+                $project = $parts[$parts.Length - 1]
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($project)) {
+        if ($cleanTitle.StartsWith('【')) { return $cleanTitle }
+        if ([string]::IsNullOrWhiteSpace($cleanTitle) -or ($cleanTitle.ToLowerInvariant() -eq $project.ToLowerInvariant())) {
+            return "【$project】新会话"
+        }
+        return "【$project】$cleanTitle"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($cleanTitle)) { return $cleanTitle }
+    return $FallbackLabel
+}
+
 function Get-ToolLabel {
     param([string]$Tool)
     switch ($Tool) {
@@ -205,8 +242,158 @@ function Get-ToolLabel {
         'codex' { return 'Codex' }
         'deepseek_harness' { return 'DSH' }
         'chatgpt' { return 'ChatGPT' }
+        'kimi_code' { return 'Kimi Code' }
+        'opencode' { return 'OpenCode' }
         default { return $Tool }
     }
+}
+
+# Multi-card sticky floating toast stack (bottom-right, max 6 cards, never overwrites other sessions)
+$toastStack = New-Object System.Collections.ArrayList
+$toastWidth = 356
+$toastHeight = 92
+$toastGap = 10
+$toastMaxCount = 6
+
+function Update-ToastStackLayout {
+    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $x = [Math]::Max($workArea.Left + 8, $workArea.Right - $toastWidth - 16)
+    $bottomY = $workArea.Bottom - 14
+    for ($i = 0; $i -lt $toastStack.Count; $i++) {
+        $item = $toastStack[$i]
+        $y = $bottomY - $toastHeight
+        if ($y -lt ($workArea.Top + 8)) { $y = $workArea.Top + 8 }
+        try {
+            $item.Form.Location = New-Object System.Drawing.Point($x, $y)
+        } catch {}
+        $bottomY = $y - $toastGap
+    }
+}
+
+function Close-FloatingToast {
+    param([string]$Key)
+    for ($i = $toastStack.Count - 1; $i -ge 0; $i--) {
+        if ($toastStack[$i].Key -eq $Key) {
+            $entry = $toastStack[$i]
+            $toastStack.RemoveAt($i)
+            try { $entry.Form.Close() } catch {}
+            try { $entry.Form.Dispose() } catch {}
+        }
+    }
+    Update-ToastStackLayout
+}
+
+function Close-AllFloatingToasts {
+    while ($toastStack.Count -gt 0) {
+        $entry = $toastStack[0]
+        $toastStack.RemoveAt(0)
+        try { $entry.Form.Close() } catch {}
+        try { $entry.Form.Dispose() } catch {}
+    }
+}
+
+function Show-FloatingToast {
+    param(
+        [string]$Key,
+        [string]$Status,
+        [string]$Title,
+        [string]$Subtitle,
+        [string]$Body
+    )
+
+    Close-FloatingToast -Key $Key
+
+    while ($toastStack.Count -ge $toastMaxCount) {
+        $oldest = $toastStack[$toastStack.Count - 1]
+        $toastStack.RemoveAt($toastStack.Count - 1)
+        try { $oldest.Form.Close() } catch {}
+        try { $oldest.Form.Dispose() } catch {}
+    }
+
+    $accentHex = switch ($Status) {
+        'waiting_input' { '#F59E0B' }
+        'error'         { '#EF4444' }
+        default         { '#10B981' }
+    }
+    $accentColor = [System.Drawing.ColorTranslator]::FromHtml($accentHex)
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.ShowInTaskbar = $false
+    $form.TopMost = $true
+    $form.Size = New-Object System.Drawing.Size($toastWidth, $toastHeight)
+    $form.BackColor = $accentColor
+
+    $inner = New-Object System.Windows.Forms.Panel
+    $inner.Location = New-Object System.Drawing.Point(1, 1)
+    $inner.Size = New-Object System.Drawing.Size(($toastWidth - 2), ($toastHeight - 2))
+    $inner.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#111827')
+    $inner.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $form.Controls.Add($inner)
+
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Dock = [System.Windows.Forms.DockStyle]::Left
+    $bar.Width = 5
+    $bar.BackColor = $accentColor
+    $inner.Controls.Add($bar)
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Text = $Title
+    $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+    $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.Location = New-Object System.Drawing.Point(14, 10)
+    $lblTitle.Size = New-Object System.Drawing.Size(($toastWidth - 52), 20)
+    $lblTitle.AutoEllipsis = $true
+    $inner.Controls.Add($lblTitle)
+
+    $btnClose = New-Object System.Windows.Forms.Label
+    $btnClose.Text = 'X'
+    $btnClose.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+    $btnClose.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnClose.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $btnClose.Location = New-Object System.Drawing.Point(($toastWidth - 32), 8)
+    $btnClose.Size = New-Object System.Drawing.Size(22, 22)
+    $btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $btnClose.Tag = $Key
+    $btnClose.Add_Click({
+        param($sender, $e)
+        Close-FloatingToast -Key ([string]$sender.Tag)
+    })
+    $inner.Controls.Add($btnClose)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Text = $Subtitle
+    $lblSub.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
+    $lblSub.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+    $lblSub.Location = New-Object System.Drawing.Point(14, 34)
+    $lblSub.Size = New-Object System.Drawing.Size(($toastWidth - 28), 20)
+    $lblSub.AutoEllipsis = $true
+    $inner.Controls.Add($lblSub)
+
+    $lblBody = New-Object System.Windows.Forms.Label
+    $lblBody.Text = $Body
+    $lblBody.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+    $lblBody.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
+    $lblBody.Location = New-Object System.Drawing.Point(14, 58)
+    $lblBody.Size = New-Object System.Drawing.Size(($toastWidth - 28), 20)
+    $lblBody.AutoEllipsis = $true
+    $inner.Controls.Add($lblBody)
+
+    $openAction = {
+        param($sender, $e)
+        Close-FloatingToast -Key ([string]$sender.Tag)
+        Show-PopupWindow
+    }
+    foreach ($ctrl in @($inner, $lblTitle, $lblSub, $lblBody)) {
+        $ctrl.Tag = $Key
+        $ctrl.Add_Click($openAction)
+    }
+
+    $toastStack.Insert(0, @{ Key = $Key; Form = $form }) | Out-Null
+    Update-ToastStackLayout
+    $form.Show()
+    try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}
 }
 
 function Send-TrayNotification {
@@ -214,66 +401,26 @@ function Send-TrayNotification {
         [System.Windows.Forms.NotifyIcon]$NotifyIcon,
         $Session
     )
+    $sessionId = if ($Session.PSObject.Properties['id'] -and $Session.id) { [string]$Session.id } else { [Guid]::NewGuid().ToString() }
     $toolLabel = Get-ToolLabel ([string]$Session.tool)
     $status = [string]$Session.status
     $statusText = switch ($status) {
-        'waiting_input' { '需要确认' }
+        'waiting_input' { '等待确认' }
         'error'         { '执行异常' }
         default         { '任务完成' }
     }
-    $title = "TellMe · $toolLabel $statusText"
-    $sessionTitle = if ($Session.PSObject.Properties['title'] -and $Session.title) { [string]$Session.title } else { '' }
+    $rawTitle = if ($Session.PSObject.Properties['title'] -and $Session.title) { [string]$Session.title } else { '' }
+    $cwd = if ($Session.PSObject.Properties['cwd'] -and $Session.cwd) { [string]$Session.cwd } else { '' }
     $summary = if ($Session.PSObject.Properties['summary'] -and $Session.summary) { [string]$Session.summary } else { '' }
     $hostName = if ($Session.PSObject.Properties['host'] -and $Session.host) { [string]$Session.host } else { '' }
 
-    $body = if (-not [string]::IsNullOrWhiteSpace($summary)) { $summary } elseif (-not [string]::IsNullOrWhiteSpace($sessionTitle)) { $sessionTitle } else { "$toolLabel 状态更新" }
-    if (-not [string]::IsNullOrWhiteSpace($hostName)) {
-        $body = "[$hostName] $body"
-    }
+    $formattedTitle = Format-ProjectSessionTitle -RawTitle $rawTitle -Cwd $cwd -FallbackLabel $toolLabel
+    $isRemoteHost = (-not [string]::IsNullOrWhiteSpace($hostName)) -and ($hostName.ToLowerInvariant() -ne $env:COMPUTERNAME.ToLowerInvariant())
+    $headerTitle = if ($isRemoteHost) { "$toolLabel · $statusText [$hostName]" } else { "$toolLabel · $statusText" }
+    $bodyText = if (-not [string]::IsNullOrWhiteSpace($summary)) { $summary } else { '点击卡片打开面板或点 X 手工关闭' }
 
-    $toastSucceeded = $false
-    try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-
-        $escTitle = [System.Security.SecurityElement]::Escape($title)
-        $escSub = [System.Security.SecurityElement]::Escape($sessionTitle)
-        $escBody = [System.Security.SecurityElement]::Escape($body)
-
-        $xmlStr = @"
-<toast>
-  <visual>
-    <binding template="ToastGeneric">
-      <text>$escTitle</text>
-      <text>$escSub</text>
-      <text>$escBody</text>
-    </binding>
-  </visual>
-</toast>
-"@
-        $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
-        $doc.LoadXml($xmlStr)
-        $toast = New-Object Windows.UI.Notifications.ToastNotification $doc
-        $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
-        $notifier.Show($toast)
-        $toastSucceeded = $true
-    } catch {
-        $toastSucceeded = $false
-    }
-
-    if (-not $toastSucceeded) {
-        $tipIcon = if ($status -eq 'error') {
-            [System.Windows.Forms.ToolTipIcon]::Error
-        } elseif ($status -eq 'waiting_input') {
-            [System.Windows.Forms.ToolTipIcon]::Warning
-        } else {
-            [System.Windows.Forms.ToolTipIcon]::Info
-        }
-        try {
-            $NotifyIcon.ShowBalloonTip(5000, $title, $body, $tipIcon)
-        } catch {}
-    }
+    # Always display sticky stacked floating toast card (matches macOS TellMeBar UX)
+    Show-FloatingToast -Key $sessionId -Status $status -Title $headerTitle -Subtitle $formattedTitle -Body $bodyText
 }
 
 # Shared state synchronized between SSE worker runspace and WinForms UI thread
@@ -513,33 +660,24 @@ function Render-SessionList {
             $lblTop.ForeColor = $meta.Color
             $lblTop.Font = New-Object System.Drawing.Font('Segoe UI', 8.2, [System.Drawing.FontStyle]::Bold)
             $lblTop.Location = New-Object System.Drawing.Point(12, 6)
-            $lblTop.Size = New-Object System.Drawing.Size(336, 16)
+            $lblTop.Size = New-Object System.Drawing.Size(312, 16)
             $card.Controls.Add($lblTop)
 
-            $titleText = if ($s.PSObject.Properties['title'] -and $s.title) { [string]$s.title } else { $toolText }
-            $lblTitle = New-Object System.Windows.Forms.Label
-            $lblTitle.Text = $titleText
-            $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
-            $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.2, [System.Drawing.FontStyle]::Bold)
-            $lblTitle.Location = New-Object System.Drawing.Point(12, 23)
-            $lblTitle.Size = New-Object System.Drawing.Size(336, 18)
-            $card.Controls.Add($lblTitle)
-
-            $sumText = if ($s.PSObject.Properties['summary'] -and $s.summary) { [string]$s.summary } elseif ($s.PSObject.Properties['cwd'] -and $s.cwd) { [string]$s.cwd } else { '' }
-            $lblSum = New-Object System.Windows.Forms.Label
-            $lblSum.Text = $sumText
-            $lblSum.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
-            $lblSum.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
-            $lblSum.Location = New-Object System.Drawing.Point(12, 43)
-            $lblSum.Size = New-Object System.Drawing.Size(336, 18)
-            $card.Controls.Add($lblSum)
-
             $sid = [string]$s.id
-            $clickAction = {
+            $btnDismiss = New-Object System.Windows.Forms.Label
+            $btnDismiss.Text = 'X'
+            $btnDismiss.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#64748B')
+            $btnDismiss.Font = New-Object System.Drawing.Font('Segoe UI', 8.2, [System.Drawing.FontStyle]::Bold)
+            $btnDismiss.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+            $btnDismiss.Location = New-Object System.Drawing.Point(330, 4)
+            $btnDismiss.Size = New-Object System.Drawing.Size(20, 20)
+            $btnDismiss.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $btnDismiss.Tag = $sid
+            $btnDismiss.Add_Click({
                 param($sender, $e)
-                $id = [string]$sender.Tag
-                if (-not [string]::IsNullOrWhiteSpace($id)) {
-                    Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path "/api/sessions/$([Uri]::EscapeDataString($id))/focus" | Out-Null
+                $delId = [string]$sender.Tag
+                if (-not [string]::IsNullOrWhiteSpace($delId)) {
+                    Invoke-TellMeApi -Config $appState.Config -Method 'DELETE' -Path "/api/sessions/$([Uri]::EscapeDataString($delId))" | Out-Null
                     $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
                     if ($fresh -and (Get-SafeProp $fresh 'ok' $false)) {
                         $appState.Sessions = @(Get-SafeProp $fresh 'sessions' @())
@@ -549,6 +687,50 @@ function Render-SessionList {
                         }
                         Update-TrayIndicator
                         Render-SessionList
+                    }
+                }
+            })
+            $card.Controls.Add($btnDismiss)
+
+            $rawTitleText = if ($s.PSObject.Properties['title'] -and $s.title) { [string]$s.title } else { '' }
+            $rawCwdText = if ($s.PSObject.Properties['cwd'] -and $s.cwd) { [string]$s.cwd } else { '' }
+            $titleText = Format-ProjectSessionTitle -RawTitle $rawTitleText -Cwd $rawCwdText -FallbackLabel $toolText
+            $lblTitle = New-Object System.Windows.Forms.Label
+            $lblTitle.Text = $titleText
+            $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+            $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.2, [System.Drawing.FontStyle]::Bold)
+            $lblTitle.Location = New-Object System.Drawing.Point(12, 23)
+            $lblTitle.Size = New-Object System.Drawing.Size(336, 18)
+            $lblTitle.AutoEllipsis = $true
+            $card.Controls.Add($lblTitle)
+
+            $sumText = if ($s.PSObject.Properties['summary'] -and $s.summary) { [string]$s.summary } elseif ($rawCwdText) { $rawCwdText } else { '' }
+            $lblSum = New-Object System.Windows.Forms.Label
+            $lblSum.Text = $sumText
+            $lblSum.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+            $lblSum.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
+            $lblSum.Location = New-Object System.Drawing.Point(12, 43)
+            $lblSum.Size = New-Object System.Drawing.Size(336, 18)
+            $lblSum.AutoEllipsis = $true
+            $card.Controls.Add($lblSum)
+
+            $clickAction = {
+                param($sender, $e)
+                $id = [string]$sender.Tag
+                if (-not [string]::IsNullOrWhiteSpace($id)) {
+                    # Auto-hide popup when focusing target AI tool window
+                    $appState.Pinned = $false
+                    $btnPin.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+                    $popup.Hide()
+                    Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path "/api/sessions/$([Uri]::EscapeDataString($id))/focus" | Out-Null
+                    $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
+                    if ($fresh -and (Get-SafeProp $fresh 'ok' $false)) {
+                        $appState.Sessions = @(Get-SafeProp $fresh 'sessions' @())
+                        $cObj = Get-SafeProp $fresh 'counts' $null
+                        if ($null -ne $cObj) {
+                            $appState.Counts = Convert-CountsObject $cObj
+                        }
+                        Update-TrayIndicator
                     }
                 }
             }
@@ -604,7 +786,7 @@ $btnMute.Add_Click({
 
 $btnWeb.Add_Click({
     $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
-    Start-Process $url | Out-Null
+    Open-SafeHttpUrl -Url $url
 })
 
 $btnPair.Add_Click({
@@ -612,7 +794,7 @@ $btnPair.Add_Click({
     if ($null -ne $webViewControl) {
         $webViewControl.Source = New-Object System.Uri($pairUrl)
     } else {
-        Start-Process $pairUrl | Out-Null
+        Open-SafeHttpUrl -Url $pairUrl
     }
 })
 
@@ -646,14 +828,16 @@ $miOpen.Add_Click({ Show-PopupWindow })
 $miPair.Add_Click({ $btnPair.PerformClick() })
 $miBrowser.Add_Click({
     $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
-    Start-Process $url | Out-Null
+    Open-SafeHttpUrl -Url $url
 })
 $miTest.Add_Click({
     $demoSession = [PSCustomObject]@{
+        id      = "test-$([Guid]::NewGuid().ToString())"
         tool    = 'antigravity'
         status  = 'completed'
-        title   = 'TellMe 测试通知'
-        summary = 'Windows 托盘通知工作正常'
+        cwd     = 'C:\workspace\tellme'
+        title   = '测试多卡堆叠通知'
+        summary = '多条通知从右下角依次堆叠，互不挤掉，点 X 手工关闭'
         host    = $env:COMPUTERNAME
     }
     Send-TrayNotification -NotifyIcon $notifyIcon -Session $demoSession
@@ -878,6 +1062,7 @@ $appContext = New-Object System.Windows.Forms.ApplicationContext
 $miExit.Add_Click({
     $shared.Stop = $true
     $uiTimer.Stop()
+    Close-AllFloatingToasts
     $notifyIcon.Visible = $false
     $notifyIcon.Dispose()
     $popup.Close()
@@ -889,6 +1074,7 @@ try {
 } finally {
     $shared.Stop = $true
     $uiTimer.Stop()
+    Close-AllFloatingToasts
     $notifyIcon.Visible = $false
     if ($appState.CurrentHandle -ne [IntPtr]::Zero) {
         [TellMeNative]::DestroyIcon($appState.CurrentHandle) | Out-Null
