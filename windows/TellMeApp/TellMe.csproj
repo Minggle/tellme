@@ -10,7 +10,7 @@
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <Version>1.0.0</Version>
     <Product>TellMe</Product>
-    <Description>TellMe AI Session Monitor & Notification Hub Client for Windows</Description>
+    <Description>TellMe AI Session Monitor &amp; Notification Hub Client for Windows</Description>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
