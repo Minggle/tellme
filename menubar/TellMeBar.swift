@@ -156,8 +156,16 @@ final class PopoverViewController: NSViewController, WKNavigationDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         installTrackingArea()
-        if let currentURL {
-            load(url: currentURL)
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let url = self.currentURL else { return }
+                self.load(url: url, forceReload: true)
+            }
         }
     }
 
@@ -188,7 +196,9 @@ final class PopoverViewController: NSViewController, WKNavigationDelegate {
         guard isViewLoaded else { return }
         if forceReload || loadedURL == nil || loadedURL != url {
             loadedURL = url
-            webView.load(URLRequest(url: url))
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            webView.load(req)
         }
     }
 }

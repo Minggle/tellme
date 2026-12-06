@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tellme-shell-v1';
+const CACHE_NAME = 'tellme-shell-v2';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -45,27 +45,18 @@ self.addEventListener('fetch', (event) => {
   // Strip ?token=... / ?mode=... when matching app shell navigation requests
   const isNavigation = request.mode === 'navigate' || url.pathname === '/';
 
-  event.respondWith(
-    caches.match(isNavigation ? '/index.html' : url.pathname).then((cached) => {
-      if (cached) {
-        // Revalidate in background for fresh static assets while keeping instant shell load
-        fetch(isNavigation ? '/index.html' : url.pathname)
-          .then((res) => {
-            if (res && res.ok) {
-              caches.open(CACHE_NAME).then((cache) => cache.put(isNavigation ? '/index.html' : url.pathname, res));
-            }
-          })
-          .catch(() => {});
-        return cached;
-      }
+  const cacheKey = isNavigation ? '/index.html' : url.pathname;
 
-      return fetch(request).then((response) => {
-        if (response && response.ok && STATIC_ASSETS.includes(url.pathname)) {
+  // Network-First for local Hub shell so UI updates take effect immediately; fallback to cache offline
+  event.respondWith(
+    fetch(request, { cache: 'no-cache' })
+      .then((response) => {
+        if (response && response.ok && (isNavigation || STATIC_ASSETS.includes(url.pathname))) {
           const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, clone));
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, clone));
         }
         return response;
-      });
-    }),
+      })
+      .catch(() => caches.match(cacheKey)),
   );
 });
