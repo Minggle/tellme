@@ -1438,3 +1438,18 @@ body.mode-menubar .pair-qr-box {
   display: flex;
   gap: 8px;
 }
+
+.apk-download-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.apk-dl-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}

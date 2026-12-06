@@ -292,6 +292,7 @@ const els = {
   pairTargetApk: document.getElementById('pair-target-apk'),
   pairTargetBark: document.getElementById('pair-target-bark'),
   pairQrSection: document.getElementById('pair-qr-section'),
+  pairApkDownload: document.getElementById('pair-apk-download'),
   pairBarkSection: document.getElementById('pair-bark-section'),
   barkEnabledInput: document.getElementById('bark-enabled-input'),
   barkUrlInput: document.getElementById('bark-url-input'),
@@ -1227,6 +1228,9 @@ function renderPairPanelContent() {
   if (els.pairQrSection && els.pairBarkSection) {
     els.pairQrSection.classList.toggle('hidden', isBark);
     els.pairBarkSection.classList.toggle('hidden', !isBark);
+  }
+  if (els.pairApkDownload) {
+    els.pairApkDownload.classList.toggle('hidden', !isApk);
   }
   if (isBark) {
     loadBarkSettings();
