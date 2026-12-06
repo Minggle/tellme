@@ -54,19 +54,66 @@ async function sendNtfy(eventPayload, config) {
   return { ok: res.ok, status: res.status, channel: 'ntfy' };
 }
 
+export function normalizeBarkTarget(rawUrlOrKey) {
+  const trimmed = String(rawUrlOrKey || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+
+  // Bare device key -> official api.day.app
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return {
+      endpoint: 'https://api.day.app/push',
+      deviceKey: trimmed,
+    };
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1 && segments[0] !== 'push') {
+      return {
+        endpoint: `${parsed.origin}/push`,
+        deviceKey: decodeURIComponent(segments[0]),
+      };
+    }
+    return {
+      endpoint: trimmed,
+      deviceKey: '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function sendBark(eventPayload, config) {
   const bark = config?.remoteNotifiers?.bark;
   if (!bark?.enabled || !bark?.url) return { skipped: true, channel: 'bark' };
 
-  const res = await fetch(String(bark.url), {
+  const target = normalizeBarkTarget(bark.url);
+  if (!target) return { skipped: true, channel: 'bark', reason: 'invalid_url' };
+
+  const status = String(eventPayload.status || '');
+  const prefix = status === 'waiting_input' ? '🟡 ' : status === 'error' ? '🔴 ' : '🟢 ';
+  const bodyObj = {
+    title: `${prefix}${eventPayload.title || 'TellMe'}`,
+    body: eventPayload.subtitle
+      ? `${eventPayload.subtitle}\n${eventPayload.body || ''}`.trim()
+      : (eventPayload.body || eventPayload.summary || ''),
+    group: `TellMe-${eventPayload.tool || 'ai'}`,
+    level: status === 'waiting_input' || status === 'error' ? 'timeSensitive' : 'active',
+    sound: bark.sound || (status === 'waiting_input' ? 'bell' : 'minuet'),
+  };
+  if (target.deviceKey) {
+    bodyObj.device_key = target.deviceKey;
+  }
+  if (bark.dashboardUrl && /^https?:\/\//i.test(String(bark.dashboardUrl))) {
+    bodyObj.url = String(bark.dashboardUrl);
+  }
+
+  const res = await fetch(target.endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: eventPayload.title || 'TellMe',
-      body: eventPayload.body || eventPayload.summary || '',
-      group: eventPayload.tool || 'tellme',
-    }),
-    signal: AbortSignal.timeout(1500),
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(bodyObj),
+    signal: AbortSignal.timeout(3500),
   });
   return { ok: res.ok, status: res.status, channel: 'bark' };
 }

@@ -290,6 +290,14 @@ const els = {
   pairModeBadge: document.getElementById('pair-mode-badge'),
   pairTargetWeb: document.getElementById('pair-target-web'),
   pairTargetApk: document.getElementById('pair-target-apk'),
+  pairTargetBark: document.getElementById('pair-target-bark'),
+  pairQrSection: document.getElementById('pair-qr-section'),
+  pairBarkSection: document.getElementById('pair-bark-section'),
+  barkEnabledInput: document.getElementById('bark-enabled-input'),
+  barkUrlInput: document.getElementById('bark-url-input'),
+  barkSaveBtn: document.getElementById('bark-save-btn'),
+  barkTestBtn: document.getElementById('bark-test-btn'),
+  barkStatusText: document.getElementById('bark-status-text'),
   pairTabLan: document.getElementById('pair-tab-lan'),
   pairTabTailscale: document.getElementById('pair-tab-tailscale'),
   pairTsSubtabs: document.getElementById('pair-ts-subtabs'),
@@ -1202,11 +1210,28 @@ function renderPairPanelContent() {
   if (!els.pairPanel) return;
   const info = state.qrInfo;
   const isApk = state.qrTarget === 'apk';
-  els.pairModeBadge.textContent = isApk ? '安卓 APK 一键配对' : 'Web / PWA 扫码直连';
-  els.pairTargetWeb.classList.toggle('active', !isApk);
-  els.pairTargetWeb.setAttribute('aria-selected', String(!isApk));
+  const isBark = state.qrTarget === 'bark';
+  els.pairModeBadge.textContent = isBark
+    ? 'iPad / iPhone 锁屏推送'
+    : isApk
+      ? '安卓 APK 一键配对'
+      : 'Web / iPad PWA 副屏';
+  els.pairTargetWeb.classList.toggle('active', state.qrTarget === 'web');
+  els.pairTargetWeb.setAttribute('aria-selected', String(state.qrTarget === 'web'));
   els.pairTargetApk.classList.toggle('active', isApk);
   els.pairTargetApk.setAttribute('aria-selected', String(isApk));
+  if (els.pairTargetBark) {
+    els.pairTargetBark.classList.toggle('active', isBark);
+    els.pairTargetBark.setAttribute('aria-selected', String(isBark));
+  }
+  if (els.pairQrSection && els.pairBarkSection) {
+    els.pairQrSection.classList.toggle('hidden', isBark);
+    els.pairBarkSection.classList.toggle('hidden', !isBark);
+  }
+  if (isBark) {
+    loadBarkSettings();
+    return;
+  }
 
   els.pairTabLan.classList.toggle('active', state.qrChannel === 'lan');
   els.pairTabLan.setAttribute('aria-selected', String(state.qrChannel === 'lan'));
@@ -1242,8 +1267,69 @@ function renderPairPanelContent() {
 
   const targetHint = isApk
     ? '安装 TellMe APK 后，用手机系统相机扫描此码即可自动唤起 App、填入地址并开启锁屏后台通知。'
-    : '用安卓 Chrome 或系统相机扫码打开网页，点“添加到主屏幕”即可作为副屏 PWA 常驻。';
+    : 'iPad / 手机用 Safari 或 Chrome 扫码打开后，点分享 →「添加到主屏幕」即可作为无地址栏副屏常驻（iPadOS 14.4 请在设置中将自动锁定设为“永不”）。';
   els.pairHint.textContent = `${reason}。${targetHint}`;
+}
+
+async function loadBarkSettings() {
+  if (!els.barkUrlInput) return;
+  try {
+    const data = await apiFetch('/api/bark');
+    const bark = data?.bark || {};
+    els.barkEnabledInput.checked = Boolean(bark.enabled);
+    if (!els.barkUrlInput.matches(':focus')) {
+      els.barkUrlInput.value = bark.url || '';
+    }
+    els.barkStatusText.textContent = bark.enabled && bark.url
+      ? '状态：已启用 Bark 锁屏推送'
+      : '状态：未启用（填写 Bark 地址或 Key 并勾选启用后保存）';
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      els.barkStatusText.textContent = `加载 Bark 配置失败：${err.message}`;
+    }
+  }
+}
+
+async function saveBarkSettings() {
+  const enabled = Boolean(els.barkEnabledInput?.checked);
+  const url = String(els.barkUrlInput?.value || '').trim();
+  const { url: dashUrl } = getActiveQrUrl();
+  try {
+    await apiFetch('/api/bark', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, url, dashboardUrl: dashUrl || '' }),
+    });
+    els.barkStatusText.textContent = enabled && url ? '已保存并立即生效！' : '已保存（当前未启用推送）';
+    showToast('Bark 推送配置已保存', 'success', 2000);
+  } catch (err) {
+    els.barkStatusText.textContent = `保存失败：${err.message}`;
+  }
+}
+
+async function sendBarkTest() {
+  const url = String(els.barkUrlInput?.value || '').trim();
+  if (!url) {
+    els.barkStatusText.textContent = '请先填写 Bark 推送地址或 Device Key';
+    return;
+  }
+  els.barkTestBtn.disabled = true;
+  els.barkStatusText.textContent = '正在通过苹果 APNs 发送测试通知…';
+  try {
+    const { url: dashUrl } = getActiveQrUrl();
+    const res = await apiFetch('/api/bark/test', {
+      method: 'POST',
+      body: JSON.stringify({ url, dashboardUrl: dashUrl || '' }),
+    });
+    if (res?.ok) {
+      els.barkStatusText.textContent = '✅ 测试通知已发出，请查看您的 iPad / iPhone！';
+    } else {
+      els.barkStatusText.textContent = '❌ 推送失败，请检查 Bark 地址或 Key 是否正确。';
+    }
+  } catch (err) {
+    els.barkStatusText.textContent = `❌ 推送失败：${err.message}`;
+  } finally {
+    els.barkTestBtn.disabled = false;
+  }
 }
 
 async function ensurePairInfoLoaded(forceRefresh = false) {
@@ -1412,6 +1498,18 @@ if (els.pairTargetWeb && els.pairTargetApk) {
     state.qrTarget = 'apk';
     renderPairPanelContent();
   });
+  if (els.pairTargetBark) {
+    els.pairTargetBark.addEventListener('click', () => {
+      state.qrTarget = 'bark';
+      renderPairPanelContent();
+    });
+  }
+  if (els.barkSaveBtn) {
+    els.barkSaveBtn.addEventListener('click', saveBarkSettings);
+  }
+  if (els.barkTestBtn) {
+    els.barkTestBtn.addEventListener('click', sendBarkTest);
+  }
   els.pairTabLan.addEventListener('click', () => {
     state.qrChannel = 'lan';
     renderPairPanelContent();

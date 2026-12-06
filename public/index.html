@@ -9,8 +9,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>TellMe — AI 会话监控中心</title>
   <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="icon" type="image/png" href="/icon-512.png">
+  <link rel="apple-touch-icon" href="/icon-512.png">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -116,34 +116,55 @@
 
           <div class="qr-tabs" role="tablist" aria-label="对接类型">
             <button type="button" class="qr-tab active" id="pair-target-web" role="tab" aria-selected="true" data-target="web">
-              🌐 Web / PWA
+              🌐 Web / iPad
             </button>
             <button type="button" class="qr-tab" id="pair-target-apk" role="tab" aria-selected="false" data-target="apk">
-              🤖 安卓 APK 配对
+              🤖 安卓 APK
+            </button>
+            <button type="button" class="qr-tab" id="pair-target-bark" role="tab" aria-selected="false" data-target="bark">
+              🍎 iPad Bark
             </button>
           </div>
 
-          <div class="qr-tabs" role="tablist" aria-label="网络通道">
-            <button type="button" class="qr-tab active" id="pair-tab-lan" role="tab" aria-selected="true" data-channel="lan">
-              📶 局域网 Wi-Fi
-            </button>
-            <button type="button" class="qr-tab" id="pair-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
-              🌐 Tailscale
-            </button>
-          </div>
-
-          <div id="pair-ts-subtabs" class="qr-subtabs hidden">
-            <button type="button" class="qr-subtab active" data-ts-kind="tailscale">Tailscale IP</button>
-            <button type="button" class="qr-subtab" data-ts-kind="magicDns">MagicDNS</button>
-          </div>
-
-          <div class="qr-body">
-            <div class="qr-box pair-qr-box" id="pair-svg-container"></div>
-            <div class="qr-url-row">
-              <code class="qr-url-text" id="pair-url-text">加载中…</code>
-              <button type="button" class="btn btn-secondary btn-sm" id="pair-copy-btn">复制</button>
+          <div id="pair-qr-section">
+            <div class="qr-tabs" role="tablist" aria-label="网络通道">
+              <button type="button" class="qr-tab active" id="pair-tab-lan" role="tab" aria-selected="true" data-channel="lan">
+                📶 局域网 Wi-Fi
+              </button>
+              <button type="button" class="qr-tab" id="pair-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
+                🌐 Tailscale
+              </button>
             </div>
-            <p class="qr-hint" id="pair-hint"></p>
+
+            <div id="pair-ts-subtabs" class="qr-subtabs hidden">
+              <button type="button" class="qr-subtab active" data-ts-kind="tailscale">Tailscale IP</button>
+              <button type="button" class="qr-subtab" data-ts-kind="magicDns">MagicDNS</button>
+            </div>
+
+            <div class="qr-body">
+              <div class="qr-box pair-qr-box" id="pair-svg-container"></div>
+              <div class="qr-url-row">
+                <code class="qr-url-text" id="pair-url-text">加载中…</code>
+                <button type="button" class="btn btn-secondary btn-sm" id="pair-copy-btn">复制</button>
+              </div>
+              <p class="qr-hint" id="pair-hint"></p>
+            </div>
+          </div>
+
+          <div id="pair-bark-section" class="bark-form hidden">
+            <p class="qr-hint">
+              适用于 <b>iPadOS 14.4+ / iPhone（无需苹果开发者账号）</b>：在 App Store 免费安装 <b>Bark</b>，复制您的 Bark 推送地址或 Device Key 填在下方，锁屏/后台即可通过苹果官方 APNs 秒收完成与待审批通知。
+            </p>
+            <label class="bark-check-row">
+              <input type="checkbox" id="bark-enabled-input">
+              <span>启用 iPad / iPhone Bark 锁屏推送</span>
+            </label>
+            <input type="text" id="bark-url-input" class="bark-input" placeholder="https://api.day.app/你的Key 或直接填 Key">
+            <div class="bark-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="bark-save-btn">保存配置</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="bark-test-btn">🔔 发送测试推送</button>
+            </div>
+            <p class="qr-hint" id="bark-status-text"></p>
           </div>
         </div>
       </section>

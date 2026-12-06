@@ -241,6 +241,25 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  function getEffectiveBarkConfig() {
+    const fileBark = config?.remoteNotifiers?.bark || {};
+    const savedBark = store.getState('bark_config', null);
+    if (savedBark && typeof savedBark === 'object') {
+      return {
+        enabled: Boolean(savedBark.enabled),
+        url: String(savedBark.url || '').trim(),
+        sound: String(savedBark.sound || '').trim(),
+        dashboardUrl: String(savedBark.dashboardUrl || '').trim(),
+      };
+    }
+    return {
+      enabled: Boolean(fileBark.enabled),
+      url: String(fileBark.url || '').trim(),
+      sound: String(fileBark.sound || '').trim(),
+      dashboardUrl: String(fileBark.dashboardUrl || '').trim(),
+    };
+  }
+
   function notifyForResult(result) {
     if (!result?.shouldNotify || getMuted()) return;
     const session = result.session;
@@ -266,6 +285,15 @@ export function createTellMeServer(options = {}) {
       )
       .catch(() => {});
 
+    const effectiveConfig = {
+      ...config,
+      muted: getMuted(),
+      remoteNotifiers: {
+        ...(config.remoteNotifiers || {}),
+        bark: getEffectiveBarkConfig(),
+      },
+    };
+
     Promise.resolve()
       .then(() =>
         dispatchRemoteNotification(
@@ -278,7 +306,7 @@ export function createTellMeServer(options = {}) {
             host: session.host,
             sessionId: session.id,
           },
-          { ...config, muted: getMuted() },
+          effectiveConfig,
         ),
       )
       .catch(() => {});
@@ -696,6 +724,64 @@ export function createTellMeServer(options = {}) {
           ...snap,
         });
         sendJson(res, 200, { ok: true, tool, updated });
+        return;
+      }
+
+      // GET /api/bark
+      if (method === 'GET' && pathname === '/api/bark') {
+        sendJson(res, 200, { ok: true, bark: getEffectiveBarkConfig() });
+        return;
+      }
+
+      // POST /api/bark
+      if (method === 'POST' && pathname === '/api/bark') {
+        const body = await readJsonBody(req);
+        const nextBark = {
+          enabled: Boolean(body?.enabled),
+          url: String(body?.url || '').trim(),
+          sound: String(body?.sound || '').trim(),
+          dashboardUrl: String(body?.dashboardUrl || '').trim(),
+        };
+        store.setState('bark_config', nextBark);
+        sendJson(res, 200, { ok: true, bark: nextBark });
+        return;
+      }
+
+      // POST /api/bark/test
+      if (method === 'POST' && pathname === '/api/bark/test') {
+        const body = await readJsonBody(req);
+        const current = getEffectiveBarkConfig();
+        const testBark = {
+          enabled: true,
+          url: String(body?.url || current.url || '').trim(),
+          sound: String(body?.sound || current.sound || '').trim(),
+          dashboardUrl: String(body?.dashboardUrl || current.dashboardUrl || '').trim(),
+        };
+        if (!testBark.url) {
+          sendJson(res, 400, { ok: false, error: 'missing_bark_url', message: '请先填写 Bark 推送地址或 Device Key' });
+          return;
+        }
+        const results = await dispatchRemoteNotification(
+          {
+            title: 'TellMe · iPad Bark 测试通知',
+            subtitle: '【tellme】Bark 推送通道连接成功',
+            body: '锁屏或切后台时，AI 会话完成与待审批将通过苹果 APNs 秒达您的 iPad。',
+            tool: 'antigravity',
+            status: 'completed',
+            host: config.hostAlias,
+          },
+          {
+            ...config,
+            muted: false,
+            remoteNotifiers: { bark: testBark },
+          },
+        );
+        const barkResult = results.find((r) => r.name === 'bark');
+        const delivered = Boolean(barkResult?.ok && barkResult?.result?.ok);
+        sendJson(res, delivered ? 200 : 502, {
+          ok: delivered,
+          result: barkResult || null,
+        });
         return;
       }
 

@@ -1407,3 +1407,34 @@ body.mode-menubar .pair-qr-box {
   border-color: rgba(239, 68, 68, 0.55);
   color: #FCA5A5;
 }
+
+.bark-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bark-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary, #F8FAFC);
+  cursor: pointer;
+}
+
+.bark-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: #0B0F17;
+  color: #F8FAFC;
+  font-size: 12px;
+}
+
+.bark-actions {
+  display: flex;
+  gap: 8px;
+}
