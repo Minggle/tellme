@@ -240,7 +240,7 @@ describe('watchers: codex-sqlite', () => {
     const afterPoll = store.getSession(completedRes.session.id);
     assert.equal(afterPoll.status, 'completed');
     assert.equal(afterPoll.unread, true);
-    assert.equal(afterPoll.title, 'Race Task Updated Title');
+    assert.equal(afterPoll.title, '【race】Race Task Updated Title');
 
     // If a genuinely new turn starts significantly later (> completedAt + 2000ms), allow running
     const futureNow = Date.now() + 5000;
