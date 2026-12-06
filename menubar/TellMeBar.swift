@@ -769,6 +769,7 @@ final class FloatingToastManager {
 
     private var activePanel: NSPanel?
     private var dismissTimer: Timer?
+    private var autoDismissSeconds: TimeInterval?
 
     private init() {}
 
@@ -779,14 +780,17 @@ final class FloatingToastManager {
         switch status {
         case "waiting_input":
             accentColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+            autoDismissSeconds = nil // Sticky until clicked or closed
         case "error":
             accentColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
+            autoDismissSeconds = nil // Sticky until clicked or closed
         default:
             accentColor = NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0)
+            autoDismissSeconds = 20.0
         }
 
-        let width: CGFloat = 340
-        let height: CGFloat = 88
+        let width: CGFloat = 352
+        let height: CGFloat = 92
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = NSRect(
@@ -814,6 +818,16 @@ final class FloatingToastManager {
             self?.dismiss()
             onClick()
         }
+        container.onHoverChanged = { [weak self] hovering in
+            Task { @MainActor in
+                if hovering {
+                    self?.dismissTimer?.invalidate()
+                    self?.dismissTimer = nil
+                } else {
+                    self?.scheduleAutoDismissIfNeeded()
+                }
+            }
+        }
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.10, blue: 0.16, alpha: 0.96).cgColor
         container.layer?.cornerRadius = 12
@@ -826,21 +840,30 @@ final class FloatingToastManager {
         container.addSubview(accentBar)
 
         let titleField = NSTextField(labelWithString: title)
-        titleField.frame = NSRect(x: 16, y: height - 28, width: width - 28, height: 20)
+        titleField.frame = NSRect(x: 16, y: height - 28, width: width - 48, height: 20)
         titleField.font = NSFont.boldSystemFont(ofSize: 13)
         titleField.textColor = .white
         titleField.lineBreakMode = .byTruncatingTail
         container.addSubview(titleField)
 
+        let closeBtn = ToastCloseButton(frame: NSRect(x: width - 28, y: height - 28, width: 20, height: 20))
+        closeBtn.onClose = { [weak self] in
+            self?.dismiss()
+        }
+        container.addSubview(closeBtn)
+
         let subText = subtitle.isEmpty ? body : subtitle
         let subField = NSTextField(labelWithString: subText)
-        subField.frame = NSRect(x: 16, y: height - 50, width: width - 28, height: 18)
+        subField.frame = NSRect(x: 16, y: height - 51, width: width - 28, height: 18)
         subField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        subField.textColor = NSColor(calibratedWhite: 0.85, alpha: 1.0)
+        subField.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
         subField.lineBreakMode = .byTruncatingTail
         container.addSubview(subField)
 
-        let bodyField = NSTextField(labelWithString: subtitle.isEmpty ? "点击查看会话列表" : body)
+        let footerText = (autoDismissSeconds == nil)
+            ? (subtitle.isEmpty ? "需确认 · 点击卡片打开面板或点 ✕ 关闭" : body)
+            : (subtitle.isEmpty ? "点击查看会话列表（20s 后自动隐藏）" : body)
+        let bodyField = NSTextField(labelWithString: footerText)
         bodyField.frame = NSRect(x: 16, y: 12, width: width - 28, height: 18)
         bodyField.font = NSFont.systemFont(ofSize: 11)
         bodyField.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
@@ -859,7 +882,14 @@ final class FloatingToastManager {
             panel.animator().alphaValue = 1
         }
 
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+        scheduleAutoDismissIfNeeded()
+    }
+
+    private func scheduleAutoDismissIfNeeded() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        guard let seconds = autoDismissSeconds else { return }
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.dismiss()
             }
@@ -869,6 +899,7 @@ final class FloatingToastManager {
     func dismiss() {
         dismissTimer?.invalidate()
         dismissTimer = nil
+        autoDismissSeconds = nil
         if let panel = activePanel {
             panel.orderOut(nil)
             activePanel = nil
@@ -878,8 +909,55 @@ final class FloatingToastManager {
 
 private final class ToastClickView: NSView {
     var onClick: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = tracking {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
 
     override func mouseDown(with event: NSEvent) {
         onClick?()
+    }
+}
+
+private final class ToastCloseButton: NSView {
+    var onClose: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let label = NSTextField(labelWithString: "✕")
+        label.frame = bounds
+        label.alignment = .center
+        label.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        label.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClose?()
     }
 }
