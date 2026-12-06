@@ -1035,6 +1035,13 @@ async function focusSessionWindow(sessionId) {
   }
 
   try {
+    if (isMenubarMode && window.webkit?.messageHandlers?.tellme) {
+      try {
+        window.webkit.messageHandlers.tellme.postMessage({ action: 'closePopover' });
+      } catch {
+        // Ignore bridge errors
+      }
+    }
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/focus`, {
       method: 'POST',
     });

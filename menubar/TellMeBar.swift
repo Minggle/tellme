@@ -135,6 +135,7 @@ final class PopoverViewController: NSViewController, WKNavigationDelegate {
 
     var onMouseEnter: (() -> Void)?
     var onMouseExit: (() -> Void)?
+    var onRequestClose: (() -> Void)?
 
     override func loadView() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 500))
@@ -143,6 +144,15 @@ final class PopoverViewController: NSViewController, WKNavigationDelegate {
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        let userContent = WKUserContentController()
+        userContent.add(BridgeMessageHandler { [weak self] message in
+            if let dict = message.body as? [String: Any], (dict["action"] as? String) == "closePopover" {
+                self?.onRequestClose?()
+            } else if let str = message.body as? String, str == "closePopover" {
+                self?.onRequestClose?()
+            }
+        }, name: "tellme")
+        config.userContentController = userContent
         let web = WKWebView(frame: container.bounds, configuration: config)
         web.autoresizingMask = [.width, .height]
         web.navigationDelegate = self
@@ -290,6 +300,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
         controller.onMouseExit = { [weak self] in
             self?.scheduleCloseIfUnpinned()
+        }
+        controller.onRequestClose = { [weak self] in
+            guard let self else { return }
+            self.isPinned = false
+            self.closePopover()
+            self.updateStatusDisplay()
         }
         if let url = config.url(path: "/", queryItems: [URLQueryItem(name: "mode", value: "menubar")]) {
             controller.load(url: url)
@@ -958,6 +974,20 @@ private final class ToastClickView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onClick?()
+    }
+}
+
+private final class BridgeMessageHandler: NSObject, WKScriptMessageHandler {
+    private let handler: @MainActor (WKScriptMessage) -> Void
+
+    init(handler: @escaping @MainActor (WKScriptMessage) -> Void) {
+        self.handler = handler
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        Task { @MainActor in
+            self.handler(message)
+        }
     }
 }
 
