@@ -19,6 +19,13 @@ menubar/TellMeBar.app/
 *.app/
 *.dSYM/
 
+# Android build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+dist/
+
 # Temporary files
 *.tmp
 *.tmp.*

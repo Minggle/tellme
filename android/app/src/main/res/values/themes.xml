@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TellMe" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/tellme_bg</item>
+        <item name="android:statusBarColor">@color/tellme_bg</item>
+        <item name="android:navigationBarColor">@color/tellme_bg</item>
+        <item name="colorPrimary">@color/tellme_accent</item>
+        <item name="colorAccent">@color/tellme_accent</item>
+    </style>
+</resources>
