@@ -1,0 +1,38 @@
+name: Build TellMe Windows EXE
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/TellMeApp/**'
+      - '.github/workflows/windows-exe.yml'
+  workflow_dispatch:
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish single-file TellMe.exe (win-x64)
+        working-directory: windows/TellMeApp
+        run: dotnet publish TellMe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+
+      - name: Stage TellMe.exe artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item windows/TellMeApp/publish/TellMe.exe dist/TellMe.exe -Force
+
+      - name: Upload TellMe Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: tellme-windows-exe
+          path: dist/TellMe.exe
+          retention-days: 90

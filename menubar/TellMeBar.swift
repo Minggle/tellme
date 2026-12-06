@@ -237,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var sseTask: Task<Void, Never>?
 
     private var notificationsAuthorized = false
+    private var managedHubProcess: Process?
 
     static func main() {
         let app = NSApplication.shared
@@ -248,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        ensureBundledHubIfNeeded()
         setupNotifications()
         setupPopover()
         setupStatusItem()
@@ -259,6 +261,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         openHoverTimer?.invalidate()
         closeHoverTimer?.invalidate()
         removeOutsideClickMonitor()
+        if let proc = managedHubProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func ensureBundledHubIfNeeded() {
+        guard let hubUrlObj = URL(string: config.hubUrl),
+              let host = hubUrlObj.host?.lowercased(),
+              (host == "127.0.0.1" || host == "localhost"),
+              let resourceDir = Bundle.main.resourcePath else {
+            return
+        }
+        let bundledServer = (resourceDir as NSString).appendingPathComponent("hub/src/server.mjs")
+        guard FileManager.default.fileExists(atPath: bundledServer) else {
+            return
+        }
+        guard let healthURL = config.url(path: "/api/health") else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var req = URLRequest(url: healthURL)
+            req.timeoutInterval = 1.0
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode) {
+                return
+            }
+            self.launchBundledHub(
+                serverScript: bundledServer,
+                workDir: (resourceDir as NSString).appendingPathComponent("hub")
+            )
+        }
+    }
+
+    private func launchBundledHub(serverScript: String, workDir: String) {
+        guard let nodeBin = Self.findNodeBinary() else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodeBin)
+        proc.arguments = [serverScript]
+        proc.currentDirectoryURL = URL(fileURLWithPath: workDir)
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            self.managedHubProcess = proc
+        } catch {
+            // Non-fatal; SSE loop retries automatically
+        }
+    }
+
+    private static func findNodeBinary() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates: [String] = [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node"
+        ]
+        let nvmVersionsDir = (home as NSString).appendingPathComponent(".nvm/versions/node")
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmVersionsDir) {
+            for v in versions.sorted().reversed() {
+                candidates.insert((nvmVersionsDir as NSString).appendingPathComponent("\(v)/bin/node"), at: 0)
+            }
+        }
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in envPath.split(separator: ":") {
+                candidates.append((String(dir) as NSString).appendingPathComponent("node"))
+            }
+        }
+        for path in candidates {
+            if fm.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
     }
 
     // MARK: - Setup

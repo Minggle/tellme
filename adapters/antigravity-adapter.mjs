@@ -55,23 +55,25 @@ export function cleanTitleText(raw, maxLen = 60) {
   return `${compact.slice(0, maxLen - 1)}…`;
 }
 
-export function isSubagentTranscript(transcriptPath) {
+export function isSubagentTranscript(transcriptPath, sessionId = '') {
   if (!transcriptPath || typeof transcriptPath !== 'string') return false;
   const candidates = [transcriptPath];
   if (transcriptPath.endsWith('transcript_full.jsonl')) {
     candidates.unshift(transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl'));
   }
 
+  let foundReadableTranscript = false;
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue;
+      foundReadableTranscript = true;
       const fd = fs.openSync(filePath, 'r');
       try {
         const buf = Buffer.alloc(4096);
         const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        if (bytesRead <= 0) return false;
+        if (bytesRead <= 0) continue;
         const firstLine = buf.toString('utf8', 0, bytesRead).split(/\r?\n/, 1)[0]?.trim();
-        if (!firstLine) return false;
+        if (!firstLine) continue;
         const parsed = JSON.parse(firstLine);
         return parsed?.type === 'SYSTEM_MESSAGE';
       } finally {
@@ -79,6 +81,15 @@ export function isSubagentTranscript(transcriptPath) {
       }
     } catch {
       // Ignore unreadable or non-JSONL transcript files
+    }
+  }
+
+  // Race guard: newly spawned subagents (e.g. image-generator) under .gemini/antigravity/brain/
+  // may fire hooks before transcript.jsonl is flushed and have no annotations/<id>.pbtxt.
+  const isRealBrainTranscript = /[/\\]\.gemini[/\\]antigravity(?:|-cli|-ide)[/\\]brain[/\\]/i.test(transcriptPath);
+  if (!foundReadableTranscript && isRealBrainTranscript) {
+    if (!readAnnotationTitle(sessionId, transcriptPath)) {
+      return true;
     }
   }
   return false;
@@ -238,7 +249,7 @@ async function runCli() {
     const parsed = tryParseJson(raw) || {};
     const initial = mapAntigravityHook(parsed, process.argv.slice(2));
     const includeSubagents = process.env.TELLME_INCLUDE_SUBAGENTS === '1';
-    if (!includeSubagents && isSubagentTranscript(initial.transcriptPath)) {
+    if (!includeSubagents && isSubagentTranscript(initial.transcriptPath, initial.sessionId)) {
       debugLog('Skipping internal subagent session:', initial.sessionId);
       return;
     }
