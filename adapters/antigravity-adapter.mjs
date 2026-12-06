@@ -206,6 +206,45 @@ export function formatProjectSessionTitle(cwd, sessionName) {
   return project ? `【${project}】` : name;
 }
 
+export function hasPendingBackgroundTask(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return false;
+  const target = transcriptPath.endsWith('transcript_full.jsonl')
+    ? transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
+    : transcriptPath;
+  const filePath = fs.existsSync(target) ? target : transcriptPath;
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    const readSize = Math.min(stat.size, 65536);
+    if (readSize <= 0) return false;
+    const fd = fs.openSync(filePath, 'r');
+    let tail = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+      tail = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const activeTasks = new Set();
+    for (const line of tail.split(/\r?\n/)) {
+      if (!line) continue;
+      const startedMatches = line.matchAll(/Tool is running as a background task with task id:\s*([^\s"\\]+)/g);
+      for (const m of startedMatches) {
+        if (m[1]) activeTasks.add(m[1]);
+      }
+      const doneMatches = line.matchAll(/Task id \\?"([^"\\]+)\\?" (?:finished|was canceled|failed)/g);
+      for (const m of doneMatches) {
+        if (m[1]) activeTasks.delete(m[1]);
+      }
+    }
+    return activeTasks.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionName = '') {
   const data = stdinData && typeof stdinData === 'object' && !Array.isArray(stdinData) ? stdinData : {};
   const transcriptPath = String(
@@ -257,6 +296,14 @@ async function runCli() {
     const payload = fetchedTitle
       ? mapAntigravityHook(parsed, process.argv.slice(2), fetchedTitle)
       : initial;
+    if (
+      String(payload.event || '').toLowerCase() === 'stop' &&
+      hasPendingBackgroundTask(payload.transcriptPath)
+    ) {
+      payload.event = 'PreInvocation';
+      payload.status = 'running';
+      payload.summary = '等待后台任务完成…';
+    }
     await reportEvent(payload);
   } catch (err) {
     debugLog('Adapter error:', err?.message || err);

@@ -201,7 +201,11 @@ export class TellMeStore {
         cwd: nextCwd,
         tool: event.tool,
       });
-      const nextSummary = nonEmpty(event.summary) || existing?.summary || '';
+      const isNewTurnStarting =
+        !event.metadataOnly &&
+        event.status === 'running' &&
+        previousStatus !== 'running';
+      const nextSummary = nonEmpty(event.summary) || (isNewTurnStarting ? '' : existing?.summary || '');
       const mergedMeta = {
         ...safeJsonParse(existing?.meta_json, {}),
         ...(event.meta || {}),
