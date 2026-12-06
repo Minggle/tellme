@@ -178,7 +178,7 @@ describe('watchers: codex-sqlite', () => {
     const newSession = store.listSessions().find((s) => s.rawSessionId === 'new-thread');
     assert.ok(newSession);
     assert.equal(newSession.status, 'running');
-    assert.equal(newSession.title, 'Indexed Title');
+    assert.equal(newSession.title, '【new】Indexed Title');
 
     codexDb.close();
   });
