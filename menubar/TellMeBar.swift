@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import QuartzCore
+import ServiceManagement
 import UserNotifications
 import WebKit
 
@@ -705,6 +706,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             )
             installAdaptersItem.target = self
             menu.addItem(installAdaptersItem)
+
+            let launchAtLoginItem = NSMenuItem(
+                title: "🚀 开机自动启动",
+                action: #selector(menuToggleLaunchAtLogin),
+                keyEquivalent: ""
+            )
+            launchAtLoginItem.target = self
+            launchAtLoginItem.state = isLaunchAtLoginEnabled() ? .on : .off
+            menu.addItem(launchAtLoginItem)
         }
 
         let muteItem = NSMenuItem(
@@ -784,6 +794,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             bundlePath: Bundle.main.bundlePath,
             notifyUser: true
         )
+    }
+
+    private func fallbackLaunchAgentPlistPath() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return (home as NSString).appendingPathComponent("Library/LaunchAgents/com.minggle.tellme.app.plist")
+    }
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        if SMAppService.mainApp.status == .enabled {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: fallbackLaunchAgentPlistPath())
+    }
+
+    private func writeFallbackLaunchAgent() -> Bool {
+        guard let execPath = Bundle.main.executablePath else { return false }
+        let plistPath = fallbackLaunchAgentPlistPath()
+        let dirPath = (plistPath as NSString).deletingLastPathComponent
+        do {
+            try FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "Label": "com.minggle.tellme.app",
+                "ProgramArguments": [execPath],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func removeFallbackLaunchAgent() {
+        let plistPath = fallbackLaunchAgentPlistPath()
+        if FileManager.default.fileExists(atPath: plistPath) {
+            try? FileManager.default.removeItem(atPath: plistPath)
+        }
+    }
+
+    @objc private func menuToggleLaunchAtLogin() {
+        if isRunningFromEphemeralVolume() {
+            showLocalNotice(title: "TellMe", body: "请先将 TellMe.app 拖入「应用程序」文件夹后再开启开机自启。")
+            return
+        }
+
+        let currentlyEnabled = isLaunchAtLoginEnabled()
+        if currentlyEnabled {
+            try? SMAppService.mainApp.unregister()
+            removeFallbackLaunchAgent()
+            showLocalNotice(title: "TellMe", body: "已关闭开机自动启动。")
+            return
+        }
+
+        do {
+            try SMAppService.mainApp.register()
+            removeFallbackLaunchAgent()
+            let status = SMAppService.mainApp.status
+            if status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+                showLocalNotice(title: "TellMe", body: "请在「系统设置 → 登录项」中允许 TellMe 开机自启。")
+            } else {
+                showLocalNotice(title: "TellMe", body: "已开启开机自动启动。")
+            }
+        } catch {
+            if writeFallbackLaunchAgent() {
+                showLocalNotice(title: "TellMe", body: "已开启开机自动启动（LaunchAgent）。")
+            } else {
+                showLocalNotice(title: "TellMe", body: "开启开机自启失败，请在「系统设置 → 通用 → 登录项」中手动添加。")
+            }
+        }
     }
 
     // MARK: - SSE Streaming & Backoff

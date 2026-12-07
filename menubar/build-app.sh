@@ -19,6 +19,7 @@ swiftc -swift-version 6 -parse-as-library -O -warnings-as-errors \
   -framework AppKit \
   -framework WebKit \
   -framework UserNotifications \
+  -framework ServiceManagement \
   "${SCRIPT_DIR}/TellMeBar.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/TellMe"
 

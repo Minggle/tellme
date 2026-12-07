@@ -21,6 +21,7 @@ swiftc \
   -framework AppKit \
   -framework WebKit \
   -framework UserNotifications \
+  -framework ServiceManagement \
   "$SCRIPT_DIR/TellMeBar.swift" \
   -o "$MACOS_DIR/TellMeBar"
 
