@@ -8,10 +8,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>TellMe — AI 会话监控中心</title>
-  <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/png" href="/icon-512.png">
-  <link rel="apple-touch-icon" href="/icon-512.png">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" href="./icon-512.png">
+  <link rel="apple-touch-icon" href="./icon-512.png">
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -19,7 +19,7 @@
     <header class="topbar" aria-label="主控制栏">
       <div class="topbar-primary">
         <div class="brand">
-          <img src="/icon.svg" alt="" class="brand-icon" width="24" height="24">
+          <img src="./icon.svg" alt="" class="brand-icon" width="24" height="24">
           <div class="brand-text">
             <span class="brand-name">TellMe</span>
             <span class="brand-sub">AI 会话通知聚合中心</span>
@@ -137,6 +137,9 @@
             <button type="button" class="qr-tab" id="pair-target-apk" role="tab" aria-selected="false" data-target="apk">
               🤖 安卓 APK
             </button>
+            <button type="button" class="qr-tab" id="pair-target-relay" role="tab" aria-selected="false" data-target="relay">
+              ☁️ 远程中继
+            </button>
             <button type="button" class="qr-tab" id="pair-target-bark" role="tab" aria-selected="false" data-target="bark">
               🍎 iPad Bark
             </button>
@@ -149,6 +152,9 @@
               </button>
               <button type="button" class="qr-tab" id="pair-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
                 🌐 Tailscale
+              </button>
+              <button type="button" class="qr-tab" id="pair-tab-relay" role="tab" aria-selected="false" data-channel="relay">
+                ☁️ 远程中继
               </button>
             </div>
 
@@ -183,6 +189,25 @@
                 </div>
               </div>
             </div>
+          </div>
+
+          <div id="pair-relay-section" class="bark-form hidden">
+            <p class="qr-hint">
+              通过自建 <b>Alma Relay</b>（Cloudflare Workers / Docker）建立加密出站隧道，手机无需 Tailscale 即可在公网接收 WebSocket 实时推送与锁屏通知。配置后切回「🤖 安卓 APK」或「🌐 Web / iPad」的「☁️ 远程中继」通道扫码即可一键配对。
+            </p>
+            <label class="bark-check-row">
+              <input type="checkbox" id="relay-enabled-input">
+              <span>启用 Alma Relay 远程中继隧道</span>
+            </label>
+            <input type="text" id="relay-url-input" class="bark-input" placeholder="中继地址，例如 https://alma-relay.example.com" autocomplete="off" spellcheck="false">
+            <input type="password" id="relay-key-input" class="bark-input" placeholder="RELAY_REGISTRATION_KEY（可选，中继启用密钥时填写）" autocomplete="off" spellcheck="false">
+            <input type="text" id="relay-code-input" class="bark-input" placeholder="连接码（留空保存时自动生成 256 位随机码）" autocomplete="off" spellcheck="false">
+            <div class="bark-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="relay-save-btn">保存并连接</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="relay-regen-btn">🔄 重置连接码</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="relay-refresh-btn">刷新状态</button>
+            </div>
+            <p class="qr-hint" id="relay-status-text"></p>
           </div>
 
           <div id="pair-bark-section" class="bark-form hidden">
@@ -240,6 +265,9 @@
         <button type="button" class="qr-tab" id="qr-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
           🌐 Tailscale
         </button>
+        <button type="button" class="qr-tab" id="qr-tab-relay" role="tab" aria-selected="false" data-channel="relay">
+          ☁️ 远程中继
+        </button>
       </div>
 
       <div id="qr-ts-subtabs" class="qr-subtabs hidden">
@@ -289,6 +317,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

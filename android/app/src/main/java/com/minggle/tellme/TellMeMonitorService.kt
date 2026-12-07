@@ -7,11 +7,18 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class TellMeMonitorService : Service() {
@@ -20,6 +27,18 @@ class TellMeMonitorService : Service() {
     private var workerThread: Thread? = null
     @Volatile
     private var activeConnection: HttpURLConnection? = null
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+
+    private val wsClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            // Protocol-level WebSocket ping every 45s: keeps mobile NAT alive
+            // while Cloudflare Workers Hibernation auto-answers pings without waking the DO.
+            .pingInterval(45, TimeUnit.SECONDS)
+            .build()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -59,10 +78,7 @@ class TellMeMonitorService : Service() {
 
     override fun onDestroy() {
         running.set(false)
-        try {
-            activeConnection?.disconnect()
-        } catch (_: Exception) {
-        }
+        closeActiveTransports()
         workerThread?.interrupt()
         workerThread = null
         super.onDestroy()
@@ -70,20 +86,127 @@ class TellMeMonitorService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun restartWorker() {
-        running.set(false)
+    private fun closeActiveTransports() {
         try {
             activeConnection?.disconnect()
         } catch (_: Exception) {
         }
+        activeConnection = null
+        try {
+            activeWebSocket?.close(1000, "service_restart")
+        } catch (_: Exception) {
+        }
+        activeWebSocket = null
+    }
+
+    private fun restartWorker() {
+        running.set(false)
+        closeActiveTransports()
         workerThread?.interrupt()
 
         running.set(true)
         workerThread = Thread({
-            runSseLoop()
-        }, "TellMeSseWorker").apply {
+            val prefs = TellMePrefs(this)
+            if (prefs.isRelayMode()) {
+                runWebSocketLoop()
+            } else {
+                runSseLoop()
+            }
+        }, "TellMeMonitorWorker").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun runWebSocketLoop() {
+        var backoffMs = 2000L
+        while (running.get()) {
+            val prefs = TellMePrefs(this)
+            val baseUrl = prefs.hubUrl
+            val wsUrl = prefs.buildWsUrl()
+            if (baseUrl.isEmpty() || wsUrl.isEmpty()) break
+
+            val latch = CountDownLatch(1)
+            val connectedOnce = AtomicBoolean(false)
+            val request = Request.Builder()
+                .url(wsUrl)
+                .build()
+
+            val socket = wsClient.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    connectedOnce.set(true)
+                    NotificationHelper.updateForegroundNotification(
+                        this@TellMeMonitorService,
+                        "TellMe 已连接 (中继)",
+                        "正在实时监控 $baseUrl"
+                    )
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    try {
+                        val wrapper = JSONObject(text)
+                        val eventName = wrapper.optString("event", "")
+                        val dataObj = wrapper.optJSONObject("data")
+                        if (eventName.isNotEmpty() && dataObj != null) {
+                            handleRealtimePayload(eventName, dataObj, baseUrl)
+                        }
+                    } catch (_: Exception) {
+                        // Ignore malformed WS payload
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (running.get()) {
+                        NotificationHelper.updateForegroundNotification(
+                            this@TellMeMonitorService,
+                            "TellMe 中继重连中…",
+                            if (reason.isNotEmpty()) "$reason ($code)" else "连接已关闭 ($code)"
+                        )
+                    }
+                    latch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (running.get()) {
+                        val httpCode = response?.code
+                        val detail = when {
+                            httpCode == 401 -> "鉴权失败，请检查 TELLME_TOKEN"
+                            httpCode == 502 -> "桌面端 Hub 暂未在线，等待重连…"
+                            httpCode != null -> "中继返回 HTTP $httpCode"
+                            else -> t.message ?: t.javaClass.simpleName
+                        }
+                        NotificationHelper.updateForegroundNotification(
+                            this@TellMeMonitorService,
+                            "TellMe 中继重连中…",
+                            detail
+                        )
+                    }
+                    latch.countDown()
+                }
+            })
+
+            activeWebSocket = socket
+            try {
+                latch.await()
+            } catch (_: InterruptedException) {
+                socket.close(1000, "interrupted")
+                break
+            } finally {
+                if (activeWebSocket === socket) {
+                    activeWebSocket = null
+                }
+            }
+
+            if (!running.get()) break
+            if (connectedOnce.get()) {
+                backoffMs = 2000L
+            }
+            sleepQuietly(backoffMs)
+            backoffMs = (backoffMs * 2).coerceAtMost(30000L)
         }
     }
 
@@ -180,42 +303,45 @@ class TellMeMonitorService : Service() {
 
     private fun handleSseFrame(eventName: String, rawJson: String, baseUrl: String) {
         try {
-            val json = JSONObject(rawJson)
-            val counts = json.optJSONObject("counts")
-            if (counts != null) {
-                val waiting = counts.optInt("waiting_input", 0)
-                val completed = counts.optInt("completed_unread", 0)
-                val errors = counts.optInt("error_unread", 0)
-                val runningCount = counts.optInt("running", 0)
-                val summaryLine = buildSummaryLine(waiting, completed, errors, runningCount)
-                NotificationHelper.updateForegroundNotification(
-                    this,
-                    summaryLine,
-                    "已连接 · $baseUrl"
-                )
-            }
-
-            if (eventName == "session_upsert") {
-                val shouldNotify = json.optBoolean("shouldNotify", false)
-                val muted = json.optBoolean("muted", false)
-                val session = json.optJSONObject("session")
-                if (shouldNotify && !muted && session != null) {
-                    val status = session.optString("status", "")
-                    if (status == "waiting_input" || status == "completed" || status == "error") {
-                        NotificationHelper.showSessionAlert(
-                            context = this,
-                            sessionId = session.optString("id", "session"),
-                            tool = session.optString("tool", "other"),
-                            host = session.optString("host", ""),
-                            status = status,
-                            title = session.optString("title", ""),
-                            summary = session.optString("summary", "")
-                        )
-                    }
-                }
-            }
+            handleRealtimePayload(eventName, JSONObject(rawJson), baseUrl)
         } catch (_: Exception) {
             // Ignore malformed SSE payload
+        }
+    }
+
+    private fun handleRealtimePayload(eventName: String, json: JSONObject, baseUrl: String) {
+        val counts = json.optJSONObject("counts")
+        if (counts != null) {
+            val waiting = counts.optInt("waiting_input", 0)
+            val completed = counts.optInt("completed_unread", 0)
+            val errors = counts.optInt("error_unread", 0)
+            val runningCount = counts.optInt("running", 0)
+            val summaryLine = buildSummaryLine(waiting, completed, errors, runningCount)
+            NotificationHelper.updateForegroundNotification(
+                this,
+                summaryLine,
+                "已连接 · $baseUrl"
+            )
+        }
+
+        if (eventName == "session_upsert") {
+            val shouldNotify = json.optBoolean("shouldNotify", false)
+            val muted = json.optBoolean("muted", false)
+            val session = json.optJSONObject("session")
+            if (shouldNotify && !muted && session != null) {
+                val status = session.optString("status", "")
+                if (status == "waiting_input" || status == "completed" || status == "error") {
+                    NotificationHelper.showSessionAlert(
+                        context = this,
+                        sessionId = session.optString("id", "session"),
+                        tool = session.optString("tool", "other"),
+                        host = session.optString("host", ""),
+                        status = status,
+                        title = session.optString("title", ""),
+                        summary = session.optString("summary", "")
+                    )
+                }
+            }
         }
     }
 

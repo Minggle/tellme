@@ -1596,7 +1596,9 @@ body.mode-apk .apk-hide-control,
 body.mode-apk #view-pair-btn,
 body.mode-apk .brand-sub,
 body.mode-apk .notice-banner,
-body.mode-apk .mobile-dock {
+body.mode-apk .mobile-dock,
+body.mode-apk .session-actions,
+body.mode-apk .focus-btn {
   display: none !important;
 }
 

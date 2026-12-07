@@ -28,6 +28,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -325,7 +326,9 @@ class MainActivity : AppCompatActivity() {
             }
             targetToken = uri.getQueryParameter("token")?.trim().orEmpty()
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
-            targetUrl = "${uri.scheme}://${uri.host.orEmpty()}$portPart"
+            val relayPrefixMatch = Regex("^(/c/[A-Za-z0-9_-]{16,128})(?:/.*)?$").matchEntire(uri.path.orEmpty())
+            val pathPrefix = relayPrefixMatch?.groupValues?.get(1).orEmpty()
+            targetUrl = "${uri.scheme}://${uri.host.orEmpty()}$portPart$pathPrefix"
         }
 
         val normalizedUrl = TellMePrefs.normalizeUrl(targetUrl)
@@ -537,21 +540,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(8))
         }
+        scroll.addView(container)
+
+        val relayParts = TellMePrefs.parseRelayParts(prefs.hubUrl)
 
         val urlInput = EditText(this).apply {
-            hint = "Hub 地址（例如 http://100.64.0.10:3789）"
+            hint = "直连 Hub 地址（局域网 / Tailscale / 或完整中继链接）"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setText(prefs.hubUrl)
+        }
+
+        val relaySectionTitle = TextView(this).apply {
+            text = "☁️ 或使用 Alma Relay 远程中继（填写后自动组合地址）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#6E6E73"))
+            setPadding(0, dp(10), 0, dp(2))
+        }
+
+        val relayUrlInput = EditText(this).apply {
+            hint = "中继地址（例如 https://alma-relay.example.com）"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setText(relayParts?.first.orEmpty())
+        }
+
+        val relayCodeInput = EditText(this).apply {
+            hint = "中继连接码（从桌面端「☁️ 远程中继」复制或扫码自动填入）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setText(relayParts?.second.orEmpty())
         }
 
         val tokenInput = EditText(this).apply {
             hint = "TELLME_TOKEN（未设置鉴权可留空）"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs.token)
+        }
+
+        fun resolveEffectiveUrl(): String {
+            val rHost = relayUrlInput.text.toString().trim()
+            val rCode = relayCodeInput.text.toString().trim()
+            if (rHost.isNotEmpty() && rCode.isNotEmpty()) {
+                return TellMePrefs.composeRelayUrl(rHost, rCode)
+            }
+            return TellMePrefs.normalizeUrl(urlInput.text.toString())
         }
 
         val actionRow = LinearLayout(this).apply {
@@ -595,9 +630,9 @@ class MainActivity : AppCompatActivity() {
                 marginStart = dp(8)
             }
             setOnClickListener {
-                val testUrl = TellMePrefs.normalizeUrl(urlInput.text.toString())
+                val testUrl = resolveEffectiveUrl()
                 if (testUrl.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "请先填写 Hub 地址", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "请先填写 Hub 地址或中继地址+连接码", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
                 text = "测试中…"
@@ -651,6 +686,9 @@ class MainActivity : AppCompatActivity() {
 
         container.addView(btnScanQr)
         container.addView(urlInput)
+        container.addView(relaySectionTitle)
+        container.addView(relayUrlInput)
+        container.addView(relayCodeInput)
         container.addView(tokenInput)
         container.addView(actionRow)
         container.addView(bgCheck)
@@ -659,9 +697,9 @@ class MainActivity : AppCompatActivity() {
 
         val dialog = AlertDialog.Builder(this)
             .setTitle("TellMe 连接设置")
-            .setView(container)
+            .setView(scroll)
             .setPositiveButton("保存并连接") { _, _ ->
-                prefs.hubUrl = urlInput.text.toString()
+                prefs.hubUrl = resolveEffectiveUrl()
                 prefs.token = tokenInput.text.toString()
                 prefs.backgroundServiceEnabled = bgCheck.isChecked
                 prefs.keepScreenOn = screenOnCheck.isChecked

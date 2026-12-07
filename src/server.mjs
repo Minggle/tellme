@@ -13,6 +13,11 @@ import {
   normalizeEvent,
   normalizeTool,
 } from './protocol.mjs';
+import {
+  createRelayClient,
+  generateRelayCode,
+  normalizeRelayUrl,
+} from './relay-client.mjs';
 import { createStore } from './store.mjs';
 import { createCodexSqliteWatcher } from './watchers/codex-sqlite.mjs';
 import { createHerdrWatcher } from './watchers/herdr.mjs';
@@ -211,6 +216,11 @@ export function createTellMeServer(options = {}) {
     for (const client of sseClients.values()) {
       if (client.clientType) types.add(client.clientType);
     }
+    if (relayClient) {
+      for (const clientType of relayClient.getActiveClientTypes()) {
+        types.add(clientType);
+      }
+    }
     return types;
   }
 
@@ -239,7 +249,40 @@ export function createTellMeServer(options = {}) {
         sseClients.delete(clientId);
       }
     }
+    relayClient?.broadcast(eventName, payload);
   }
+
+  function getEffectiveRelayConfig() {
+    const fileRelay = config?.relay || {};
+    const savedRelay = store.getState('relay_config', null);
+    const source = savedRelay && typeof savedRelay === 'object' ? savedRelay : fileRelay;
+    const enabled = Boolean(source.enabled);
+    const url = normalizeRelayUrl(source.url || '');
+    let code = String(source.code || '').trim();
+    const key = String(source.key || '').trim();
+
+    if (enabled && url && !code) {
+      code = generateRelayCode();
+      store.setState('relay_config', { enabled, url, code, key });
+    }
+
+    return { enabled, url, code, key };
+  }
+
+  function authorizeRelayWs(urlObj) {
+    if (!config.token) return true;
+    const candidate = urlObj?.searchParams?.get('token') || '';
+    return timingSafeMatch(candidate, config.token);
+  }
+
+  const relayClient = createRelayClient({
+    getLocalPort: () => actualPort,
+    getSnapshot: buildSnapshot,
+    authorizeWs: authorizeRelayWs,
+    hostAlias: config.hostAlias,
+    version,
+    WebSocketImpl: options.WebSocketImpl,
+  });
 
   function getEffectiveBarkConfig() {
     const fileBark = config?.remoteNotifiers?.bark || {};
@@ -480,6 +523,9 @@ export function createTellMeServer(options = {}) {
           return `${baseUrl}/?token=${encodeURIComponent(config.token)}`;
         };
 
+        const relayStatus = relayClient.getStatus();
+        const relayClientUrl = relayStatus.clientUrl || null;
+
         sendJson(res, 200, {
           ok: true,
           host: config.hostAlias,
@@ -487,12 +533,17 @@ export function createTellMeServer(options = {}) {
           port: actualPort,
           authRequired: Boolean(config.token),
           token: config.token,
-          urls: netInfo.urls,
+          urls: {
+            ...netInfo.urls,
+            relay: relayClientUrl,
+          },
           qrUrls: {
             lan: withToken(netInfo.urls.lan),
             tailscale: withToken(netInfo.urls.tailscale),
             magicDns: withToken(netInfo.urls.magicDns),
+            relay: withToken(relayClientUrl),
           },
+          relay: relayStatus,
           ips: {
             lan: netInfo.lanIps,
             tailscale: netInfo.tailscaleIps,
@@ -724,6 +775,72 @@ export function createTellMeServer(options = {}) {
           ...snap,
         });
         sendJson(res, 200, { ok: true, tool, updated });
+        return;
+      }
+
+      // GET /api/relay
+      if (method === 'GET' && pathname === '/api/relay') {
+        const effective = getEffectiveRelayConfig();
+        sendJson(res, 200, {
+          ok: true,
+          relay: {
+            ...relayClient.getStatus(),
+            key: effective.key,
+          },
+        });
+        return;
+      }
+
+      // POST /api/relay
+      if (method === 'POST' && pathname === '/api/relay') {
+        const body = await readJsonBody(req);
+        const prev = getEffectiveRelayConfig();
+        const enabled = typeof body?.enabled === 'boolean' ? body.enabled : prev.enabled;
+        const url =
+          body?.url !== undefined ? normalizeRelayUrl(body.url) : prev.url;
+        if (enabled && !url) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'missing_relay_url',
+            message: '请填写有效的 Alma Relay 地址（如 https://alma-relay.example.com）',
+          });
+          return;
+        }
+        let code =
+          body?.regenerateCode === true
+            ? generateRelayCode()
+            : body?.code !== undefined
+              ? String(body.code || '').trim()
+              : prev.code;
+        if (code && !/^[A-Za-z0-9_-]{16,128}$/.test(code)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_relay_code',
+            message: '连接码长度需在 16-128 位之间，仅支持字母、数字、- 和 _',
+          });
+          return;
+        }
+        if (enabled && !code) {
+          code = generateRelayCode();
+        }
+        const key = body?.key !== undefined ? String(body.key || '').trim() : prev.key;
+        const nextRelay = { enabled, url, code, key };
+        store.setState('relay_config', nextRelay);
+        relayClient.configure(nextRelay);
+        if (server.listening && options.startRelay !== false) {
+          if (nextRelay.enabled) {
+            relayClient.start(nextRelay);
+          } else {
+            relayClient.stop();
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          relay: {
+            ...relayClient.getStatus(),
+            key: nextRelay.key,
+          },
+        });
         return;
       }
 
@@ -1076,6 +1193,13 @@ export function createTellMeServer(options = {}) {
       });
     });
 
+    if (options.startRelay !== false) {
+      const effectiveRelay = getEffectiveRelayConfig();
+      if (effectiveRelay.enabled && effectiveRelay.url && effectiveRelay.code) {
+        relayClient.start(effectiveRelay);
+      }
+    }
+
     return {
       port: actualPort,
       host: config.listenHost,
@@ -1084,6 +1208,7 @@ export function createTellMeServer(options = {}) {
   }
 
   async function stop() {
+    relayClient.stop();
     if (reconcileTimer) {
       clearInterval(reconcileTimer);
       reconcileTimer = null;
@@ -1127,6 +1252,7 @@ export function createTellMeServer(options = {}) {
       codexSqlite: codexWatcher.getStatus(),
       macosNotify: macosWatcher.getStatus(),
     }),
+    getRelayStatus: () => relayClient.getStatus(),
     broadcast,
     start,
     stop,

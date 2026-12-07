@@ -2,6 +2,7 @@ package com.minggle.tellme
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
 
 class TellMePrefs(context: Context) {
     private val prefs: SharedPreferences =
@@ -29,13 +30,30 @@ class TellMePrefs(context: Context) {
 
     fun isConfigured(): Boolean = hubUrl.startsWith("http://") || hubUrl.startsWith("https://")
 
+    fun isRelayMode(): Boolean = isRelayUrl(hubUrl)
+
     fun buildWebUrl(): String {
         val base = hubUrl.trimEnd('/')
         if (base.isEmpty()) return ""
         return if (token.isNotEmpty()) {
-            "$base/?mode=apk&token=${android.net.Uri.encode(token)}"
+            "$base/?mode=apk&token=${Uri.encode(token)}"
         } else {
             "$base/?mode=apk"
+        }
+    }
+
+    fun buildWsUrl(): String {
+        val base = hubUrl.trimEnd('/')
+        if (base.isEmpty()) return ""
+        val wsBase = when {
+            base.startsWith("https://") -> "wss://${base.removePrefix("https://")}"
+            base.startsWith("http://") -> "ws://${base.removePrefix("http://")}"
+            else -> return ""
+        }
+        return if (token.isNotEmpty()) {
+            "$wsBase/api/ws?client=android&token=${Uri.encode(token)}"
+        } else {
+            "$wsBase/api/ws?client=android"
         }
     }
 
@@ -47,10 +65,31 @@ class TellMePrefs(context: Context) {
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_AUTO_BOOT = "auto_boot"
 
+        private val RELAY_PATH_REGEX = Regex("^(https?://[^/]+)/c/([A-Za-z0-9_-]{16,128})(?:/.*)?$")
+
+        fun isRelayUrl(url: String): Boolean {
+            return RELAY_PATH_REGEX.matches(url.trim().trimEnd('/'))
+        }
+
+        fun parseRelayParts(url: String): Pair<String, String>? {
+            val match = RELAY_PATH_REGEX.matchEntire(url.trim().trimEnd('/')) ?: return null
+            return match.groupValues[1] to match.groupValues[2]
+        }
+
+        fun composeRelayUrl(rawRelayHost: String, rawCode: String): String {
+            var host = rawRelayHost.trim().trimEnd('/')
+            val code = rawCode.trim()
+            if (host.isEmpty() || code.isEmpty()) return ""
+            if (!host.startsWith("http://") && !host.startsWith("https://")) {
+                host = "https://$host"
+            }
+            return "$host/c/$code"
+        }
+
         fun normalizeUrl(raw: String): String {
             var cleaned = raw.trim().trimEnd('/')
             if (cleaned.isNotEmpty() && !cleaned.startsWith("http://") && !cleaned.startsWith("https://")) {
-                cleaned = "http://$cleaned"
+                cleaned = if (cleaned.contains("/c/")) "https://$cleaned" else "http://$cleaned"
             }
             return cleaned
         }

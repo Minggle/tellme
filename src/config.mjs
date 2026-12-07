@@ -71,6 +71,12 @@ export function getDefaultConfig() {
       bark: { enabled: false, url: '' },
       webhook: { enabled: false, url: '', headers: {} },
     },
+    relay: {
+      enabled: false,
+      url: '',
+      code: '',
+      key: '',
+    },
   };
 }
 
@@ -166,6 +172,16 @@ function readEnvOverrides(env = process.env) {
 
   if (Object.keys(watchers).length > 0) {
     overrides.watchers = watchers;
+  }
+
+  const relay = {};
+  const relayEnabled = parseBoolEnv(env.TELLME_RELAY_ENABLED);
+  if (relayEnabled !== undefined) relay.enabled = relayEnabled;
+  if (env.TELLME_RELAY_URL !== undefined) relay.url = env.TELLME_RELAY_URL;
+  if (env.TELLME_RELAY_CODE !== undefined) relay.code = env.TELLME_RELAY_CODE;
+  if (env.TELLME_RELAY_KEY !== undefined) relay.key = env.TELLME_RELAY_KEY;
+  if (Object.keys(relay).length > 0) {
+    overrides.relay = relay;
   }
 
   return overrides;

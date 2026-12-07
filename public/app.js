@@ -1,4 +1,17 @@
-import { generateQrSvg } from '/qrcode.js';
+import { generateQrSvg } from './qrcode.js';
+
+function detectBasePath() {
+  const match = window.location.pathname.match(/^(\/c\/[A-Za-z0-9_-]{16,128})(?:\/|$)/);
+  return match ? match[1] : '';
+}
+
+const BASE_PATH = detectBasePath();
+const IS_RELAY_MODE = Boolean(BASE_PATH);
+
+function apiUrl(path) {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${BASE_PATH}${normalized}`;
+}
 
 const STORAGE_KEYS = {
   TOKEN: 'tellme_token',
@@ -297,10 +310,20 @@ const els = {
   pairModeBadge: document.getElementById('pair-mode-badge'),
   pairTargetWeb: document.getElementById('pair-target-web'),
   pairTargetApk: document.getElementById('pair-target-apk'),
+  pairTargetRelay: document.getElementById('pair-target-relay'),
   pairTargetBark: document.getElementById('pair-target-bark'),
   pairQrSection: document.getElementById('pair-qr-section'),
   pairApkDownload: document.getElementById('pair-apk-download'),
   pairApkDlQr: document.getElementById('pair-apk-dl-qr'),
+  pairRelaySection: document.getElementById('pair-relay-section'),
+  relayEnabledInput: document.getElementById('relay-enabled-input'),
+  relayUrlInput: document.getElementById('relay-url-input'),
+  relayKeyInput: document.getElementById('relay-key-input'),
+  relayCodeInput: document.getElementById('relay-code-input'),
+  relaySaveBtn: document.getElementById('relay-save-btn'),
+  relayRegenBtn: document.getElementById('relay-regen-btn'),
+  relayRefreshBtn: document.getElementById('relay-refresh-btn'),
+  relayStatusText: document.getElementById('relay-status-text'),
   pairBarkSection: document.getElementById('pair-bark-section'),
   barkEnabledInput: document.getElementById('bark-enabled-input'),
   barkUrlInput: document.getElementById('bark-url-input'),
@@ -309,6 +332,7 @@ const els = {
   barkStatusText: document.getElementById('bark-status-text'),
   pairTabLan: document.getElementById('pair-tab-lan'),
   pairTabTailscale: document.getElementById('pair-tab-tailscale'),
+  pairTabRelay: document.getElementById('pair-tab-relay'),
   pairTsSubtabs: document.getElementById('pair-ts-subtabs'),
   pairSvgContainer: document.getElementById('pair-svg-container'),
   pairUrlText: document.getElementById('pair-url-text'),
@@ -342,6 +366,7 @@ const els = {
   qrCloseBtn: document.getElementById('qr-close-btn'),
   qrTabLan: document.getElementById('qr-tab-lan'),
   qrTabTailscale: document.getElementById('qr-tab-tailscale'),
+  qrTabRelay: document.getElementById('qr-tab-relay'),
   qrTsSubtabs: document.getElementById('qr-ts-subtabs'),
   qrSvgContainer: document.getElementById('qr-svg-container'),
   qrUrlText: document.getElementById('qr-url-text'),
@@ -614,7 +639,7 @@ async function apiFetch(path, options = {}) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     ...options,
     headers,
   });
@@ -642,6 +667,7 @@ async function apiFetch(path, options = {}) {
 // ============================================================
 
 let eventSource = null;
+let liveWebSocket = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 
@@ -677,6 +703,103 @@ function applySnapshotPayload(payload) {
   renderAll();
 }
 
+function handleRealtimeEvent(eventName, payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (eventName === 'snapshot') {
+    reconnectAttempt = 0;
+    setConnectionState('connected');
+    applySnapshotPayload(payload);
+    return;
+  }
+  if (eventName === 'session_upsert') {
+    const s = normalizeSession(payload.session);
+    if (s && s.id) {
+      state.sessionsMap.set(s.id, s);
+    }
+    if (Array.isArray(payload.hosts)) {
+      state.hosts = payload.hosts;
+    }
+    if (typeof payload.muted === 'boolean') {
+      state.muted = payload.muted;
+      safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+    }
+    renderAll();
+    if (payload.shouldNotify && s) {
+      triggerFeedbackForSession(s);
+    }
+    return;
+  }
+  if (eventName === 'state_change') {
+    applySnapshotPayload(payload);
+    return;
+  }
+  if (eventName === 'mute_change') {
+    if (typeof payload.muted === 'boolean') {
+      state.muted = payload.muted;
+      safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
+      renderControls();
+    }
+  }
+}
+
+async function scheduleStreamReconnect() {
+  setConnectionState('disconnected');
+
+  // Probe /api/sessions to distinguish 401 unauthorized vs transient network drop
+  try {
+    await apiFetch('/api/sessions');
+  } catch (err) {
+    if (err && err.message === 'unauthorized') {
+      return; // Token modal already opened; wait for user token submission
+    }
+  }
+
+  const delay = Math.min(10000, 1000 * Math.pow(2, reconnectAttempt));
+  reconnectAttempt += 1;
+  reconnectTimer = window.setTimeout(() => {
+    connectSSE();
+  }, delay);
+}
+
+function connectRelayWebSocket() {
+  const query = new URLSearchParams({ client: 'web' });
+  if (state.token) {
+    query.set('token', state.token);
+  }
+  const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${wsProto}//${window.location.host}${apiUrl('/api/ws')}?${query.toString()}`;
+  const ws = new WebSocket(wsUrl);
+  liveWebSocket = ws;
+
+  ws.onopen = () => {
+    if (liveWebSocket !== ws) return;
+    reconnectAttempt = 0;
+    setConnectionState('connected');
+  };
+
+  ws.onmessage = (ev) => {
+    if (liveWebSocket !== ws) return;
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg && typeof msg.event === 'string') {
+        handleRealtimeEvent(msg.event, msg.data);
+      }
+    } catch {
+      // Ignore malformed WS frame
+    }
+  };
+
+  ws.onclose = () => {
+    if (liveWebSocket !== ws) return;
+    liveWebSocket = null;
+    scheduleStreamReconnect();
+  };
+
+  ws.onerror = () => {
+    // onclose handles reconnect
+  };
+}
+
 function connectSSE() {
   if (reconnectTimer) {
     window.clearTimeout(reconnectTimer);
@@ -686,14 +809,28 @@ function connectSSE() {
     eventSource.close();
     eventSource = null;
   }
+  if (liveWebSocket) {
+    const oldWs = liveWebSocket;
+    liveWebSocket = null;
+    try {
+      oldWs.close();
+    } catch {
+      // ignore
+    }
+  }
 
   setConnectionState('connecting');
+
+  if (IS_RELAY_MODE && typeof window.WebSocket === 'function') {
+    connectRelayWebSocket();
+    return;
+  }
 
   const query = new URLSearchParams({ client: 'web' });
   if (state.token) {
     query.set('token', state.token);
   }
-  const url = `/api/stream?${query.toString()}`;
+  const url = `${apiUrl('/api/stream')}?${query.toString()}`;
   const es = new EventSource(url);
   eventSource = es;
 
@@ -704,10 +841,7 @@ function connectSSE() {
 
   es.addEventListener('snapshot', (ev) => {
     try {
-      const payload = JSON.parse(ev.data);
-      reconnectAttempt = 0;
-      setConnectionState('connected');
-      applySnapshotPayload(payload);
+      handleRealtimeEvent('snapshot', JSON.parse(ev.data));
     } catch {
       // Ignore malformed SSE frame
     }
@@ -715,22 +849,7 @@ function connectSSE() {
 
   es.addEventListener('session_upsert', (ev) => {
     try {
-      const payload = JSON.parse(ev.data);
-      const s = normalizeSession(payload.session);
-      if (s && s.id) {
-        state.sessionsMap.set(s.id, s);
-      }
-      if (Array.isArray(payload.hosts)) {
-        state.hosts = payload.hosts;
-      }
-      if (typeof payload.muted === 'boolean') {
-        state.muted = payload.muted;
-        safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
-      }
-      renderAll();
-      if (payload.shouldNotify && s) {
-        triggerFeedbackForSession(s);
-      }
+      handleRealtimeEvent('session_upsert', JSON.parse(ev.data));
     } catch {
       // Ignore malformed SSE frame
     }
@@ -738,8 +857,7 @@ function connectSSE() {
 
   es.addEventListener('state_change', (ev) => {
     try {
-      const payload = JSON.parse(ev.data);
-      applySnapshotPayload(payload);
+      handleRealtimeEvent('state_change', JSON.parse(ev.data));
     } catch {
       // Ignore malformed SSE frame
     }
@@ -747,12 +865,7 @@ function connectSSE() {
 
   es.addEventListener('mute_change', (ev) => {
     try {
-      const payload = JSON.parse(ev.data);
-      if (typeof payload.muted === 'boolean') {
-        state.muted = payload.muted;
-        safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
-        renderControls();
-      }
+      handleRealtimeEvent('mute_change', JSON.parse(ev.data));
     } catch {
       // Ignore malformed SSE frame
     }
@@ -762,22 +875,7 @@ function connectSSE() {
     if (eventSource !== es) return;
     es.close();
     eventSource = null;
-    setConnectionState('disconnected');
-
-    // Probe /api/sessions to distinguish 401 unauthorized vs transient network drop
-    try {
-      await apiFetch('/api/sessions');
-    } catch (err) {
-      if (err && err.message === 'unauthorized') {
-        return; // Token modal already opened; wait for user token submission
-      }
-    }
-
-    const delay = Math.min(10000, 1000 * Math.pow(2, reconnectAttempt));
-    reconnectAttempt += 1;
-    reconnectTimer = window.setTimeout(() => {
-      connectSSE();
-    }, delay);
+    await scheduleStreamReconnect();
   };
 }
 
@@ -1237,6 +1335,20 @@ function getActiveQrUrl() {
     };
   }
 
+  if (state.qrChannel === 'relay') {
+    if (qrUrls.relay) {
+      const relayState = state.qrInfo?.relay?.connected ? '已在线' : '连接中';
+      return {
+        url: qrUrls.relay,
+        reason: `通过 Alma Relay 远程中继跨公网加密访问（隧道状态：${relayState}）`,
+      };
+    }
+    return {
+      url: '',
+      reason: '尚未启用 Alma Relay 远程中继，请先切换到「☁️ 远程中继」填写中继地址与密钥',
+    };
+  }
+
   // Tailscale channel
   const hasTsIp = Boolean(qrUrls.tailscale);
   const hasMagic = Boolean(qrUrls.magicDns);
@@ -1273,22 +1385,34 @@ function renderPairPanelContent() {
   if (!els.pairPanel) return;
   const info = state.qrInfo;
   const isApk = state.qrTarget === 'apk';
+  const isRelay = state.qrTarget === 'relay';
   const isBark = state.qrTarget === 'bark';
   els.pairModeBadge.textContent = isBark
     ? 'iPad / iPhone 锁屏推送'
-    : isApk
-      ? '安卓 APK 一键配对'
-      : 'Web / iPad PWA 副屏';
+    : isRelay
+      ? 'Alma Relay 远程中继'
+      : isApk
+        ? '安卓 APK 一键配对'
+        : 'Web / iPad PWA 副屏';
   els.pairTargetWeb.classList.toggle('active', state.qrTarget === 'web');
   els.pairTargetWeb.setAttribute('aria-selected', String(state.qrTarget === 'web'));
   els.pairTargetApk.classList.toggle('active', isApk);
   els.pairTargetApk.setAttribute('aria-selected', String(isApk));
+  if (els.pairTargetRelay) {
+    els.pairTargetRelay.classList.toggle('active', isRelay);
+    els.pairTargetRelay.setAttribute('aria-selected', String(isRelay));
+  }
   if (els.pairTargetBark) {
     els.pairTargetBark.classList.toggle('active', isBark);
     els.pairTargetBark.setAttribute('aria-selected', String(isBark));
   }
-  if (els.pairQrSection && els.pairBarkSection) {
-    els.pairQrSection.classList.toggle('hidden', isBark);
+  if (els.pairQrSection) {
+    els.pairQrSection.classList.toggle('hidden', isBark || isRelay);
+  }
+  if (els.pairRelaySection) {
+    els.pairRelaySection.classList.toggle('hidden', !isRelay);
+  }
+  if (els.pairBarkSection) {
     els.pairBarkSection.classList.toggle('hidden', !isBark);
   }
   if (els.pairApkDownload) {
@@ -1305,6 +1429,10 @@ function renderPairPanelContent() {
       }
     }
   }
+  if (isRelay) {
+    loadRelaySettings();
+    return;
+  }
   if (isBark) {
     loadBarkSettings();
     return;
@@ -1314,6 +1442,10 @@ function renderPairPanelContent() {
   els.pairTabLan.setAttribute('aria-selected', String(state.qrChannel === 'lan'));
   els.pairTabTailscale.classList.toggle('active', state.qrChannel === 'tailscale');
   els.pairTabTailscale.setAttribute('aria-selected', String(state.qrChannel === 'tailscale'));
+  if (els.pairTabRelay) {
+    els.pairTabRelay.classList.toggle('active', state.qrChannel === 'relay');
+    els.pairTabRelay.setAttribute('aria-selected', String(state.qrChannel === 'relay'));
+  }
 
   const qrUrls = info?.qrUrls || info?.urls || {};
   const showTsSubtabs = state.qrChannel === 'tailscale' && Boolean(qrUrls.tailscale) && Boolean(qrUrls.magicDns);
@@ -1346,6 +1478,78 @@ function renderPairPanelContent() {
     ? '安装 TellMe APK 后，用手机系统相机扫描此码即可自动唤起 App、填入地址并开启锁屏后台通知。'
     : 'iPad / 手机用 Safari 或 Chrome 扫码打开后，点分享 →「添加到主屏幕」即可作为无地址栏副屏常驻（iPadOS 14.4 请在设置中将自动锁定设为“永不”）。';
   els.pairHint.textContent = `${reason}。${targetHint}`;
+}
+
+function formatRelayStatus(relay) {
+  if (!relay?.enabled) {
+    return '状态：未启用（填写 Alma Relay 地址、可选密钥并勾选启用后保存）';
+  }
+  if (relay.connected) {
+    return `状态：🟢 已连接（协议 v${relay.protocol || 2} · 在线客户端 ${relay.clientCount || 0}）\n远程入口：${relay.clientUrl || ''}`;
+  }
+  if (relay.state === 'auth_failed') {
+    return `状态：🔴 鉴权失败（${relay.lastError || '请检查 RELAY_REGISTRATION_KEY'}）`;
+  }
+  if (relay.state === 'connecting' || relay.state === 'reconnecting') {
+    return `状态：🟡 ${relay.state === 'connecting' ? '连接中…' : '重连中…'}${relay.lastError ? `（${relay.lastError}）` : ''}`;
+  }
+  return `状态：⚪ ${relay.state || '未连接'}${relay.lastError ? `（${relay.lastError}）` : ''}`;
+}
+
+async function loadRelaySettings() {
+  if (!els.relayUrlInput) return;
+  try {
+    const data = await apiFetch('/api/relay');
+    const relay = data?.relay || {};
+    els.relayEnabledInput.checked = Boolean(relay.enabled);
+    if (!els.relayUrlInput.matches(':focus')) {
+      els.relayUrlInput.value = relay.url || '';
+    }
+    if (!els.relayKeyInput.matches(':focus')) {
+      els.relayKeyInput.value = relay.key || '';
+    }
+    if (!els.relayCodeInput.matches(':focus')) {
+      els.relayCodeInput.value = relay.code || '';
+    }
+    els.relayStatusText.textContent = formatRelayStatus(relay);
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      els.relayStatusText.textContent = `加载远程中继配置失败：${err.message}`;
+    }
+  }
+}
+
+async function saveRelaySettings(regenerateCode = false) {
+  const enabled = Boolean(els.relayEnabledInput?.checked);
+  const url = String(els.relayUrlInput?.value || '').trim();
+  const key = String(els.relayKeyInput?.value || '').trim();
+  const code = String(els.relayCodeInput?.value || '').trim();
+  try {
+    const data = await apiFetch('/api/relay', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled,
+        url,
+        key,
+        ...(regenerateCode ? { regenerateCode: true } : { code }),
+      }),
+    });
+    const relay = data?.relay || {};
+    if (els.relayCodeInput) {
+      els.relayCodeInput.value = relay.code || '';
+    }
+    els.relayStatusText.textContent = formatRelayStatus(relay);
+    state.qrInfo = null; // Force refresh QR URLs on next tab switch
+    showToast(regenerateCode ? '已重新生成中继连接码' : '远程中继配置已保存', 'success', 2200);
+    // Refresh status shortly after connect handshake completes
+    if (enabled) {
+      window.setTimeout(() => {
+        if (state.qrTarget === 'relay') loadRelaySettings();
+      }, 1500);
+    }
+  } catch (err) {
+    els.relayStatusText.textContent = `保存失败：${err.message}`;
+  }
 }
 
 async function loadBarkSettings() {
@@ -1439,6 +1643,10 @@ function renderQrModalContent() {
   els.qrTabLan.setAttribute('aria-selected', String(state.qrChannel === 'lan'));
   els.qrTabTailscale.classList.toggle('active', state.qrChannel === 'tailscale');
   els.qrTabTailscale.setAttribute('aria-selected', String(state.qrChannel === 'tailscale'));
+  if (els.qrTabRelay) {
+    els.qrTabRelay.classList.toggle('active', state.qrChannel === 'relay');
+    els.qrTabRelay.setAttribute('aria-selected', String(state.qrChannel === 'relay'));
+  }
 
   const qrUrls = info?.qrUrls || info?.urls || {};
   const showTsSubtabs = state.qrChannel === 'tailscale' && Boolean(qrUrls.tailscale) && Boolean(qrUrls.magicDns);
@@ -1575,6 +1783,21 @@ if (els.pairTargetWeb && els.pairTargetApk) {
     state.qrTarget = 'apk';
     renderPairPanelContent();
   });
+  if (els.pairTargetRelay) {
+    els.pairTargetRelay.addEventListener('click', () => {
+      state.qrTarget = 'relay';
+      renderPairPanelContent();
+    });
+  }
+  if (els.relaySaveBtn) {
+    els.relaySaveBtn.addEventListener('click', () => saveRelaySettings(false));
+  }
+  if (els.relayRegenBtn) {
+    els.relayRegenBtn.addEventListener('click', () => saveRelaySettings(true));
+  }
+  if (els.relayRefreshBtn) {
+    els.relayRefreshBtn.addEventListener('click', loadRelaySettings);
+  }
   if (els.pairTargetBark) {
     els.pairTargetBark.addEventListener('click', () => {
       state.qrTarget = 'bark';
@@ -1595,6 +1818,12 @@ if (els.pairTargetWeb && els.pairTargetApk) {
     state.qrChannel = 'tailscale';
     renderPairPanelContent();
   });
+  if (els.pairTabRelay) {
+    els.pairTabRelay.addEventListener('click', () => {
+      state.qrChannel = 'relay';
+      ensurePairInfoLoaded(true);
+    });
+  }
   els.pairTsSubtabs.addEventListener('click', (e) => {
     const btn = e.target.closest('.qr-subtab[data-ts-kind]');
     if (!btn) return;
@@ -1724,6 +1953,12 @@ els.qrTabTailscale.addEventListener('click', () => {
   state.qrChannel = 'tailscale';
   renderQrModalContent();
 });
+if (els.qrTabRelay) {
+  els.qrTabRelay.addEventListener('click', () => {
+    state.qrChannel = 'relay';
+    renderQrModalContent();
+  });
+}
 els.qrTsSubtabs.addEventListener('click', (e) => {
   const btn = e.target.closest('.qr-subtab[data-ts-kind]');
   if (!btn) return;
@@ -1767,7 +2002,7 @@ window.addEventListener('keydown', (e) => {
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
+    navigator.serviceWorker.register(apiUrl('/sw.js')).catch(() => {
       // Non-fatal if SW registration fails
     });
   });
