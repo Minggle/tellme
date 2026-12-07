@@ -482,7 +482,7 @@ function Send-TrayNotification {
     $headerTitle = if ($isRemoteHost) { "$toolLabel · $statusText [$hostName]" } else { "$toolLabel · $statusText" }
     $bodyText = if (-not [string]::IsNullOrWhiteSpace($summary)) { $summary } else { '点击卡片打开面板或点 X 手工关闭' }
 
-    # 1) Send to Windows 10/11 Notification Center via registered AUMID WinRT Toast (fallback to BalloonTip)
+    # Send native Windows 10/11 Notification Center toast only (fallback to BalloonTip if WinRT unavailable)
     $sentWinRt = Send-WindowsSystemToast -Title $headerTitle -Line1 $formattedTitle -Line2 $summary
     if (-not $sentWinRt) {
         try {
@@ -495,9 +495,6 @@ function Send-TrayNotification {
             $NotifyIcon.ShowBalloonTip(6000, $headerTitle, $balloonBody, $tipIcon)
         } catch {}
     }
-
-    # 2) Also display sticky stacked floating toast card
-    Show-FloatingToast -Key $sessionId -Status $status -Title $headerTitle -Subtitle $formattedTitle -Body $bodyText
 }
 
 # Shared state synchronized between SSE worker runspace and WinForms UI thread

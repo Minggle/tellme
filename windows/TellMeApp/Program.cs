@@ -896,26 +896,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
         return (ColorTranslator.FromHtml("#64748B"), "[已读/空闲]");
     }
 
-    // Multi-card sticky floating toasts (bottom-right stack, max 6)
+    // Dispatch native Windows 10/11 Notification Center toast only (no duplicate custom floating card)
     private void ShowFloatingToast(SessionItem s)
     {
-        var key = string.IsNullOrWhiteSpace(s.Id) ? Guid.NewGuid().ToString() : s.Id;
-        CloseFloatingToast(key);
-
-        while (_toastStack.Count >= 6)
-        {
-            var oldest = _toastStack[^1];
-            _toastStack.RemoveAt(_toastStack.Count - 1);
-            try { oldest.Form.Close(); oldest.Form.Dispose(); } catch { }
-        }
-
-        var accentHex = s.Status switch
-        {
-            "waiting_input" => "#D97706",
-            "error" => "#DC2626",
-            _ => "#059669",
-        };
-        var accent = ColorTranslator.FromHtml(accentHex);
         var toolLabel = GetToolLabel(s.Tool);
         var statusText = s.Status switch
         {
@@ -927,96 +910,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             !string.Equals(s.Host, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
         var header = isRemote ? $"{toolLabel} · {statusText} [{s.Host}]" : $"{toolLabel} · {statusText}";
         var subtitle = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
-        var body = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : "点击卡片打开面板或点 X 手工关闭";
 
-        // 1) Push to Windows 10/11 Notification Center via registered AUMID WinRT Toast
         SendWindowsSystemToast(header, subtitle, s.Summary);
-
-        // 2) Light-theme sticky floating toast card (DPI-scaled)
-        var w = S(364);
-        var h = S(98);
-        var form = new Form
-        {
-            AutoScaleMode = AutoScaleMode.None,
-            FormBorderStyle = FormBorderStyle.None,
-            StartPosition = FormStartPosition.Manual,
-            ShowInTaskbar = false,
-            TopMost = true,
-            Size = new Size(w, h),
-            BackColor = ColorTranslator.FromHtml("#CBD5E1"),
-        };
-
-        var inner = new Panel
-        {
-            Location = new Point(1, 1),
-            Size = new Size(w - 2, h - 2),
-            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
-            Cursor = Cursors.Hand,
-        };
-        form.Controls.Add(inner);
-        inner.Controls.Add(new Panel { Dock = DockStyle.Left, Width = S(5), BackColor = accent });
-
-        var lblTitle = new Label
-        {
-            Text = header,
-            ForeColor = accent,
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-            Location = new Point(S(14), S(10)),
-            Size = new Size(w - S(52), S(22)),
-            AutoEllipsis = true,
-        };
-        inner.Controls.Add(lblTitle);
-
-        var btnClose = new Label
-        {
-            Text = "X",
-            ForeColor = ColorTranslator.FromHtml("#64748B"),
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleCenter,
-            Location = new Point(w - S(32), S(8)),
-            Size = new Size(S(22), S(22)),
-            Cursor = Cursors.Hand,
-        };
-        btnClose.Click += (_, _) => CloseFloatingToast(key);
-        inner.Controls.Add(btnClose);
-
-        var lblSub = new Label
-        {
-            Text = subtitle,
-            ForeColor = ColorTranslator.FromHtml("#0F172A"),
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            Location = new Point(S(14), S(36)),
-            Size = new Size(w - S(28), S(22)),
-            AutoEllipsis = true,
-        };
-        inner.Controls.Add(lblSub);
-
-        var lblBody = new Label
-        {
-            Text = body,
-            ForeColor = ColorTranslator.FromHtml("#475569"),
-            Font = new Font("Segoe UI", 8.2f),
-            Location = new Point(S(14), S(62)),
-            Size = new Size(w - S(28), S(22)),
-            AutoEllipsis = true,
-        };
-        inner.Controls.Add(lblBody);
-
-        EventHandler openHandler = (_, _) =>
-        {
-            CloseFloatingToast(key);
-            ShowPopup();
-        };
-        inner.Click += openHandler;
-        lblTitle.Click += openHandler;
-        lblSub.Click += openHandler;
-        lblBody.Click += openHandler;
-
-        _toastStack.Insert(0, (key, form));
-        RelayoutToasts();
-        form.Show();
-        ApplyWin11RoundedCorners(form.Handle);
-        try { SystemSounds.Asterisk.Play(); } catch { }
     }
 
     private void SendWindowsSystemToast(string title, string line1, string? line2)
