@@ -300,30 +300,54 @@ internal sealed class AppleSessionCard : Control
         using var bgBrush = new SolidBrush(_hover ? ColorTranslator.FromHtml("#FAFAFC") : Color.White);
         using var borderPen = new Pen(_hover ? ColorTranslator.FromHtml("#D2D2D7") : ColorTranslator.FromHtml("#E5E5EA"), 1f);
         g.FillPath(bgBrush, cardPath);
+
+        // Row 1 full-width left-to-right status gradient banner clipped cleanly to card rounded corners
+        var headerH = F(34f);
+        var headerRect = new RectangleF(cardRect.X, cardRect.Y, cardRect.Width, headerH);
+        var isIdle = _badge == "空闲";
+        var savedState = g.Save();
+        g.SetClip(cardPath);
+        using (var gradBrush = new LinearGradientBrush(
+            headerRect,
+            Color.FromArgb(isIdle ? 30 : 78, _accent),
+            Color.FromArgb(0, _accent),
+            LinearGradientMode.Horizontal))
+        {
+            gradBrush.InterpolationColors = new ColorBlend
+            {
+                Colors = new[]
+                {
+                    Color.FromArgb(isIdle ? 32 : 82, _accent),
+                    Color.FromArgb(isIdle ? 14 : 34, _accent),
+                    Color.FromArgb(0, _accent),
+                },
+                Positions = new[] { 0f, 0.55f, 1f },
+            };
+            g.FillRectangle(gradBrush, headerRect);
+        }
+        using (var sepPen = new Pen(Color.FromArgb(isIdle ? 22 : 36, _accent), 1f))
+        {
+            g.DrawLine(sepPen, cardRect.Left, cardRect.Top + headerH, cardRect.Right, cardRect.Top + headerH);
+        }
+        g.Restore(savedState);
         g.DrawPath(borderPen, cardPath);
 
         var padX = F(14f);
-        var row1Y = F(11f);
+        var row1Y = F(7.5f);
 
-        // Status macaron pill
+        // Status dot + bold label directly on the gradient banner
         var badgeSize = g.MeasureString(_badge, FontBadge);
-        var dotD = F(6f);
-        var pillH = F(20f);
-        var pillW = F(8f) + dotD + F(5f) + badgeSize.Width + F(6f);
-        var pillRect = new RectangleF(padX, row1Y, pillW, pillH);
-        using (var pillPath = AppleUi.RoundedRect(pillRect, pillH / 2f))
-        using (var pillBrush = new SolidBrush(_pillBg))
-        {
-            g.FillPath(pillBrush, pillPath);
-        }
+        var dotD = F(7f);
+        var row1H = F(20f);
         using (var dotBrush = new SolidBrush(_accent))
         {
-            g.FillEllipse(dotBrush, padX + F(7f), row1Y + (pillH - dotD) / 2f, dotD, dotD);
+            g.FillEllipse(dotBrush, padX, row1Y + (row1H - dotD) / 2f, dotD, dotD);
         }
         using (var badgeBrush = new SolidBrush(_accent))
         using (var sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
         {
-            g.DrawString(_badge, FontBadge, badgeBrush, new RectangleF(padX + F(7f) + dotD + F(4f), row1Y, badgeSize.Width + F(4f), pillH), sfLeft);
+            var badgeX = padX + dotD + F(6f);
+            g.DrawString(_badge, FontBadge, badgeBrush, new RectangleF(badgeX, row1Y, badgeSize.Width + F(4f), row1H), sfLeft);
 
             // Close circle button (top-right)
             var closeD = F(22f);
@@ -339,22 +363,22 @@ internal sealed class AppleSessionCard : Control
             g.DrawLine(xPen, _closeRect.Right - inset, _closeRect.Top + inset, _closeRect.Left + inset, _closeRect.Bottom - inset);
 
             // Meta text (Tool · Host)
-            var metaX = pillRect.Right + F(8f);
+            var metaX = badgeX + badgeSize.Width + F(10f);
             var metaW = Math.Max(0f, _closeRect.Left - metaX - F(6f));
             if (metaW > F(20f))
             {
-                using var metaBrush = new SolidBrush(ColorTranslator.FromHtml("#86868B"));
-                g.DrawString(_metaText, FontMeta, metaBrush, new RectangleF(metaX, row1Y, metaW, pillH), sfLeft);
+                using var metaBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
+                g.DrawString(_metaText, FontMeta, metaBrush, new RectangleF(metaX, row1Y, metaW, row1H), sfLeft);
             }
 
             // Row 2: Title
             var contentW = Width - padX * 2f;
             using var titleBrush = new SolidBrush(ColorTranslator.FromHtml("#1D1D1F"));
-            g.DrawString(_titleText, FontTitle, titleBrush, new RectangleF(padX, F(37f), contentW, F(22f)), sfLeft);
+            g.DrawString(_titleText, FontTitle, titleBrush, new RectangleF(padX, F(40f), contentW, F(22f)), sfLeft);
 
             // Row 3: Summary / latest user prompt
             using var sumBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
-            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(62f), contentW, F(20f)), sfLeft);
+            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(65f), contentW, F(20f)), sfLeft);
         }
     }
 }
