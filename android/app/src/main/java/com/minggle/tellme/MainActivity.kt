@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -43,6 +44,8 @@ import java.net.URL
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: TellMePrefs
+    private lateinit var rootView: LinearLayout
+    private lateinit var topBarView: LinearLayout
     private lateinit var webView: WebView
     private lateinit var statusLabel: TextView
     private lateinit var lanDiscovery: LanDiscoveryHelper
@@ -78,7 +81,7 @@ class MainActivity : AppCompatActivity() {
         lanDiscovery = LanDiscoveryHelper(this)
         NotificationHelper.ensureChannels(this)
 
-        val root = LinearLayout(this).apply {
+        rootView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F5F5F7"))
             layoutParams = ViewGroup.LayoutParams(
@@ -86,6 +89,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        val root = rootView
 
         // Light status bar & navigation bar icons for crisp light theme
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -96,12 +100,13 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = true
         }
 
-        val topBar = LinearLayout(this).apply {
+        topBarView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#FFFFFF"))
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
+        val topBar = topBarView
 
         statusLabel = TextView(this).apply {
             text = "TellMe"
@@ -194,8 +199,12 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
-            val bars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topBar.setPadding(dp(14), bars.top + dp(10), dp(14), dp(10))
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val vPad = if (isLandscape) dp(5) else dp(10)
+            topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
             v.setPadding(bars.left, 0, bars.right, bars.bottom)
             windowInsets
         }
@@ -210,6 +219,13 @@ class MainActivity : AppCompatActivity() {
             } else {
                 showSettingsDialog()
             }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (this::rootView.isInitialized) {
+            ViewCompat.requestApplyInsets(rootView)
         }
     }
 

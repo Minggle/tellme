@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tellme-shell-v7';
+const CACHE_NAME = 'tellme-shell-v8';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

@@ -1,21 +1,21 @@
 :root {
-  --bg: #F4F6FA;
+  --bg: #F5F5F7;
   --surface: #FFFFFF;
-  --surface-hover: #F1F5F9;
+  --surface-hover: #FAFAFC;
   --surface-elevated: #FFFFFF;
-  --border: #E2E8F0;
-  --border-strong: #CBD5E1;
+  --border: #E5E5EA;
+  --border-strong: #D2D2D7;
 
-  --text-primary: #0F172A;
-  --text-secondary: #475569;
-  --text-muted: #64748B;
+  --text-primary: #1D1D1F;
+  --text-secondary: #6E6E73;
+  --text-muted: #86868B;
 
-  /* 5-state strict palette (high contrast on light background) */
+  /* 5-state Apple palette (crisp contrast on light background) */
   --state-waiting: #D97706;
-  --state-completed: #059669;
-  --state-error: #DC2626;
-  --state-running: #2563EB;
-  --state-idle: #64748B;
+  --state-completed: #1F8B4C;
+  --state-error: #D92D20;
+  --state-running: #007AFF;
+  --state-idle: #8E8E93;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -508,57 +508,106 @@ input:focus-visible {
   gap: 10px;
 }
 
-/* Session Card */
+/* Session Card — Apple gradient top banner */
 .session-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 14px;
+  padding: 0;
   background: var(--surface);
-  border-left: 3px solid var(--state-idle);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.tool-group-list .session-card + .session-card {
-  border-top: 1px solid var(--border);
+.tool-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  background: var(--bg);
 }
 
 .flat-list .session-card {
   border: 1px solid var(--border);
-  border-left-width: 4px;
-  border-radius: var(--radius-md);
+  border-radius: 14px;
 }
 
 .session-card:hover {
   background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
-/* 5-state strict styling */
-.session-card[data-visual="waiting_input"] {
-  border-left-color: var(--state-waiting);
-  background: linear-gradient(90deg, rgba(245, 158, 11, 0.08) 0%, var(--surface) 45%);
+.session-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(142, 142, 147, 0.14);
+  background: linear-gradient(90deg, rgba(142, 142, 147, 0.13) 0%, rgba(142, 142, 147, 0.05) 55%, rgba(255, 255, 255, 0) 100%);
 }
 
-.session-card[data-visual="completed_unread"] {
-  border-left-color: var(--state-completed);
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.08) 0%, var(--surface) 45%);
+.session-card[data-visual="waiting_input"] .session-banner {
+  border-bottom-color: rgba(217, 119, 6, 0.18);
+  background: linear-gradient(90deg, rgba(217, 119, 6, 0.30) 0%, rgba(217, 119, 6, 0.13) 55%, rgba(255, 255, 255, 0) 100%);
 }
 
-.session-card[data-visual="error_unread"] {
-  border-left-color: var(--state-error);
-  background: linear-gradient(90deg, rgba(239, 68, 68, 0.09) 0%, var(--surface) 45%);
+.session-card[data-visual="completed_unread"] .session-banner {
+  border-bottom-color: rgba(31, 139, 76, 0.18);
+  background: linear-gradient(90deg, rgba(31, 139, 76, 0.30) 0%, rgba(31, 139, 76, 0.13) 55%, rgba(255, 255, 255, 0) 100%);
 }
 
-.session-card[data-visual="running"] {
-  border-left-color: var(--state-running);
-  background: linear-gradient(90deg, rgba(59, 130, 246, 0.07) 0%, var(--surface) 45%);
+.session-card[data-visual="error_unread"] .session-banner {
+  border-bottom-color: rgba(217, 45, 32, 0.18);
+  background: linear-gradient(90deg, rgba(217, 45, 32, 0.30) 0%, rgba(217, 45, 32, 0.13) 55%, rgba(255, 255, 255, 0) 100%);
+}
+
+.session-card[data-visual="running"] .session-banner {
+  border-bottom-color: rgba(0, 122, 255, 0.18);
+  background: linear-gradient(90deg, rgba(0, 122, 255, 0.30) 0%, rgba(0, 122, 255, 0.13) 55%, rgba(255, 255, 255, 0) 100%);
+}
+
+.session-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.state-label {
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+  color: var(--state-idle);
+}
+
+[data-visual="waiting_input"] .state-label { color: var(--state-waiting); }
+[data-visual="completed_unread"] .state-label { color: var(--state-completed); }
+[data-visual="error_unread"] .state-label { color: var(--state-error); }
+[data-visual="running"] .state-label { color: var(--state-running); }
+
+.banner-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.session-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px 12px;
 }
 
 .session-card[data-visual="read_idle"] {
-  border-left-color: var(--state-idle);
-  opacity: 0.78;
+  opacity: 0.92;
 }
 
 .session-card[data-visual="read_idle"]:hover {
@@ -1133,8 +1182,8 @@ input:focus-visible {
   }
 
   body:not(.mode-menubar) .session-card {
-    padding: 12px;
-    gap: 7px;
+    padding: 0;
+    gap: 0;
   }
 
   body:not(.mode-menubar) .focus-btn {
@@ -1199,6 +1248,47 @@ input:focus-visible {
     left: 12px;
     right: 12px;
     max-width: none;
+  }
+}
+
+/* =========================================================
+   Breakpoint 3b: Mobile Landscape Mode (2-column grid & slim bars)
+   ========================================================= */
+@media (orientation: landscape) and (max-height: 540px) {
+  body:not(.mode-menubar) .topbar {
+    padding: 6px 12px;
+    gap: 6px;
+  }
+
+  body:not(.mode-menubar) .brand-sub,
+  body:not(.mode-menubar) .notice-banner {
+    display: none !important;
+  }
+
+  body:not(.mode-menubar) .topbar-primary {
+    flex-wrap: nowrap;
+  }
+
+  body:not(.mode-menubar) .main-content {
+    padding: 8px 12px calc(54px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body:not(.mode-menubar) .flat-list,
+  body:not(.mode-menubar) .tool-group-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  body:not(.mode-menubar) .mobile-dock {
+    padding: 4px 12px calc(4px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body:not(.mode-menubar) .dock-btn {
+    min-height: 36px;
+    flex-direction: row;
+    gap: 5px;
+    padding: 4px 8px;
   }
 }
 

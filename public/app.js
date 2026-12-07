@@ -841,6 +841,8 @@ function renderSessionCardHtml(session, showToolTag) {
   const elapsedText = isRunning ? formatDuration(Date.now() - startTs) : '';
   const relTime = formatRelativeTime(session.updatedAt);
 
+  const metaLine = [showToolTag ? toolMeta.label : '', hostLabel].filter(Boolean).join(' · ');
+
   return `
     <article
       class="session-card"
@@ -850,32 +852,14 @@ function renderSessionCardHtml(session, showToolTag) {
       role="button"
       aria-label="${escapeHtml(displayTitle)} - ${vs.label}"
     >
-      <div class="session-top">
-        <div class="session-title-row">
+      <div class="session-banner">
+        <div class="session-banner-left">
           <span class="state-dot" aria-hidden="true"></span>
-          <span class="session-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
+          <span class="state-label">${vs.label}</span>
+          ${metaLine ? `<span class="banner-meta" title="${escapeHtml(metaLine)}">${escapeHtml(metaLine)}</span>` : ''}
         </div>
         <div class="session-right-meta">
           ${isRunning ? `<span class="elapsed-badge" data-elapsed-start="${startTs}">${elapsedText}</span>` : ''}
-          <span class="state-tag">${vs.label}</span>
-        </div>
-      </div>
-      ${summaryText ? `<div class="session-summary">${escapeHtml(summaryText)}</div>` : ''}
-      <div class="session-bottom">
-        <div class="session-meta-tags">
-          ${showToolTag ? `<span class="meta-pill tool-pill">${escapeHtml(toolMeta.shortLabel)}</span>` : ''}
-          <span class="meta-pill" title="${escapeHtml(session.host)}">${escapeHtml(hostLabel)}</span>
-          ${cwdShort ? `<span class="meta-pill" title="${escapeHtml(session.cwd)}">${escapeHtml(cwdShort)}</span>` : ''}
-          <span class="meta-time" data-updated-at="${session.updatedAt}">${relTime}</span>
-        </div>
-        <div class="session-actions">
-          <button
-            type="button"
-            class="focus-btn"
-            data-action="focus"
-            data-session-id="${escapeHtml(session.id)}"
-            title="唤起对应工具窗口并标为已读"
-          >唤起</button>
           <button
             type="button"
             class="dismiss-btn"
@@ -884,6 +868,25 @@ function renderSessionCardHtml(session, showToolTag) {
             title="关闭并移除此会话记录"
             aria-label="移除会话"
           >✕</button>
+        </div>
+      </div>
+      <div class="session-body">
+        <div class="session-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</div>
+        ${summaryText ? `<div class="session-summary">${escapeHtml(summaryText)}</div>` : ''}
+        <div class="session-bottom">
+          <div class="session-meta-tags">
+            ${cwdShort ? `<span class="meta-pill" title="${escapeHtml(session.cwd)}">${escapeHtml(cwdShort)}</span>` : ''}
+            <span class="meta-time" data-updated-at="${session.updatedAt}">${relTime}</span>
+          </div>
+          <div class="session-actions">
+            <button
+              type="button"
+              class="focus-btn"
+              data-action="focus"
+              data-session-id="${escapeHtml(session.id)}"
+              title="唤起对应工具窗口并标为已读"
+            >唤起</button>
+          </div>
         </div>
       </div>
     </article>
