@@ -819,8 +819,68 @@ export function createTellMeServer(options = {}) {
     }
   });
 
+  function reconcileStaleRunningSessions() {
+    try {
+      const sessions = store.listSessions({ view: 'flat' });
+      const now = Date.now();
+      let changed = 0;
+      for (const s of sessions) {
+        if (s.status !== 'running') continue;
+        const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
+        let isStale = false;
+
+        if (s.transcriptPath && typeof s.transcriptPath === 'string') {
+          const compactPath = s.transcriptPath.endsWith('transcript_full.jsonl')
+            ? s.transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
+            : s.transcriptPath;
+          const targetPath = fs.existsSync(compactPath) ? compactPath : s.transcriptPath;
+          if (fs.existsSync(targetPath)) {
+            try {
+              const stat = fs.statSync(targetPath);
+              if (now - stat.mtimeMs > 90_000 && idleSinceUpdate > 90_000) {
+                isStale = true;
+              }
+            } catch {
+              // ignore stat failure
+            }
+          } else if (idleSinceUpdate > 30 * 60 * 1000) {
+            isStale = true;
+          }
+        } else if (idleSinceUpdate > 30 * 60 * 1000) {
+          isStale = true;
+        }
+
+        if (isStale) {
+          store.ingestEvent(
+            {
+              tool: s.tool,
+              host: s.host,
+              hostOs: s.hostOs,
+              sessionId: s.rawSessionId,
+              event: 'stale_reconcile',
+              status: 'idle',
+              title: s.title,
+              summary: s.summary,
+              cwd: s.cwd,
+              transcriptPath: s.transcriptPath,
+              timestamp: now,
+            },
+            { host: s.host, hostOs: s.hostOs },
+          );
+          changed += 1;
+        }
+      }
+      if (changed > 0) {
+        broadcast('state_change', { reason: 'stale_reconcile', ...buildSnapshot() });
+      }
+    } catch {
+      // ignore reconciler errors
+    }
+  }
+
   async function start() {
     if (startWatchersFlag) {
+      reconcileStaleRunningSessions();
       codexWatcher.start();
       macosWatcher.start();
       herdrWatcher.start();
@@ -828,6 +888,9 @@ export function createTellMeServer(options = {}) {
 
     if (!heartbeatTimer) {
       heartbeatTimer = setInterval(() => {
+        if (startWatchersFlag) {
+          reconcileStaleRunningSessions();
+        }
         for (const [clientId, client] of sseClients.entries()) {
           if (client.res.writableEnded || client.res.destroyed) {
             sseClients.delete(clientId);

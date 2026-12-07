@@ -152,6 +152,213 @@ internal sealed class CountsState
     public int Running { get; set; }
 }
 
+internal static class AppleUi
+{
+    public static GraphicsPath RoundedRect(RectangleF bounds, float radius)
+    {
+        var path = new GraphicsPath();
+        var d = Math.Max(1f, Math.Min(radius * 2f, Math.Min(bounds.Width, bounds.Height)));
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+}
+
+internal sealed class ApplePillButton : Control
+{
+    private bool _hover;
+    private bool _pressed;
+    private bool _active;
+    private readonly float _radius;
+
+    public bool Active
+    {
+        get => _active;
+        set { if (_active != value) { _active = value; Invalidate(); } }
+    }
+
+    public ApplePillButton(string text, int w, int h, float radius, int marginRight)
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        Text = text;
+        Size = new Size(w, h);
+        Margin = new Padding(0, 0, marginRight, 0);
+        Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+        Cursor = Cursors.Hand;
+        _radius = radius;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); } base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.Clear(Parent?.BackColor ?? Color.White);
+
+        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        var bg = _active
+            ? (_pressed ? ColorTranslator.FromHtml("#0062CC") : ColorTranslator.FromHtml("#007AFF"))
+            : (_pressed ? ColorTranslator.FromHtml("#D8D8DF") : (_hover ? ColorTranslator.FromHtml("#E8E8ED") : ColorTranslator.FromHtml("#F2F2F7")));
+        var fg = _active ? Color.White : ColorTranslator.FromHtml("#1D1D1F");
+
+        using var path = AppleUi.RoundedRect(rect, _radius);
+        using var fill = new SolidBrush(bg);
+        g.FillPath(fill, path);
+
+        using var textBrush = new SolidBrush(fg);
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        g.DrawString(Text, Font, textBrush, rect, sf);
+    }
+}
+
+internal sealed class AppleSessionCard : Control
+{
+    private readonly float _dpi;
+    private readonly Color _pillBg;
+    private readonly Color _accent;
+    private readonly string _badge;
+    private readonly string _metaText;
+    private readonly string _titleText;
+    private readonly string _summaryText;
+    private readonly Action _onFocus;
+    private readonly Action _onDismiss;
+    private bool _hover;
+    private bool _hoverClose;
+    private RectangleF _closeRect;
+
+    private static readonly Font FontBadge = new("Microsoft YaHei UI", 7.8f, FontStyle.Bold);
+    private static readonly Font FontMeta = new("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
+    private static readonly Font FontTitle = new("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+    private static readonly Font FontSummary = new("Microsoft YaHei UI", 8.4f, FontStyle.Regular);
+
+    public AppleSessionCard(
+        float dpi,
+        int width,
+        int height,
+        Color pillBg,
+        Color accent,
+        string badge,
+        string metaText,
+        string titleText,
+        string summaryText,
+        Action onFocus,
+        Action onDismiss)
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        _dpi = dpi;
+        _pillBg = pillBg;
+        _accent = accent;
+        _badge = badge;
+        _metaText = metaText;
+        _titleText = titleText;
+        _summaryText = summaryText;
+        _onFocus = onFocus;
+        _onDismiss = onDismiss;
+        Size = new Size(width, height);
+        Margin = new Padding(0, 0, 0, (int)Math.Round(10 * dpi));
+        Cursor = Cursors.Hand;
+    }
+
+    private float F(float px) => px * _dpi;
+
+    protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = false; _hoverClose = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        var hc = _closeRect.Contains(e.Location);
+        if (hc != _hoverClose) { _hoverClose = hc; Invalidate(); }
+        base.OnMouseMove(e);
+    }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left)
+        {
+            if (_closeRect.Contains(e.Location)) _onDismiss();
+            else _onFocus();
+        }
+        base.OnMouseClick(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.Clear(Parent?.BackColor ?? ColorTranslator.FromHtml("#F5F5F7"));
+
+        var cardRect = new RectangleF(1f, 1f, Width - 2.5f, Height - 2.5f);
+        var radius = F(14f);
+        using var cardPath = AppleUi.RoundedRect(cardRect, radius);
+        using var bgBrush = new SolidBrush(_hover ? ColorTranslator.FromHtml("#FAFAFC") : Color.White);
+        using var borderPen = new Pen(_hover ? ColorTranslator.FromHtml("#D2D2D7") : ColorTranslator.FromHtml("#E5E5EA"), 1f);
+        g.FillPath(bgBrush, cardPath);
+        g.DrawPath(borderPen, cardPath);
+
+        var padX = F(14f);
+        var row1Y = F(11f);
+
+        // Status macaron pill
+        var badgeSize = g.MeasureString(_badge, FontBadge);
+        var dotD = F(6f);
+        var pillH = F(20f);
+        var pillW = F(8f) + dotD + F(5f) + badgeSize.Width + F(6f);
+        var pillRect = new RectangleF(padX, row1Y, pillW, pillH);
+        using (var pillPath = AppleUi.RoundedRect(pillRect, pillH / 2f))
+        using (var pillBrush = new SolidBrush(_pillBg))
+        {
+            g.FillPath(pillBrush, pillPath);
+        }
+        using (var dotBrush = new SolidBrush(_accent))
+        {
+            g.FillEllipse(dotBrush, padX + F(7f), row1Y + (pillH - dotD) / 2f, dotD, dotD);
+        }
+        using (var badgeBrush = new SolidBrush(_accent))
+        using (var sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            g.DrawString(_badge, FontBadge, badgeBrush, new RectangleF(padX + F(7f) + dotD + F(4f), row1Y, badgeSize.Width + F(4f), pillH), sfLeft);
+
+            // Close circle button (top-right)
+            var closeD = F(22f);
+            _closeRect = new RectangleF(Width - padX - closeD, row1Y - F(1f), closeD, closeD);
+            if (_hoverClose)
+            {
+                using var closeBg = new SolidBrush(ColorTranslator.FromHtml("#FDECEC"));
+                g.FillEllipse(closeBg, _closeRect);
+            }
+            using var xPen = new Pen(_hoverClose ? ColorTranslator.FromHtml("#FF3B30") : ColorTranslator.FromHtml("#AEAEB2"), F(1.4f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            var inset = F(6.5f);
+            g.DrawLine(xPen, _closeRect.Left + inset, _closeRect.Top + inset, _closeRect.Right - inset, _closeRect.Bottom - inset);
+            g.DrawLine(xPen, _closeRect.Right - inset, _closeRect.Top + inset, _closeRect.Left + inset, _closeRect.Bottom - inset);
+
+            // Meta text (Tool · Host)
+            var metaX = pillRect.Right + F(8f);
+            var metaW = Math.Max(0f, _closeRect.Left - metaX - F(6f));
+            if (metaW > F(20f))
+            {
+                using var metaBrush = new SolidBrush(ColorTranslator.FromHtml("#86868B"));
+                g.DrawString(_metaText, FontMeta, metaBrush, new RectangleF(metaX, row1Y, metaW, pillH), sfLeft);
+            }
+
+            // Row 2: Title
+            var contentW = Width - padX * 2f;
+            using var titleBrush = new SolidBrush(ColorTranslator.FromHtml("#1D1D1F"));
+            g.DrawString(_titleText, FontTitle, titleBrush, new RectangleF(padX, F(37f), contentW, F(22f)), sfLeft);
+
+            // Row 3: Summary / latest user prompt
+            using var sumBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
+            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(62f), contentW, F(20f)), sfLeft);
+        }
+    }
+}
+
 internal sealed class TellMeTrayContext : ApplicationContext
 {
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
@@ -184,9 +391,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private readonly FlowLayoutPanel _sessionFlow;
 
     private int S(int px) => (int)Math.Round(px * _dpiScale);
-    private readonly Label _summaryLabel;
-    private readonly Button _btnMute;
-    private readonly Button _btnPin;
+    private readonly Panel _headerDotsPanel;
+    private readonly ApplePillButton _btnMute;
+    private readonly ApplePillButton _btnPin;
     private readonly ToolStripMenuItem _miStartup;
     private readonly ToolStripMenuItem _miFloat;
     private readonly System.Windows.Forms.Timer _uiTimer;
@@ -224,69 +431,59 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _notifyIcon = new NotifyIcon { Visible = true, Text = "TellMe - 连接中..." };
         UpdateTrayDotIcon("#64748B");
 
-        // Frameless compact popup (Windows 11 light theme, DPI-scaled)
+        // Frameless compact popup (Apple / macOS Sonoma light style, DPI-scaled)
         _popup = new Form
         {
             Text = "TellMe",
             AutoScaleMode = AutoScaleMode.None,
-            Size = new Size(S(416), S(544)),
+            Size = new Size(S(424), S(564)),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
             TopMost = true,
-            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
-            ForeColor = ColorTranslator.FromHtml("#0F172A"),
+            BackColor = ColorTranslator.FromHtml("#F5F5F7"),
+            ForeColor = ColorTranslator.FromHtml("#1D1D1F"),
         };
-
-        var border = new Panel
-        {
-            Dock = DockStyle.Fill,
-            Padding = new Padding(1),
-            BackColor = ColorTranslator.FromHtml("#CBD5E1"),
-        };
-        _popup.Controls.Add(border);
 
         var root = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
+            BackColor = ColorTranslator.FromHtml("#F5F5F7"),
         };
-        border.Controls.Add(root);
+        _popup.Controls.Add(root);
 
         var header = new Panel
         {
             Dock = DockStyle.Top,
-            Height = S(84),
+            Height = S(92),
             BackColor = ColorTranslator.FromHtml("#FFFFFF"),
         };
         root.Controls.Add(header);
-        header.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = ColorTranslator.FromHtml("#E2E8F0") });
+        header.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = ColorTranslator.FromHtml("#E5E5EA") });
 
         var titleLbl = new Label
         {
             Text = "TellMe",
-            Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            ForeColor = ColorTranslator.FromHtml("#0F172A"),
-            Location = new Point(S(12), S(9)),
+            Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold),
+            ForeColor = ColorTranslator.FromHtml("#1D1D1F"),
+            Location = new Point(S(16), S(12)),
             AutoSize = true,
         };
         header.Controls.Add(titleLbl);
 
-        _summaryLabel = new Label
+        _headerDotsPanel = new Panel
         {
-            Text = "空闲",
-            Font = new Font("Segoe UI", 8.8f),
-            ForeColor = ColorTranslator.FromHtml("#475569"),
-            Location = new Point(S(92), S(12)),
-            Size = new Size(S(310), S(22)),
-            AutoEllipsis = true,
+            Location = new Point(S(210), S(12)),
+            Size = new Size(S(198), S(24)),
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
         };
-        header.Controls.Add(_summaryLabel);
+        _headerDotsPanel.Paint += (_, e) => PaintHeaderDots(e.Graphics);
+        header.Controls.Add(_headerDotsPanel);
 
         var actionRow = new FlowLayoutPanel
         {
-            Location = new Point(S(12), S(42)),
-            Size = new Size(S(392), S(34)),
+            Location = new Point(S(14), S(48)),
+            Size = new Size(S(396), S(34)),
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             Margin = new Padding(0),
@@ -299,7 +496,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var btnPair = CreateHeaderButton("手机", S(72));
         _btnMute = CreateHeaderButton("静音", S(72));
         var btnWeb = CreateHeaderButton("看板", S(72));
-        _btnPin = CreateHeaderButton("钉住", S(68));
+        _btnPin = CreateHeaderButton("钉住", S(72));
         _btnPin.Margin = new Padding(0);
         actionRow.Controls.AddRange(new Control[] { btnReadAll, btnPair, _btnMute, btnWeb, _btnPin });
 
@@ -309,8 +506,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             AutoScroll = true,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
-            Padding = new Padding(S(10), S(8), S(10), S(8)),
-            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
+            Padding = new Padding(S(14), S(12), S(14), S(12)),
+            BackColor = ColorTranslator.FromHtml("#F5F5F7"),
         };
         root.Controls.Add(_sessionFlow);
         _sessionFlow.BringToFront();
@@ -349,8 +546,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _btnPin.Click += (_, _) =>
         {
             _pinned = !_pinned;
-            _btnPin.BackColor = ColorTranslator.FromHtml(_pinned ? "#2563EB" : "#F1F5F9");
-            _btnPin.ForeColor = ColorTranslator.FromHtml(_pinned ? "#FFFFFF" : "#0F172A");
+            _btnPin.Active = _pinned;
         };
 
         _popup.Deactivate += (_, _) =>
@@ -545,19 +741,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
         StartSseWorker();
     }
 
-    private Button CreateHeaderButton(string text, int w) => new()
-    {
-        Text = text,
-        Size = new Size(w, S(30)),
-        Margin = new Padding(0, 0, S(8), 0),
-        Padding = new Padding(0),
-        TextAlign = ContentAlignment.MiddleCenter,
-        FlatStyle = FlatStyle.Flat,
-        BackColor = ColorTranslator.FromHtml("#F1F5F9"),
-        ForeColor = ColorTranslator.FromHtml("#0F172A"),
-        Font = new Font("Segoe UI", 8.5f),
-        FlatAppearance = { BorderSize = 1, BorderColor = ColorTranslator.FromHtml("#CBD5E1") },
-    };
+    private ApplePillButton CreateHeaderButton(string text, int w) =>
+        new(text, w, S(30), S(9), S(8));
 
     private static void OpenSafeHttpUrl(string url)
     {
@@ -650,13 +835,61 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var connText = _connected ? "在线" : "重连中";
         var muteText = _muted ? " [静音]" : "";
 
-        _summaryLabel.Text = $"{stateText}{muteText}";
-        _btnMute.Text = _muted ? "解音" : "静音";
+        _headerDotsPanel.Invalidate();
+        _btnMute.Text = _muted ? "已静音" : "静音";
+        _btnMute.Active = _muted;
+        _btnMute.Invalidate();
 
         UpdateFloatPillLayout();
 
         var tip = $"TellMe ({connText}){muteText} - {stateText}";
         _notifyIcon.Text = tip.Length > 63 ? tip[..60] + "..." : tip;
+    }
+
+    private void PaintHeaderDots(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.Clear(Color.White);
+
+        var h = _headerDotsPanel.ClientSize.Height;
+        var dotSize = S(8);
+        var dotY = (h - dotSize) / 2;
+        var textH = (int)Math.Ceiling(g.MeasureString("8", _floatFont).Height);
+        var textY = Math.Max(0, (h - textH) / 2);
+
+        using var activeBrush = new SolidBrush(ColorTranslator.FromHtml("#1D1D1F"));
+        using var zeroBrush = new SolidBrush(ColorTranslator.FromHtml("#AEAEB2"));
+
+        if (!_connected)
+        {
+            using var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            g.DrawString("重连中...", _floatFont, zeroBrush, new RectangleF(0, 0, _headerDotsPanel.Width, h), sf);
+            return;
+        }
+
+        var items = new (string Hex, int Val)[]
+        {
+            ("#FF9500", _counts.WaitingInput),
+            ("#34C759", _counts.CompletedUnread),
+            ("#FF3B30", _counts.ErrorUnread),
+            ("#007AFF", _counts.Running),
+        };
+        int totalW = 0;
+        foreach (var (_, val) in items)
+        {
+            var n = val.ToString();
+            totalW += S(11) + Math.Max(S(12), n.Length * S(8) + S(4)) + S(8);
+        }
+        int x = Math.Max(0, _headerDotsPanel.Width - totalW + S(8));
+        foreach (var (hex, val) in items)
+        {
+            var num = val.ToString();
+            using var dotBrush = new SolidBrush(ColorTranslator.FromHtml(hex));
+            g.FillEllipse(dotBrush, x, dotY, dotSize, dotSize);
+            g.DrawString(num, _floatFont, val > 0 ? activeBrush : zeroBrush, x + S(11), textY);
+            x += S(11) + Math.Max(S(12), num.Length * S(8) + S(4)) + S(8);
+        }
     }
 
     private Point ClampFloatLocation(int x, int y)
@@ -722,10 +955,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
         var items = new (string Hex, int Val)[]
         {
-            ("#D97706", _counts.WaitingInput),
-            ("#059669", _counts.CompletedUnread),
-            ("#DC2626", _counts.ErrorUnread),
-            ("#2563EB", _counts.Running),
+            ("#FF9500", _counts.WaitingInput),
+            ("#34C759", _counts.CompletedUnread),
+            ("#FF3B30", _counts.ErrorUnread),
+            ("#007AFF", _counts.Running),
         };
 
         int x = S(12);
@@ -787,10 +1020,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
             {
                 _sessionFlow.Controls.Add(new Label
                 {
-                    Text = _connected ? "暂无会话记录\r\n等待 AI 工具事件上报..." : $"正在连接 TellMe Hub ({_config.HubUrl})...",
-                    ForeColor = ColorTranslator.FromHtml("#64748B"),
-                    Font = new Font("Segoe UI", 9.5f),
-                    Size = new Size(S(374), S(84)),
+                    Text = _connected ? "暂无活跃会话\r\n等待 AI 工具事件上报..." : $"正在连接 TellMe Hub ({_config.HubUrl})...",
+                    ForeColor = ColorTranslator.FromHtml("#86868B"),
+                    Font = new Font("Microsoft YaHei UI", 9.5f),
+                    Size = new Size(S(380), S(92)),
                     TextAlign = ContentAlignment.MiddleCenter,
                 });
                 return;
@@ -798,87 +1031,33 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
             foreach (var s in _sessions)
             {
-                var (accentColor, badge) = GetVisualMeta(s);
-                var cardWrap = new Panel
-                {
-                    Width = S(376),
-                    Height = S(82),
-                    Margin = new Padding(0, 0, 0, S(8)),
-                    Padding = new Padding(1),
-                    BackColor = ColorTranslator.FromHtml("#E2E8F0"),
-                };
-                var card = new Panel
-                {
-                    Dock = DockStyle.Fill,
-                    BackColor = ColorTranslator.FromHtml("#FFFFFF"),
-                    Cursor = Cursors.Hand,
-                };
-                cardWrap.Controls.Add(card);
-                card.Controls.Add(new Panel { Dock = DockStyle.Left, Width = S(5), BackColor = accentColor });
-
+                var (pillBg, accentColor, badge) = GetVisualMeta(s);
                 var toolLabel = GetToolLabel(s.Tool);
-                var topText = string.IsNullOrWhiteSpace(s.Host) ? $"{badge} {toolLabel}" : $"{badge} {toolLabel} · {s.Host}";
-                var lblTop = new Label
-                {
-                    Text = topText,
-                    ForeColor = accentColor,
-                    Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
-                    Location = new Point(S(12), S(7)),
-                    Size = new Size(S(328), S(20)),
-                    AutoEllipsis = true,
-                };
-                card.Controls.Add(lblTop);
-
+                var metaText = string.IsNullOrWhiteSpace(s.Host) ? toolLabel : $"{toolLabel} · {s.Host}";
+                var titleText = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
+                var sumText = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd;
                 var sid = s.Id;
-                var btnX = new Label
-                {
-                    Text = "X",
-                    ForeColor = ColorTranslator.FromHtml("#94A3B8"),
-                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    Location = new Point(S(346), S(5)),
-                    Size = new Size(S(22), S(22)),
-                    Cursor = Cursors.Hand,
-                };
-                btnX.Click += async (_, _) => await DeleteSessionAsync(sid);
-                card.Controls.Add(btnX);
 
-                var lblTitle = new Label
-                {
-                    Text = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel),
-                    ForeColor = ColorTranslator.FromHtml("#0F172A"),
-                    Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
-                    Location = new Point(S(12), S(29)),
-                    Size = new Size(S(350), S(22)),
-                    AutoEllipsis = true,
-                };
-                card.Controls.Add(lblTitle);
+                var card = new AppleSessionCard(
+                    _dpiScale,
+                    S(380),
+                    S(92),
+                    pillBg,
+                    accentColor,
+                    badge,
+                    metaText,
+                    titleText,
+                    sumText,
+                    onFocus: () =>
+                    {
+                        _pinned = false;
+                        _btnPin.Active = false;
+                        _popup.Hide();
+                        _ = FocusSessionAsync(sid);
+                    },
+                    onDismiss: () => _ = DeleteSessionAsync(sid));
 
-                var lblSum = new Label
-                {
-                    Text = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd,
-                    ForeColor = ColorTranslator.FromHtml("#475569"),
-                    Font = new Font("Segoe UI", 8.2f),
-                    Location = new Point(S(12), S(54)),
-                    Size = new Size(S(350), S(20)),
-                    AutoEllipsis = true,
-                };
-                card.Controls.Add(lblSum);
-
-                EventHandler focusHandler = async (_, _) =>
-                {
-                    _pinned = false;
-                    _btnPin.BackColor = ColorTranslator.FromHtml("#F1F5F9");
-                    _btnPin.ForeColor = ColorTranslator.FromHtml("#0F172A");
-                    _popup.Hide();
-                    await FocusSessionAsync(sid);
-                };
-                card.Click += focusHandler;
-                lblTop.Click += focusHandler;
-                lblTitle.Click += focusHandler;
-                lblSum.Click += focusHandler;
-
-                _sessionFlow.Controls.Add(cardWrap);
+                _sessionFlow.Controls.Add(card);
             }
         }
         finally
@@ -887,13 +1066,13 @@ internal sealed class TellMeTrayContext : ApplicationContext
         }
     }
 
-    private static (Color Color, string Badge) GetVisualMeta(SessionItem s)
+    private static (Color PillBg, Color Accent, string Badge) GetVisualMeta(SessionItem s)
     {
-        if (s.Status == "waiting_input") return (ColorTranslator.FromHtml("#D97706"), "[等待确认]");
-        if (s.Status == "completed" && s.Unread) return (ColorTranslator.FromHtml("#059669"), "[已完成]");
-        if (s.Status == "error" && s.Unread) return (ColorTranslator.FromHtml("#DC2626"), "[异常]");
-        if (s.Status == "running") return (ColorTranslator.FromHtml("#2563EB"), "[进行中]");
-        return (ColorTranslator.FromHtml("#64748B"), "[已读/空闲]");
+        if (s.Status == "waiting_input") return (ColorTranslator.FromHtml("#FFF3D6"), ColorTranslator.FromHtml("#C97A00"), "等待确认");
+        if (s.Status == "completed" && s.Unread) return (ColorTranslator.FromHtml("#E6F7EC"), ColorTranslator.FromHtml("#1F8B4C"), "已完成");
+        if (s.Status == "error" && s.Unread) return (ColorTranslator.FromHtml("#FDECEC"), ColorTranslator.FromHtml("#D92D20"), "异常");
+        if (s.Status == "running") return (ColorTranslator.FromHtml("#EBF3FF"), ColorTranslator.FromHtml("#007AFF"), "进行中");
+        return (ColorTranslator.FromHtml("#F2F2F7"), ColorTranslator.FromHtml("#8E8E93"), "空闲");
     }
 
     // Dispatch native Windows 10/11 Notification Center toast only (no duplicate custom floating card)
