@@ -197,8 +197,8 @@ export function createHerdrWatcher(options = {}) {
     if (!paneId) return '';
     try {
       const args = isRemote
-        ? ['--machine', targetKey, 'agent', 'read', paneId, '--lines', '120']
-        : ['agent', 'read', paneId, '--lines', '120'];
+        ? ['--machine', targetKey, 'agent', 'read', paneId, '--lines', '250']
+        : ['agent', 'read', paneId, '--lines', '250'];
       const { stdout } = await execFileAsync(herdrBin, args, {
         timeout: timeoutMs,
         windowsHide: true,

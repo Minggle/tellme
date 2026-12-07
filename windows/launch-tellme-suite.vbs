@@ -20,13 +20,10 @@ Function QuoteArg(s)
   QuoteArg = """" & Replace(s, """", """""") & """"
 End Function
 
-' 1) Start TellMe Hub (Node.js >= 22) if not already running
+' 1) Start TellMe Hub (Node.js >= 22); if port 3789 is already listening, the new node process exits cleanly
 If fso.FileExists(serverPath) Then
   On Error Resume Next
-  Dim hubCheckCmd
-  hubCheckCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command " & _
-    """$up = $false; try { $c = New-Object Net.Sockets.TcpClient('127.0.0.1', 3789); $c.Close(); $up = $true } catch {}; if (-not $up) { Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList '" & Replace(serverPath, "'", "''") & "' -WorkingDirectory '" & Replace(appDir, "'", "''") & "' }"""
-  shell.Run hubCheckCmd, 0, False
+  shell.Run "node " & QuoteArg(serverPath), 0, False
   On Error GoTo 0
   WScript.Sleep 900
 End If

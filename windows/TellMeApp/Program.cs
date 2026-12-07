@@ -176,11 +176,14 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
     private TellMeConfig _config;
     private readonly NotifyIcon _notifyIcon;
+    private readonly float _dpiScale;
     private readonly Form _popup;
     private readonly Form _floatForm;
     private readonly Panel _floatInner;
     private readonly Font _floatFont = new("Segoe UI", 9f, FontStyle.Bold);
     private readonly FlowLayoutPanel _sessionFlow;
+
+    private int S(int px) => (int)Math.Round(px * _dpiScale);
     private readonly Label _summaryLabel;
     private readonly Button _btnMute;
     private readonly Button _btnPin;
@@ -213,15 +216,20 @@ internal sealed class TellMeTrayContext : ApplicationContext
     public TellMeTrayContext()
     {
         _config = TellMeConfig.Load();
+        using (var tmpG = Graphics.FromHwnd(IntPtr.Zero))
+        {
+            _dpiScale = Math.Max(1.0f, tmpG.DpiX / 96f);
+        }
 
         _notifyIcon = new NotifyIcon { Visible = true, Text = "TellMe - 连接中..." };
         UpdateTrayDotIcon("#64748B");
 
-        // Frameless compact popup (Windows 11 light theme)
+        // Frameless compact popup (Windows 11 light theme, DPI-scaled)
         _popup = new Form
         {
             Text = "TellMe",
-            Size = new Size(408, 536),
+            AutoScaleMode = AutoScaleMode.None,
+            Size = new Size(S(416), S(544)),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
@@ -248,7 +256,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var header = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 77,
+            Height = S(84),
             BackColor = ColorTranslator.FromHtml("#FFFFFF"),
         };
         root.Controls.Add(header);
@@ -259,7 +267,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
             Text = "TellMe",
             Font = new Font("Segoe UI", 11f, FontStyle.Bold),
             ForeColor = ColorTranslator.FromHtml("#0F172A"),
-            Location = new Point(12, 8),
+            Location = new Point(S(12), S(9)),
             AutoSize = true,
         };
         header.Controls.Add(titleLbl);
@@ -267,18 +275,18 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _summaryLabel = new Label
         {
             Text = "空闲",
-            Font = new Font("Segoe UI", 8.5f),
+            Font = new Font("Segoe UI", 8.8f),
             ForeColor = ColorTranslator.FromHtml("#475569"),
-            Location = new Point(82, 11),
-            Size = new Size(312, 20),
+            Location = new Point(S(92), S(12)),
+            Size = new Size(S(310), S(22)),
             AutoEllipsis = true,
         };
         header.Controls.Add(_summaryLabel);
 
         var actionRow = new FlowLayoutPanel
         {
-            Location = new Point(10, 38),
-            Size = new Size(386, 32),
+            Location = new Point(S(12), S(42)),
+            Size = new Size(S(392), S(34)),
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             Margin = new Padding(0),
@@ -287,11 +295,11 @@ internal sealed class TellMeTrayContext : ApplicationContext
         };
         header.Controls.Add(actionRow);
 
-        var btnReadAll = CreateHeaderButton("已读", 70);
-        var btnPair = CreateHeaderButton("手机", 70);
-        _btnMute = CreateHeaderButton("静音", 70);
-        var btnWeb = CreateHeaderButton("看板", 70);
-        _btnPin = CreateHeaderButton("钉住", 66);
+        var btnReadAll = CreateHeaderButton("已读", S(72));
+        var btnPair = CreateHeaderButton("手机", S(72));
+        _btnMute = CreateHeaderButton("静音", S(72));
+        var btnWeb = CreateHeaderButton("看板", S(72));
+        _btnPin = CreateHeaderButton("钉住", S(68));
         _btnPin.Margin = new Padding(0);
         actionRow.Controls.AddRange(new Control[] { btnReadAll, btnPair, _btnMute, btnWeb, _btnPin });
 
@@ -301,17 +309,18 @@ internal sealed class TellMeTrayContext : ApplicationContext
             AutoScroll = true,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
-            Padding = new Padding(10, 8, 10, 8),
+            Padding = new Padding(S(10), S(8), S(10), S(8)),
             BackColor = ColorTranslator.FromHtml("#F8FAFC"),
         };
         root.Controls.Add(_sessionFlow);
         _sessionFlow.BringToFront();
 
-        // Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, clamped to WorkingArea)
+        // Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, DPI-scaled)
         _floatForm = new Form
         {
             Text = "TellMeWidget",
-            Size = new Size(96, 34),
+            AutoScaleMode = AutoScaleMode.None,
+            Size = new Size(S(98), S(34)),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
@@ -536,11 +545,11 @@ internal sealed class TellMeTrayContext : ApplicationContext
         StartSseWorker();
     }
 
-    private static Button CreateHeaderButton(string text, int w) => new()
+    private Button CreateHeaderButton(string text, int w) => new()
     {
         Text = text,
-        Size = new Size(w, 28),
-        Margin = new Padding(0, 0, 8, 0),
+        Size = new Size(w, S(30)),
+        Margin = new Padding(0, 0, S(8), 0),
         Padding = new Padding(0),
         TextAlign = ContentAlignment.MiddleCenter,
         FlatStyle = FlatStyle.Flat,
@@ -670,13 +679,13 @@ internal sealed class TellMeTrayContext : ApplicationContext
         int targetW;
         if (nums.Count == 0)
         {
-            targetW = 96;
+            targetW = S(98);
         }
         else
         {
-            int calcW = 12;
-            foreach (var n in nums) calcW += 13 + Math.Max(12, n.Length * 8 + 4) + 8;
-            targetW = Math.Max(54, calcW + 4);
+            int calcW = S(12);
+            foreach (var n in nums) calcW += S(14) + Math.Max(S(14), n.Length * S(9) + S(4)) + S(8);
+            targetW = Math.Max(S(56), calcW + S(4));
         }
 
         if (_floatForm.Width != targetW)
@@ -694,8 +703,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
         var h = _floatInner.ClientSize.Height;
-        var dotY = (h - 10) / 2;
-        var textY = (h - 17) / 2;
+        var dotSize = S(10);
+        var dotY = (h - dotSize) / 2;
+        var textH = (int)Math.Ceiling(g.MeasureString("8", _floatFont).Height);
+        var textY = Math.Max(0, (h - textH) / 2);
 
         var items = new List<(string Hex, string Num)>();
         if (_counts.WaitingInput > 0) items.Add(("#D97706", _counts.WaitingInput.ToString()));
@@ -707,18 +718,18 @@ internal sealed class TellMeTrayContext : ApplicationContext
         if (items.Count == 0)
         {
             using var dotBrush = new SolidBrush(ColorTranslator.FromHtml("#94A3B8"));
-            g.FillEllipse(dotBrush, 12, dotY, 10, 10);
-            g.DrawString(_connected ? "TellMe" : "重连中", _floatFont, textBrush, 28, textY);
+            g.FillEllipse(dotBrush, S(12), dotY, dotSize, dotSize);
+            g.DrawString(_connected ? "TellMe" : "重连中", _floatFont, textBrush, S(28), textY);
             return;
         }
 
-        int x = 12;
+        int x = S(12);
         foreach (var (hex, num) in items)
         {
             using var dotBrush = new SolidBrush(ColorTranslator.FromHtml(hex));
-            g.FillEllipse(dotBrush, x, dotY, 10, 10);
-            g.DrawString(num, _floatFont, textBrush, x + 13, textY);
-            x += 13 + Math.Max(12, num.Length * 8 + 4) + 8;
+            g.FillEllipse(dotBrush, x, dotY, dotSize, dotSize);
+            g.DrawString(num, _floatFont, textBrush, x + S(14), textY);
+            x += S(14) + Math.Max(S(14), num.Length * S(9) + S(4)) + S(8);
         }
     }
 
@@ -773,7 +784,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Text = _connected ? "暂无会话记录\r\n等待 AI 工具事件上报..." : $"正在连接 TellMe Hub ({_config.HubUrl})...",
                     ForeColor = ColorTranslator.FromHtml("#64748B"),
                     Font = new Font("Segoe UI", 9.5f),
-                    Size = new Size(366, 84),
+                    Size = new Size(S(374), S(84)),
                     TextAlign = ContentAlignment.MiddleCenter,
                 });
                 return;
@@ -784,9 +795,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var (accentColor, badge) = GetVisualMeta(s);
                 var cardWrap = new Panel
                 {
-                    Width = 368,
-                    Height = 70,
-                    Margin = new Padding(0, 0, 0, 8),
+                    Width = S(376),
+                    Height = S(82),
+                    Margin = new Padding(0, 0, 0, S(8)),
                     Padding = new Padding(1),
                     BackColor = ColorTranslator.FromHtml("#E2E8F0"),
                 };
@@ -797,7 +808,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Cursor = Cursors.Hand,
                 };
                 cardWrap.Controls.Add(card);
-                card.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 5, BackColor = accentColor });
+                card.Controls.Add(new Panel { Dock = DockStyle.Left, Width = S(5), BackColor = accentColor });
 
                 var toolLabel = GetToolLabel(s.Tool);
                 var topText = string.IsNullOrWhiteSpace(s.Host) ? $"{badge} {toolLabel}" : $"{badge} {toolLabel} · {s.Host}";
@@ -806,8 +817,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Text = topText,
                     ForeColor = accentColor,
                     Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
-                    Location = new Point(12, 6),
-                    Size = new Size(322, 16),
+                    Location = new Point(S(12), S(7)),
+                    Size = new Size(S(328), S(20)),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblTop);
@@ -817,10 +828,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 {
                     Text = "X",
                     ForeColor = ColorTranslator.FromHtml("#94A3B8"),
-                    Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                     TextAlign = ContentAlignment.MiddleCenter,
-                    Location = new Point(340, 4),
-                    Size = new Size(20, 20),
+                    Location = new Point(S(346), S(5)),
+                    Size = new Size(S(22), S(22)),
                     Cursor = Cursors.Hand,
                 };
                 btnX.Click += async (_, _) => await DeleteSessionAsync(sid);
@@ -831,8 +842,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Text = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel),
                     ForeColor = ColorTranslator.FromHtml("#0F172A"),
                     Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
-                    Location = new Point(12, 23),
-                    Size = new Size(344, 18),
+                    Location = new Point(S(12), S(29)),
+                    Size = new Size(S(350), S(22)),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblTitle);
@@ -842,8 +853,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Text = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd,
                     ForeColor = ColorTranslator.FromHtml("#475569"),
                     Font = new Font("Segoe UI", 8.2f),
-                    Location = new Point(12, 43),
-                    Size = new Size(344, 18),
+                    Location = new Point(S(12), S(54)),
+                    Size = new Size(S(350), S(20)),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblSum);
@@ -915,11 +926,12 @@ internal sealed class TellMeTrayContext : ApplicationContext
         // 1) Push to Windows 10/11 Notification Center via registered AUMID WinRT Toast
         SendWindowsSystemToast(header, subtitle, s.Summary);
 
-        // 2) Light-theme sticky floating toast card
-        const int w = 356;
-        const int h = 92;
+        // 2) Light-theme sticky floating toast card (DPI-scaled)
+        var w = S(364);
+        var h = S(98);
         var form = new Form
         {
+            AutoScaleMode = AutoScaleMode.None,
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
@@ -936,15 +948,15 @@ internal sealed class TellMeTrayContext : ApplicationContext
             Cursor = Cursors.Hand,
         };
         form.Controls.Add(inner);
-        inner.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 5, BackColor = accent });
+        inner.Controls.Add(new Panel { Dock = DockStyle.Left, Width = S(5), BackColor = accent });
 
         var lblTitle = new Label
         {
             Text = header,
             ForeColor = accent,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-            Location = new Point(14, 10),
-            Size = new Size(w - 52, 20),
+            Location = new Point(S(14), S(10)),
+            Size = new Size(w - S(52), S(22)),
             AutoEllipsis = true,
         };
         inner.Controls.Add(lblTitle);
@@ -955,8 +967,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             ForeColor = ColorTranslator.FromHtml("#64748B"),
             Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleCenter,
-            Location = new Point(w - 32, 8),
-            Size = new Size(22, 22),
+            Location = new Point(w - S(32), S(8)),
+            Size = new Size(S(22), S(22)),
             Cursor = Cursors.Hand,
         };
         btnClose.Click += (_, _) => CloseFloatingToast(key);
@@ -967,8 +979,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             Text = subtitle,
             ForeColor = ColorTranslator.FromHtml("#0F172A"),
             Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            Location = new Point(14, 34),
-            Size = new Size(w - 28, 20),
+            Location = new Point(S(14), S(36)),
+            Size = new Size(w - S(28), S(22)),
             AutoEllipsis = true,
         };
         inner.Controls.Add(lblSub);
@@ -978,8 +990,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             Text = body,
             ForeColor = ColorTranslator.FromHtml("#475569"),
             Font = new Font("Segoe UI", 8.2f),
-            Location = new Point(14, 58),
-            Size = new Size(w - 28, 20),
+            Location = new Point(S(14), S(62)),
+            Size = new Size(w - S(28), S(22)),
             AutoEllipsis = true,
         };
         inner.Controls.Add(lblBody);
