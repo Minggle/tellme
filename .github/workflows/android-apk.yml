@@ -27,12 +27,13 @@ jobs:
           gradle-version: '8.10.2'
 
       - name: Restore persistent debug keystore
-        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
         env:
           ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          mkdir -p "$HOME/.android"
-          printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
 
       - name: Build Debug APK
         working-directory: android

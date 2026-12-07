@@ -819,6 +819,40 @@ export function createTellMeServer(options = {}) {
     }
   });
 
+  function transcriptHasPendingBackgroundTask(filePath) {
+    try {
+      const stat = fs.statSync(filePath);
+      const readSize = Math.min(stat.size, 65536);
+      if (readSize <= 0) return false;
+      const fd = fs.openSync(filePath, 'r');
+      let tail = '';
+      try {
+        const buf = Buffer.alloc(readSize);
+        fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+        tail = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const activeTasks = new Set();
+      for (const line of tail.split(/\r?\n/)) {
+        if (!line) continue;
+        if (line.includes('All your background tasks have been stopped')) {
+          activeTasks.clear();
+          continue;
+        }
+        for (const m of line.matchAll(/Tool is running as a background task with task id:\s*([^\s"\\]+)/g)) {
+          if (m[1]) activeTasks.add(m[1]);
+        }
+        for (const m of line.matchAll(/Task id \\?"([^"\\]+)\\?" (?:finished|was canceled|failed)/g)) {
+          if (m[1]) activeTasks.delete(m[1]);
+        }
+      }
+      return activeTasks.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
   function reconcileStaleRunningSessions() {
     try {
       const sessions = store.listSessions({ view: 'flat' });
@@ -837,7 +871,13 @@ export function createTellMeServer(options = {}) {
           if (fs.existsSync(targetPath)) {
             try {
               const stat = fs.statSync(targetPath);
-              if (now - stat.mtimeMs > 90_000 && idleSinceUpdate > 90_000) {
+              const quietMs = now - stat.mtimeMs;
+              const hasBg = transcriptHasPendingBackgroundTask(targetPath);
+              if (hasBg) {
+                if (quietMs > 30 * 60 * 1000 && idleSinceUpdate > 30 * 60 * 1000) {
+                  isStale = true;
+                }
+              } else if (quietMs > 90_000 && idleSinceUpdate > 90_000) {
                 isStale = true;
               }
             } catch {
