@@ -31,18 +31,14 @@ jobs:
       - name: Build TellMe-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-            if (Test-Path $defaultPath) {
-              $iscc = Get-Item $defaultPath
-            } else {
-              choco install innosetup -y --no-progress
-              $iscc = Get-Item $defaultPath
-            }
+          $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $isccPath = if ($cmd) { $cmd.Source } else { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $isccPath)) {
+            choco install innosetup -y --no-progress
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          & $iscc.FullName "windows\installer\TellMe.iss"
+          & $isccPath "windows\installer\TellMe.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "windows\TellMeApp\publish\TellMe.exe" "dist\TellMe.exe" -Force
 
       - name: Upload TellMe-Setup.exe Installer (All-in-One)
