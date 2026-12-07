@@ -37,6 +37,17 @@ using System.Runtime.InteropServices;
 public static class TellMeNative {
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     public extern static bool DestroyIcon(IntPtr handle);
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    public extern static int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public static void ApplyWin11RoundedCorners(IntPtr hwnd, int borderColorRef) {
+        try {
+            int pref = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(hwnd, 33, ref pref, 4);
+            DwmSetWindowAttribute(hwnd, 34, ref borderColorRef, 4);
+        } catch {}
+    }
 }
 "@
 
@@ -182,16 +193,16 @@ function Get-VisualMeta {
     $status = [string](Get-SafeProp $Session 'status' 'idle')
     $unread = [bool](Get-SafeProp $Session 'unread' $false)
     if ($status -eq 'waiting_input') {
-        return @{ Priority = 1; Color = [System.Drawing.ColorTranslator]::FromHtml('#F59E0B'); Badge = '[等待确认]' }
+        return @{ Priority = 1; Color = [System.Drawing.ColorTranslator]::FromHtml('#D97706'); Badge = '[等待确认]' }
     }
     if ($status -eq 'completed' -and $unread) {
-        return @{ Priority = 2; Color = [System.Drawing.ColorTranslator]::FromHtml('#10B981'); Badge = '[已完成]' }
+        return @{ Priority = 2; Color = [System.Drawing.ColorTranslator]::FromHtml('#059669'); Badge = '[已完成]' }
     }
     if ($status -eq 'error' -and $unread) {
-        return @{ Priority = 3; Color = [System.Drawing.ColorTranslator]::FromHtml('#EF4444'); Badge = '[异常]' }
+        return @{ Priority = 3; Color = [System.Drawing.ColorTranslator]::FromHtml('#DC2626'); Badge = '[异常]' }
     }
     if ($status -eq 'running') {
-        return @{ Priority = 4; Color = [System.Drawing.ColorTranslator]::FromHtml('#3B82F6'); Badge = '[进行中]' }
+        return @{ Priority = 4; Color = [System.Drawing.ColorTranslator]::FromHtml('#2563EB'); Badge = '[进行中]' }
     }
     return @{ Priority = 5; Color = [System.Drawing.ColorTranslator]::FromHtml('#64748B'); Badge = '[已读/空闲]' }
 }
@@ -311,9 +322,9 @@ function Show-FloatingToast {
     }
 
     $accentHex = switch ($Status) {
-        'waiting_input' { '#F59E0B' }
-        'error'         { '#EF4444' }
-        default         { '#10B981' }
+        'waiting_input' { '#D97706' }
+        'error'         { '#DC2626' }
+        default         { '#059669' }
     }
     $accentColor = [System.Drawing.ColorTranslator]::FromHtml($accentHex)
 
@@ -323,12 +334,12 @@ function Show-FloatingToast {
     $form.ShowInTaskbar = $false
     $form.TopMost = $true
     $form.Size = New-Object System.Drawing.Size($toastWidth, $toastHeight)
-    $form.BackColor = $accentColor
+    $form.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#CBD5E1')
 
     $inner = New-Object System.Windows.Forms.Panel
     $inner.Location = New-Object System.Drawing.Point(1, 1)
     $inner.Size = New-Object System.Drawing.Size(($toastWidth - 2), ($toastHeight - 2))
-    $inner.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#111827')
+    $inner.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
     $inner.Cursor = [System.Windows.Forms.Cursors]::Hand
     $form.Controls.Add($inner)
 
@@ -340,7 +351,7 @@ function Show-FloatingToast {
 
     $lblTitle = New-Object System.Windows.Forms.Label
     $lblTitle.Text = $Title
-    $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+    $lblTitle.ForeColor = $accentColor
     $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
     $lblTitle.Location = New-Object System.Drawing.Point(14, 10)
     $lblTitle.Size = New-Object System.Drawing.Size(($toastWidth - 52), 20)
@@ -349,7 +360,7 @@ function Show-FloatingToast {
 
     $btnClose = New-Object System.Windows.Forms.Label
     $btnClose.Text = 'X'
-    $btnClose.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+    $btnClose.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#64748B')
     $btnClose.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
     $btnClose.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $btnClose.Location = New-Object System.Drawing.Point(($toastWidth - 32), 8)
@@ -364,7 +375,7 @@ function Show-FloatingToast {
 
     $lblSub = New-Object System.Windows.Forms.Label
     $lblSub.Text = $Subtitle
-    $lblSub.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
+    $lblSub.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
     $lblSub.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
     $lblSub.Location = New-Object System.Drawing.Point(14, 34)
     $lblSub.Size = New-Object System.Drawing.Size(($toastWidth - 28), 20)
@@ -373,7 +384,7 @@ function Show-FloatingToast {
 
     $lblBody = New-Object System.Windows.Forms.Label
     $lblBody.Text = $Body
-    $lblBody.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+    $lblBody.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#475569')
     $lblBody.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
     $lblBody.Location = New-Object System.Drawing.Point(14, 58)
     $lblBody.Size = New-Object System.Drawing.Size(($toastWidth - 28), 20)
@@ -393,7 +404,59 @@ function Show-FloatingToast {
     $toastStack.Insert(0, @{ Key = $Key; Form = $form }) | Out-Null
     Update-ToastStackLayout
     $form.Show()
+    [TellMeNative]::ApplyWin11RoundedCorners($form.Handle, 0x00E1D5CB)
     try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}
+}
+
+function Ensure-TellMeAumid {
+    $aumid = 'TellMe.Desktop'
+    try {
+        $regPath = "HKCU:\Software\Classes\AppUserModelId\$aumid"
+        if (-not (Test-Path $regPath)) {
+            New-Item -Path $regPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'TellMe' -ErrorAction SilentlyContinue
+        $iconPath = Join-Path $PSScriptRoot 'TellMeApp\app.ico'
+        if (Test-Path -LiteralPath $iconPath) {
+            Set-ItemProperty -Path $regPath -Name 'IconUri' -Value $iconPath -ErrorAction SilentlyContinue
+        }
+        $notifReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\$aumid"
+        if (-not (Test-Path $notifReg)) {
+            New-Item -Path $notifReg -Force | Out-Null
+        }
+        Set-ItemProperty -Path $notifReg -Name 'ShowInActionCenter' -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    } catch {}
+    return $aumid
+}
+
+function Send-WindowsSystemToast {
+    param(
+        [string]$Title,
+        [string]$Line1,
+        [string]$Line2 = ''
+    )
+    try {
+        $aumid = Ensure-TellMeAumid
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+        $template = if ([string]::IsNullOrWhiteSpace($Line2)) {
+            [Windows.UI.Notifications.ToastTemplateType]::ToastText02
+        } else {
+            [Windows.UI.Notifications.ToastTemplateType]::ToastText04
+        }
+        $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($template)
+        $texts = $xml.GetElementsByTagName('text')
+        $texts.Item(0).AppendChild($xml.CreateTextNode($Title)) | Out-Null
+        $texts.Item(1).AppendChild($xml.CreateTextNode($Line1)) | Out-Null
+        if ($texts.Length -ge 3 -and -not [string]::IsNullOrWhiteSpace($Line2)) {
+            $texts.Item(2).AppendChild($xml.CreateTextNode($Line2)) | Out-Null
+        }
+        $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 function Send-TrayNotification {
@@ -419,7 +482,21 @@ function Send-TrayNotification {
     $headerTitle = if ($isRemoteHost) { "$toolLabel · $statusText [$hostName]" } else { "$toolLabel · $statusText" }
     $bodyText = if (-not [string]::IsNullOrWhiteSpace($summary)) { $summary } else { '点击卡片打开面板或点 X 手工关闭' }
 
-    # Always display sticky stacked floating toast card (matches macOS TellMeBar UX)
+    # 1) Send to Windows 10/11 Notification Center via registered AUMID WinRT Toast (fallback to BalloonTip)
+    $sentWinRt = Send-WindowsSystemToast -Title $headerTitle -Line1 $formattedTitle -Line2 $summary
+    if (-not $sentWinRt) {
+        try {
+            $tipIcon = switch ($status) {
+                'waiting_input' { [System.Windows.Forms.ToolTipIcon]::Warning }
+                'error'         { [System.Windows.Forms.ToolTipIcon]::Error }
+                default         { [System.Windows.Forms.ToolTipIcon]::Info }
+            }
+            $balloonBody = if (-not [string]::IsNullOrWhiteSpace($summary)) { "$formattedTitle`r`n$summary" } else { $formattedTitle }
+            $NotifyIcon.ShowBalloonTip(6000, $headerTitle, $balloonBody, $tipIcon)
+        } catch {}
+    }
+
+    # 2) Also display sticky stacked floating toast card
     Show-FloatingToast -Key $sessionId -Status $status -Title $headerTitle -Subtitle $formattedTitle -Body $bodyText
 }
 
@@ -456,78 +533,98 @@ $notifyIcon.Visible = $true
 # Compact Popup Form (WinForms first-class implementation + optional WebView2 enhancement)
 $popup = New-Object System.Windows.Forms.Form
 $popup.Text = 'TellMe'
-$popup.Size = New-Object System.Drawing.Size(390, 510)
+$popup.Size = New-Object System.Drawing.Size(408, 536)
 $popup.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $popup.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $popup.ShowInTaskbar = $false
 $popup.TopMost = $true
-$popup.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
-$popup.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+$popup.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+$popup.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
 
 $borderPanel = New-Object System.Windows.Forms.Panel
 $borderPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
 $borderPanel.Padding = New-Object System.Windows.Forms.Padding(1)
-$borderPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+$borderPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#CBD5E1')
 $popup.Controls.Add($borderPanel)
 
 $rootPanel = New-Object System.Windows.Forms.Panel
 $rootPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
-$rootPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$rootPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
 $borderPanel.Controls.Add($rootPanel)
 
-# Header Bar
+# Header Bar (2 rows, light theme, no overlap & DPI-safe)
 $headerPanel = New-Object System.Windows.Forms.Panel
 $headerPanel.Dock = [System.Windows.Forms.DockStyle]::Top
-$headerPanel.Height = 46
-$headerPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#131A26')
+$headerPanel.Height = 77
+$headerPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
 $rootPanel.Controls.Add($headerPanel)
+
+$headerDivider = New-Object System.Windows.Forms.Panel
+$headerDivider.Dock = [System.Windows.Forms.DockStyle]::Bottom
+$headerDivider.Height = 1
+$headerDivider.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
+$headerPanel.Controls.Add($headerDivider)
 
 $titleLabel = New-Object System.Windows.Forms.Label
 $titleLabel.Text = 'TellMe'
 $titleLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
-$titleLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
-$titleLabel.Location = New-Object System.Drawing.Point(12, 12)
+$titleLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
+$titleLabel.Location = New-Object System.Drawing.Point(12, 8)
 $titleLabel.AutoSize = $true
 $headerPanel.Controls.Add($titleLabel)
 
 $summaryLabel = New-Object System.Windows.Forms.Label
 $summaryLabel.Text = '空闲'
 $summaryLabel.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
-$summaryLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
-$summaryLabel.Location = New-Object System.Drawing.Point(72, 15)
-$summaryLabel.Size = New-Object System.Drawing.Size(120, 18)
+$summaryLabel.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#475569')
+$summaryLabel.Location = New-Object System.Drawing.Point(82, 11)
+$summaryLabel.Size = New-Object System.Drawing.Size(312, 20)
+$summaryLabel.AutoEllipsis = $true
 $headerPanel.Controls.Add($summaryLabel)
 
+$actionRow = New-Object System.Windows.Forms.FlowLayoutPanel
+$actionRow.Location = New-Object System.Drawing.Point(10, 38)
+$actionRow.Size = New-Object System.Drawing.Size(386, 32)
+$actionRow.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$actionRow.WrapContents = $false
+$actionRow.Margin = New-Object System.Windows.Forms.Padding(0)
+$actionRow.Padding = New-Object System.Windows.Forms.Padding(0)
+$actionRow.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
+$headerPanel.Controls.Add($actionRow)
+
 function New-HeaderButton {
-    param([string]$Text, [int]$X, [int]$W)
+    param([string]$Text, [int]$W)
     $btn = New-Object System.Windows.Forms.Button
     $btn.Text = $Text
-    $btn.Location = New-Object System.Drawing.Point($X, 9)
     $btn.Size = New-Object System.Drawing.Size($W, 28)
+    $btn.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+    $btn.Padding = New-Object System.Windows.Forms.Padding(0)
+    $btn.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btn.FlatAppearance.BorderSize = 1
-    $btn.FlatAppearance.BorderColor = [System.Drawing.ColorTranslator]::FromHtml('#334155')
-    $btn.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
-    $btn.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
-    $btn.Font = New-Object System.Drawing.Font('Segoe UI', 8)
+    $btn.FlatAppearance.BorderColor = [System.Drawing.ColorTranslator]::FromHtml('#CBD5E1')
+    $btn.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F1F5F9')
+    $btn.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
+    $btn.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
     return $btn
 }
 
-$btnReadAll = New-HeaderButton -Text '已读' -X 176 -W 44
-$btnPair    = New-HeaderButton -Text '手机' -X 224 -W 44
-$btnMute    = New-HeaderButton -Text '静音' -X 272 -W 44
-$btnWeb     = New-HeaderButton -Text '看板' -X 320 -W 40
-$btnPin     = New-HeaderButton -Text '钉'   -X 362 -W 22
-$headerPanel.Controls.Add($btnReadAll)
-$headerPanel.Controls.Add($btnPair)
-$headerPanel.Controls.Add($btnMute)
-$headerPanel.Controls.Add($btnWeb)
-$headerPanel.Controls.Add($btnPin)
+$btnReadAll = New-HeaderButton -Text '已读' -W 70
+$btnPair    = New-HeaderButton -Text '手机' -W 70
+$btnMute    = New-HeaderButton -Text '静音' -W 70
+$btnWeb     = New-HeaderButton -Text '看板' -W 70
+$btnPin     = New-HeaderButton -Text '钉住' -W 66
+$btnPin.Margin = New-Object System.Windows.Forms.Padding(0)
+$actionRow.Controls.Add($btnReadAll)
+$actionRow.Controls.Add($btnPair)
+$actionRow.Controls.Add($btnMute)
+$actionRow.Controls.Add($btnWeb)
+$actionRow.Controls.Add($btnPin)
 
 # Body container (WinForms native list by default; optional WebView2 if assembly available)
 $bodyPanel = New-Object System.Windows.Forms.Panel
 $bodyPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
-$bodyPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$bodyPanel.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
 $rootPanel.Controls.Add($bodyPanel)
 $bodyPanel.BringToFront()
 
@@ -536,9 +633,106 @@ $sessionFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
 $sessionFlow.AutoScroll = $true
 $sessionFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
 $sessionFlow.WrapContents = $false
-$sessionFlow.Padding = New-Object System.Windows.Forms.Padding(8)
-$sessionFlow.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#0B0F17')
+$sessionFlow.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 8)
+$sessionFlow.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
 $bodyPanel.Controls.Add($sessionFlow)
+
+# Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, clamped to WorkingArea)
+$floatForm = New-Object System.Windows.Forms.Form
+$floatForm.Text = 'TellMeWidget'
+$floatForm.Size = New-Object System.Drawing.Size(96, 34)
+$floatForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$floatForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$floatForm.ShowInTaskbar = $false
+$floatForm.TopMost = $true
+$floatForm.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
+$floatForm.Opacity = 0.97
+
+$floatInner = New-Object System.Windows.Forms.Panel
+$floatInner.Dock = [System.Windows.Forms.DockStyle]::Fill
+$floatInner.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
+$floatInner.Cursor = [System.Windows.Forms.Cursors]::Hand
+$floatForm.Controls.Add($floatInner)
+
+$floatFont = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$floatInner.Add_Paint({
+    param($sender, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+
+    $h = $sender.ClientSize.Height
+    $dotY = [int](($h - 10) / 2)
+    $textY = [int](($h - 17) / 2)
+
+    $c = $appState.Counts
+    $items = New-Object System.Collections.Generic.List[hashtable]
+    if ([int]$c.waiting_input -gt 0)    { $items.Add(@{ Hex = '#D97706'; Num = "$([int]$c.waiting_input)" }) }
+    if ([int]$c.completed_unread -gt 0) { $items.Add(@{ Hex = '#059669'; Num = "$([int]$c.completed_unread)" }) }
+    if ([int]$c.error_unread -gt 0)     { $items.Add(@{ Hex = '#DC2626'; Num = "$([int]$c.error_unread)" }) }
+    if ([int]$c.running -gt 0)          { $items.Add(@{ Hex = '#2563EB'; Num = "$([int]$c.running)" }) }
+
+    $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#0F172A'))
+    try {
+        if ($items.Count -eq 0) {
+            $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#94A3B8'))
+            try { $g.FillEllipse($dotBrush, 12, $dotY, 10, 10) } finally { $dotBrush.Dispose() }
+            $lbl = if ($appState.Connected) { 'TellMe' } else { '重连中' }
+            $g.DrawString($lbl, $floatFont, $textBrush, 28, $textY)
+        } else {
+            $x = 12
+            foreach ($it in $items) {
+                $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml($it.Hex))
+                try { $g.FillEllipse($dotBrush, $x, $dotY, 10, 10) } finally { $dotBrush.Dispose() }
+                $g.DrawString($it.Num, $floatFont, $textBrush, ($x + 13), $textY)
+                $numW = [Math]::Max(12, $it.Num.Length * 8 + 4)
+                $x += 13 + $numW + 8
+            }
+        }
+    } finally {
+        $textBrush.Dispose()
+    }
+})
+
+function Clamp-FloatLocation {
+    param([int]$X, [int]$Y)
+    $pt = New-Object System.Drawing.Point(($X + [int]($floatForm.Width / 2)), ($Y + [int]($floatForm.Height / 2)))
+    $wa = [System.Windows.Forms.Screen]::FromPoint($pt).WorkingArea
+    $clampedX = [Math]::Max($wa.Left + 4, [Math]::Min($X, $wa.Right - $floatForm.Width - 4))
+    $clampedY = [Math]::Max($wa.Top + 4, [Math]::Min($Y, $wa.Bottom - $floatForm.Height - 4))
+    return (New-Object System.Drawing.Point($clampedX, $clampedY))
+}
+
+function Update-FloatPillLayout {
+    $c = $appState.Counts
+    $nums = @()
+    if ([int]$c.waiting_input -gt 0)    { $nums += "$([int]$c.waiting_input)" }
+    if ([int]$c.completed_unread -gt 0) { $nums += "$([int]$c.completed_unread)" }
+    if ([int]$c.error_unread -gt 0)     { $nums += "$([int]$c.error_unread)" }
+    if ([int]$c.running -gt 0)          { $nums += "$([int]$c.running)" }
+
+    if ($nums.Count -eq 0) {
+        $targetW = 96
+    } else {
+        $calcW = 12
+        foreach ($n in $nums) {
+            $calcW += 13 + [Math]::Max(12, $n.Length * 8 + 4) + 8
+        }
+        $targetW = [Math]::Max(54, $calcW + 4)
+    }
+
+    if ($floatForm.Width -ne $targetW) {
+        $rightEdge = $floatForm.Right
+        $floatForm.Width = $targetW
+        $floatForm.Location = Clamp-FloatLocation -X ($rightEdge - $targetW) -Y $floatForm.Top
+    }
+    $floatInner.Invalidate()
+}
+
+$initWa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$floatForm.Location = New-Object System.Drawing.Point(($initWa.Right - $floatForm.Width - 20), ($initWa.Bottom - $floatForm.Height - 24))
+$floatForm.Show()
+[TellMeNative]::ApplyWin11RoundedCorners($floatForm.Handle, 0x00E1D5CB)
 
 # Optional WebView2 enhancement when WebView2 WinForms assemblies are explicitly available
 $webViewControl = $null
@@ -606,6 +800,9 @@ function Update-TrayIndicator {
     $summaryLabel.Text = "$stateText$muteText"
     $btnMute.Text = if ($appState.Muted) { '解音' } else { '静音' }
 
+    # Sync desktop floating pill indicator (colored dots + counts)
+    Update-FloatPillLayout
+
     $tip = "TellMe ($connText)$muteText - $stateText"
     if ($tip.Length -gt 63) {
         $tip = $tip.Substring(0, 60) + '...'
@@ -627,9 +824,9 @@ function Render-SessionList {
         if ($sessions.Count -eq 0) {
             $emptyLbl = New-Object System.Windows.Forms.Label
             $emptyLbl.Text = if ($appState.Connected) { "暂无会话记录`r`n等待 AI 工具事件上报..." } else { "正在连接 TellMe Hub ($($appState.Config.HubUrl))..." }
-            $emptyLbl.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+            $emptyLbl.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#64748B')
             $emptyLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-            $emptyLbl.Size = New-Object System.Drawing.Size(356, 80)
+            $emptyLbl.Size = New-Object System.Drawing.Size(366, 80)
             $emptyLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
             $sessionFlow.Controls.Add($emptyLbl)
             return
@@ -637,12 +834,18 @@ function Render-SessionList {
 
         foreach ($s in $sessions) {
             $meta = Get-VisualMeta $s
+            $cardWrap = New-Object System.Windows.Forms.Panel
+            $cardWrap.Width = 368
+            $cardWrap.Height = 70
+            $cardWrap.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+            $cardWrap.Padding = New-Object System.Windows.Forms.Padding(1)
+            $cardWrap.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
+
             $card = New-Object System.Windows.Forms.Panel
-            $card.Width = 356
-            $card.Height = 68
-            $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
-            $card.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#131A26')
+            $card.Dock = [System.Windows.Forms.DockStyle]::Fill
+            $card.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
             $card.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $cardWrap.Controls.Add($card)
 
             $bar = New-Object System.Windows.Forms.Panel
             $bar.Dock = [System.Windows.Forms.DockStyle]::Left
@@ -660,16 +863,17 @@ function Render-SessionList {
             $lblTop.ForeColor = $meta.Color
             $lblTop.Font = New-Object System.Drawing.Font('Segoe UI', 8.2, [System.Drawing.FontStyle]::Bold)
             $lblTop.Location = New-Object System.Drawing.Point(12, 6)
-            $lblTop.Size = New-Object System.Drawing.Size(312, 16)
+            $lblTop.Size = New-Object System.Drawing.Size(322, 16)
+            $lblTop.AutoEllipsis = $true
             $card.Controls.Add($lblTop)
 
             $sid = [string]$s.id
             $btnDismiss = New-Object System.Windows.Forms.Label
             $btnDismiss.Text = 'X'
-            $btnDismiss.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#64748B')
+            $btnDismiss.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
             $btnDismiss.Font = New-Object System.Drawing.Font('Segoe UI', 8.2, [System.Drawing.FontStyle]::Bold)
             $btnDismiss.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-            $btnDismiss.Location = New-Object System.Drawing.Point(330, 4)
+            $btnDismiss.Location = New-Object System.Drawing.Point(340, 4)
             $btnDismiss.Size = New-Object System.Drawing.Size(20, 20)
             $btnDismiss.Cursor = [System.Windows.Forms.Cursors]::Hand
             $btnDismiss.Tag = $sid
@@ -697,20 +901,20 @@ function Render-SessionList {
             $titleText = Format-ProjectSessionTitle -RawTitle $rawTitleText -Cwd $rawCwdText -FallbackLabel $toolText
             $lblTitle = New-Object System.Windows.Forms.Label
             $lblTitle.Text = $titleText
-            $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#F8FAFC')
+            $lblTitle.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
             $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9.2, [System.Drawing.FontStyle]::Bold)
             $lblTitle.Location = New-Object System.Drawing.Point(12, 23)
-            $lblTitle.Size = New-Object System.Drawing.Size(336, 18)
+            $lblTitle.Size = New-Object System.Drawing.Size(344, 18)
             $lblTitle.AutoEllipsis = $true
             $card.Controls.Add($lblTitle)
 
             $sumText = if ($s.PSObject.Properties['summary'] -and $s.summary) { [string]$s.summary } elseif ($rawCwdText) { $rawCwdText } else { '' }
             $lblSum = New-Object System.Windows.Forms.Label
             $lblSum.Text = $sumText
-            $lblSum.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#94A3B8')
+            $lblSum.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#475569')
             $lblSum.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
             $lblSum.Location = New-Object System.Drawing.Point(12, 43)
-            $lblSum.Size = New-Object System.Drawing.Size(336, 18)
+            $lblSum.Size = New-Object System.Drawing.Size(344, 18)
             $lblSum.AutoEllipsis = $true
             $card.Controls.Add($lblSum)
 
@@ -720,7 +924,8 @@ function Render-SessionList {
                 if (-not [string]::IsNullOrWhiteSpace($id)) {
                     # Auto-hide popup when focusing target AI tool window
                     $appState.Pinned = $false
-                    $btnPin.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+                    $btnPin.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F1F5F9')
+                    $btnPin.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
                     $popup.Hide()
                     Invoke-TellMeApi -Config $appState.Config -Method 'POST' -Path "/api/sessions/$([Uri]::EscapeDataString($id))/focus" | Out-Null
                     $fresh = Invoke-TellMeApi -Config $appState.Config -Method 'GET' -Path '/api/sessions?view=flat'
@@ -740,7 +945,7 @@ function Render-SessionList {
                 $ctrl.Add_Click($clickAction)
             }
 
-            $sessionFlow.Controls.Add($card)
+            $sessionFlow.Controls.Add($cardWrap)
         }
     } finally {
         $sessionFlow.ResumeLayout()
@@ -748,13 +953,33 @@ function Render-SessionList {
 }
 
 function Show-PopupWindow {
-    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $x = [Math]::Max($workArea.Left + 8, $workArea.Right - $popup.Width - 12)
-    $y = [Math]::Max($workArea.Top + 8, $workArea.Bottom - $popup.Height - 12)
+    param([bool]$AnchorToFloat = $false)
+    if ($AnchorToFloat -and $null -ne $floatForm -and $floatForm.Visible) {
+        $scr = [System.Windows.Forms.Screen]::FromControl($floatForm)
+        $workArea = $scr.WorkingArea
+        $x = $floatForm.Right - $popup.Width
+        if ($x -lt ($workArea.Left + 8)) { $x = $floatForm.Left }
+        $x = [Math]::Max($workArea.Left + 8, [Math]::Min($x, $workArea.Right - $popup.Width - 8))
+
+        $yAbove = $floatForm.Top - $popup.Height - 8
+        $yBelow = $floatForm.Bottom + 8
+        if ($yAbove -ge ($workArea.Top + 8)) {
+            $y = $yAbove
+        } elseif (($yBelow + $popup.Height) -le ($workArea.Bottom - 8)) {
+            $y = $yBelow
+        } else {
+            $y = [Math]::Max($workArea.Top + 8, $workArea.Bottom - $popup.Height - 12)
+        }
+    } else {
+        $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $x = [Math]::Max($workArea.Left + 8, $workArea.Right - $popup.Width - 12)
+        $y = [Math]::Max($workArea.Top + 8, $workArea.Bottom - $popup.Height - 12)
+    }
     $popup.Location = New-Object System.Drawing.Point($x, $y)
 
     if (-not $popup.Visible) {
         $popup.Show()
+        [TellMeNative]::ApplyWin11RoundedCorners($popup.Handle, 0x00E1D5CB)
     }
     $popup.Activate()
     Render-SessionList
@@ -800,15 +1025,19 @@ $btnPair.Add_Click({
 
 $btnPin.Add_Click({
     $appState.Pinned = -not $appState.Pinned
-    $btnPin.BackColor = if ($appState.Pinned) {
-        [System.Drawing.ColorTranslator]::FromHtml('#3B82F6')
+    if ($appState.Pinned) {
+        $btnPin.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#2563EB')
+        $btnPin.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#FFFFFF')
     } else {
-        [System.Drawing.ColorTranslator]::FromHtml('#1E293B')
+        $btnPin.BackColor = [System.Drawing.ColorTranslator]::FromHtml('#F1F5F9')
+        $btnPin.ForeColor = [System.Drawing.ColorTranslator]::FromHtml('#0F172A')
     }
 })
 
 $popup.Add_Deactivate({
     if (-not $appState.Pinned) {
+        $cur = [System.Windows.Forms.Cursor]::Position
+        if ($null -ne $floatForm -and $floatForm.Visible -and $floatForm.Bounds.Contains($cur)) { return }
         $popup.Hide()
     }
 })
@@ -816,6 +1045,10 @@ $popup.Add_Deactivate({
 # Tray Context Menu
 $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen    = $contextMenu.Items.Add('打开紧凑面板')
+$miFloat   = New-Object System.Windows.Forms.ToolStripMenuItem('显示桌面悬浮条')
+$miFloat.Checked = $true
+$contextMenu.Items.Add($miFloat) | Out-Null
+$miResetFloat = $contextMenu.Items.Add('重置悬浮条位置')
 $miPair    = $contextMenu.Items.Add('手机扫码对接 (Web / APK)')
 $miBrowser = $contextMenu.Items.Add('在浏览器打开完整看板')
 $miTest    = $contextMenu.Items.Add('发送测试通知')
@@ -825,6 +1058,16 @@ $contextMenu.Items.Add('-') | Out-Null
 $miExit    = $contextMenu.Items.Add('退出 TellMeTray')
 
 $miOpen.Add_Click({ Show-PopupWindow })
+$miFloat.Add_Click({
+    $miFloat.Checked = -not $miFloat.Checked
+    if ($miFloat.Checked) { $floatForm.Show() } else { $floatForm.Hide() }
+})
+$miResetFloat.Add_Click({
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $floatForm.Location = New-Object System.Drawing.Point(($wa.Right - $floatForm.Width - 20), ($wa.Bottom - $floatForm.Height - 24))
+    $miFloat.Checked = $true
+    $floatForm.Show()
+})
 $miPair.Add_Click({ $btnPair.PerformClick() })
 $miBrowser.Add_Click({
     $url = Build-TellMeUrl -BaseUrl $appState.Config.HubUrl -Path '/' -TokenValue $appState.Config.Token
@@ -845,19 +1088,47 @@ $miTest.Add_Click({
 $miReadAll.Add_Click({ $btnReadAll.PerformClick() })
 $miMute.Add_Click({ $btnMute.PerformClick() })
 
-# Hover-to-open support on tray icon (matches macOS TellMeBar hover UX)
+# Hover-to-open support on tray icon (guards against stealing focus from right-click menu)
+$appState.MenuOpen = $false
+$appState.LastHoverPos = [System.Drawing.Point]::Empty
+
 $hoverOpenTimer = New-Object System.Windows.Forms.Timer
 $hoverOpenTimer.Interval = 320
 $hoverOpenTimer.Add_Tick({
     $hoverOpenTimer.Stop()
-    if (-not $popup.Visible) {
-        Show-PopupWindow
-    }
+    if ($appState.MenuOpen -or $contextMenu.Visible -or $popup.Visible) { return }
+    if ([System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return }
+    $cur = [System.Windows.Forms.Cursor]::Position
+    $last = $appState.LastHoverPos
+    if ([Math]::Abs($cur.X - $last.X) -gt 24 -or [Math]::Abs($cur.Y - $last.Y) -gt 24) { return }
+    Show-PopupWindow
+})
+
+$contextMenu.Add_Opening({
+    $appState.MenuOpen = $true
+    $hoverOpenTimer.Stop()
+})
+$contextMenu.Add_Closed({
+    $appState.MenuOpen = $false
+    $hoverOpenTimer.Stop()
 })
 
 $notifyIcon.ContextMenuStrip = $contextMenu
+$notifyIcon.Add_MouseDown({
+    param($sender, $e)
+    $hoverOpenTimer.Stop()
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+        $appState.MenuOpen = $true
+        if ($popup.Visible -and -not $appState.Pinned) {
+            $popup.Hide()
+        }
+    }
+})
 $notifyIcon.Add_MouseMove({
-    if (-not $popup.Visible -and -not $hoverOpenTimer.Enabled) {
+    if ($appState.MenuOpen -or $contextMenu.Visible -or $popup.Visible) { return }
+    if ([System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return }
+    $appState.LastHoverPos = [System.Windows.Forms.Cursor]::Position
+    if (-not $hoverOpenTimer.Enabled) {
         $hoverOpenTimer.Start()
     }
 })
@@ -872,6 +1143,109 @@ $notifyIcon.Add_MouseClick({
         }
     }
 })
+
+$notifyIcon.Add_BalloonTipClicked({
+    Show-PopupWindow
+})
+
+# Desktop Floating Pill hover-to-open, drag-to-move, auto-hide on leave
+$appState.FloatDragging = $false
+$appState.FloatMoved = $false
+$appState.FloatDragOrigin = [System.Drawing.Point]::Empty
+$appState.FloatFormOrigin = [System.Drawing.Point]::Empty
+$appState.FloatOpenedPopup = $false
+
+$floatHoverTimer = New-Object System.Windows.Forms.Timer
+$floatHoverTimer.Interval = 180
+$floatHoverTimer.Add_Tick({
+    $floatHoverTimer.Stop()
+    if ($appState.FloatDragging -or $appState.MenuOpen -or $contextMenu.Visible) { return }
+    if (-not $floatForm.Visible) { return }
+    $cur = [System.Windows.Forms.Cursor]::Position
+    if (-not $floatForm.Bounds.Contains($cur)) { return }
+    if (-not $popup.Visible) {
+        $appState.FloatOpenedPopup = $true
+        Show-PopupWindow -AnchorToFloat $true
+    }
+})
+
+$floatLeaveTimer = New-Object System.Windows.Forms.Timer
+$floatLeaveTimer.Interval = 280
+$floatLeaveTimer.Add_Tick({
+    if (-not $popup.Visible -or $appState.Pinned -or $appState.MenuOpen -or $contextMenu.Visible) { return }
+    if (-not $appState.FloatOpenedPopup) { return }
+    $cur = [System.Windows.Forms.Cursor]::Position
+    $pBounds = [System.Drawing.Rectangle]::Inflate($popup.Bounds, 14, 14)
+    $fBounds = [System.Drawing.Rectangle]::Inflate($floatForm.Bounds, 14, 14)
+    if (-not $pBounds.Contains($cur) -and -not $fBounds.Contains($cur)) {
+        $appState.FloatOpenedPopup = $false
+        $popup.Hide()
+    }
+})
+$floatLeaveTimer.Start()
+
+$floatHoverHandler = {
+    if ($appState.FloatDragging -or $appState.MenuOpen -or $contextMenu.Visible) { return }
+    if (-not $popup.Visible -and -not $floatHoverTimer.Enabled) {
+        $floatHoverTimer.Start()
+    }
+}
+$floatMouseDown = {
+    param($sender, $e)
+    $floatHoverTimer.Stop()
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        $appState.FloatDragging = $true
+        $appState.FloatMoved = $false
+        $appState.FloatDragOrigin = [System.Windows.Forms.Cursor]::Position
+        $appState.FloatFormOrigin = $floatForm.Location
+    } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+        $appState.MenuOpen = $true
+        $contextMenu.Show([System.Windows.Forms.Cursor]::Position)
+    }
+}
+$floatMouseMove = {
+    param($sender, $e)
+    if ($appState.FloatDragging) {
+        $cur = [System.Windows.Forms.Cursor]::Position
+        $dx = $cur.X - $appState.FloatDragOrigin.X
+        $dy = $cur.Y - $appState.FloatDragOrigin.Y
+        if ([Math]::Abs($dx) -gt 4 -or [Math]::Abs($dy) -gt 4) {
+            $appState.FloatMoved = $true
+            if ($popup.Visible -and -not $appState.Pinned) { $popup.Hide() }
+            $floatForm.Location = Clamp-FloatLocation -X ($appState.FloatFormOrigin.X + $dx) -Y ($appState.FloatFormOrigin.Y + $dy)
+        }
+    } else {
+        if (-not $appState.MenuOpen -and -not $contextMenu.Visible -and -not $popup.Visible -and -not $floatHoverTimer.Enabled) {
+            $floatHoverTimer.Start()
+        }
+    }
+}
+$floatMouseUp = {
+    param($sender, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $appState.FloatDragging) {
+        $wasMoved = $appState.FloatMoved
+        $appState.FloatDragging = $false
+        $appState.FloatMoved = $false
+        if ($wasMoved) {
+            $floatForm.Location = Clamp-FloatLocation -X $floatForm.Left -Y $floatForm.Top
+        } else {
+            if ($popup.Visible) {
+                $appState.FloatOpenedPopup = $false
+                $popup.Hide()
+            } else {
+                $appState.FloatOpenedPopup = $true
+                Show-PopupWindow -AnchorToFloat $true
+            }
+        }
+    }
+}
+
+foreach ($fc in @($floatForm, $floatInner)) {
+    $fc.Add_MouseEnter($floatHoverHandler)
+    $fc.Add_MouseDown($floatMouseDown)
+    $fc.Add_MouseMove($floatMouseMove)
+    $fc.Add_MouseUp($floatMouseUp)
+}
 
 # Background SSE + Polling Worker Runspace
 $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
@@ -1062,9 +1436,13 @@ $appContext = New-Object System.Windows.Forms.ApplicationContext
 $miExit.Add_Click({
     $shared.Stop = $true
     $uiTimer.Stop()
+    $hoverOpenTimer.Stop()
+    $floatHoverTimer.Stop()
+    $floatLeaveTimer.Stop()
     Close-AllFloatingToasts
     $notifyIcon.Visible = $false
     $notifyIcon.Dispose()
+    try { $floatForm.Close(); $floatForm.Dispose() } catch {}
     $popup.Close()
     $appContext.ExitThread()
 })
@@ -1074,8 +1452,12 @@ try {
 } finally {
     $shared.Stop = $true
     $uiTimer.Stop()
+    try { $hoverOpenTimer.Stop() } catch {}
+    try { $floatHoverTimer.Stop() } catch {}
+    try { $floatLeaveTimer.Stop() } catch {}
     Close-AllFloatingToasts
     $notifyIcon.Visible = $false
+    try { $floatForm.Close(); $floatForm.Dispose() } catch {}
     if ($appState.CurrentHandle -ne [IntPtr]::Zero) {
         [TellMeNative]::DestroyIcon($appState.CurrentHandle) | Out-Null
     }

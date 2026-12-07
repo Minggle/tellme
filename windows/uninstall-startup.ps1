@@ -36,7 +36,10 @@ if (Test-Path -LiteralPath $runKey) {
     }
 }
 
-# Stop running TellMe processes (Tray, Notification Watcher, Hub)
+# Stop running TellMe processes (Native TellMe.exe, Tray, Notification Watcher, Hub)
+try {
+    Get-Process -Name 'TellMe' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+} catch {}
 try {
     $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
     if ($null -eq $procs) {

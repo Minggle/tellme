@@ -293,6 +293,7 @@ const els = {
   pairTargetBark: document.getElementById('pair-target-bark'),
   pairQrSection: document.getElementById('pair-qr-section'),
   pairApkDownload: document.getElementById('pair-apk-download'),
+  pairApkDlQr: document.getElementById('pair-apk-dl-qr'),
   pairBarkSection: document.getElementById('pair-bark-section'),
   barkEnabledInput: document.getElementById('bark-enabled-input'),
   barkUrlInput: document.getElementById('bark-url-input'),
@@ -1231,6 +1232,17 @@ function renderPairPanelContent() {
   }
   if (els.pairApkDownload) {
     els.pairApkDownload.classList.toggle('hidden', !isApk);
+    if (isApk && els.pairApkDlQr && !els.pairApkDlQr.dataset.rendered) {
+      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android.apk';
+      try {
+        els.pairApkDlQr.innerHTML = generateQrSvg(apkDownloadUrl, {
+          ariaLabel: `扫码下载 TellMe 安卓 APK ${apkDownloadUrl}`,
+        });
+        els.pairApkDlQr.dataset.rendered = '1';
+      } catch (err) {
+        els.pairApkDlQr.innerHTML = `<div class="qr-unavailable">下载码生成失败：${escapeHtml(err.message)}</div>`;
+      }
+    }
   }
   if (isBark) {
     loadBarkSettings();

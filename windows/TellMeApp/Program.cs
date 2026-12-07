@@ -157,19 +157,39 @@ internal sealed class TellMeTrayContext : ApplicationContext
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool DestroyIcon(IntPtr handle);
 
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private static void ApplyWin11RoundedCorners(IntPtr hwnd, int borderColorRef = 0x00E1D5CB)
+    {
+        try
+        {
+            int pref = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(hwnd, 33, ref pref, sizeof(int));
+            DwmSetWindowAttribute(hwnd, 34, ref borderColorRef, sizeof(int));
+        }
+        catch { }
+    }
+
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "TellMe";
 
     private TellMeConfig _config;
     private readonly NotifyIcon _notifyIcon;
     private readonly Form _popup;
+    private readonly Form _floatForm;
+    private readonly Panel _floatInner;
+    private readonly Font _floatFont = new("Segoe UI", 9f, FontStyle.Bold);
     private readonly FlowLayoutPanel _sessionFlow;
     private readonly Label _summaryLabel;
     private readonly Button _btnMute;
     private readonly Button _btnPin;
     private readonly ToolStripMenuItem _miStartup;
+    private readonly ToolStripMenuItem _miFloat;
     private readonly System.Windows.Forms.Timer _uiTimer;
     private readonly System.Windows.Forms.Timer _hoverOpenTimer;
+    private readonly System.Windows.Forms.Timer _floatHoverTimer;
+    private readonly System.Windows.Forms.Timer _floatLeaveTimer;
 
     private readonly ConcurrentQueue<(string Type, string Data)> _queue = new();
     private CancellationTokenSource _cts = new();
@@ -180,6 +200,13 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private bool _muted;
     private bool _connected;
     private bool _pinned;
+    private bool _menuOpen;
+    private bool _floatDragging;
+    private bool _floatMoved;
+    private bool _floatOpenedPopup;
+    private Point _floatDragOrigin = Point.Empty;
+    private Point _floatFormOrigin = Point.Empty;
+    private Point _lastHoverPos = Point.Empty;
     private IntPtr _currentIconHandle = IntPtr.Zero;
     private string _currentColorHex = "";
 
@@ -190,48 +217,49 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _notifyIcon = new NotifyIcon { Visible = true, Text = "TellMe - 连接中..." };
         UpdateTrayDotIcon("#64748B");
 
-        // Frameless compact popup
+        // Frameless compact popup (Windows 11 light theme)
         _popup = new Form
         {
             Text = "TellMe",
-            Size = new Size(394, 520),
+            Size = new Size(408, 536),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
             TopMost = true,
-            BackColor = ColorTranslator.FromHtml("#0B0F17"),
-            ForeColor = ColorTranslator.FromHtml("#F8FAFC"),
+            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
+            ForeColor = ColorTranslator.FromHtml("#0F172A"),
         };
 
         var border = new Panel
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(1),
-            BackColor = ColorTranslator.FromHtml("#1E293B"),
+            BackColor = ColorTranslator.FromHtml("#CBD5E1"),
         };
         _popup.Controls.Add(border);
 
         var root = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = ColorTranslator.FromHtml("#0B0F17"),
+            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
         };
         border.Controls.Add(root);
 
         var header = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 46,
-            BackColor = ColorTranslator.FromHtml("#131A26"),
+            Height = 77,
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
         };
         root.Controls.Add(header);
+        header.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = ColorTranslator.FromHtml("#E2E8F0") });
 
         var titleLbl = new Label
         {
             Text = "TellMe",
             Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            ForeColor = ColorTranslator.FromHtml("#F8FAFC"),
-            Location = new Point(12, 12),
+            ForeColor = ColorTranslator.FromHtml("#0F172A"),
+            Location = new Point(12, 8),
             AutoSize = true,
         };
         header.Controls.Add(titleLbl);
@@ -240,18 +268,32 @@ internal sealed class TellMeTrayContext : ApplicationContext
         {
             Text = "空闲",
             Font = new Font("Segoe UI", 8.5f),
-            ForeColor = ColorTranslator.FromHtml("#94A3B8"),
-            Location = new Point(72, 15),
-            Size = new Size(100, 18),
+            ForeColor = ColorTranslator.FromHtml("#475569"),
+            Location = new Point(82, 11),
+            Size = new Size(312, 20),
+            AutoEllipsis = true,
         };
         header.Controls.Add(_summaryLabel);
 
-        var btnReadAll = CreateHeaderButton("已读", 176, 44);
-        var btnPair = CreateHeaderButton("手机", 224, 44);
-        _btnMute = CreateHeaderButton("静音", 272, 44);
-        var btnWeb = CreateHeaderButton("看板", 320, 42);
-        _btnPin = CreateHeaderButton("钉", 365, 22);
-        header.Controls.AddRange(new Control[] { btnReadAll, btnPair, _btnMute, btnWeb, _btnPin });
+        var actionRow = new FlowLayoutPanel
+        {
+            Location = new Point(10, 38),
+            Size = new Size(386, 32),
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
+        };
+        header.Controls.Add(actionRow);
+
+        var btnReadAll = CreateHeaderButton("已读", 70);
+        var btnPair = CreateHeaderButton("手机", 70);
+        _btnMute = CreateHeaderButton("静音", 70);
+        var btnWeb = CreateHeaderButton("看板", 70);
+        _btnPin = CreateHeaderButton("钉住", 66);
+        _btnPin.Margin = new Padding(0);
+        actionRow.Controls.AddRange(new Control[] { btnReadAll, btnPair, _btnMute, btnWeb, _btnPin });
 
         _sessionFlow = new FlowLayoutPanel
         {
@@ -259,11 +301,37 @@ internal sealed class TellMeTrayContext : ApplicationContext
             AutoScroll = true,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
-            Padding = new Padding(8),
-            BackColor = ColorTranslator.FromHtml("#0B0F17"),
+            Padding = new Padding(10, 8, 10, 8),
+            BackColor = ColorTranslator.FromHtml("#F8FAFC"),
         };
         root.Controls.Add(_sessionFlow);
         _sessionFlow.BringToFront();
+
+        // Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, clamped to WorkingArea)
+        _floatForm = new Form
+        {
+            Text = "TellMeWidget",
+            Size = new Size(96, 34),
+            FormBorderStyle = FormBorderStyle.None,
+            StartPosition = FormStartPosition.Manual,
+            ShowInTaskbar = false,
+            TopMost = true,
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
+            Opacity = 0.97,
+        };
+        _floatInner = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
+            Cursor = Cursors.Hand,
+        };
+        _floatInner.Paint += (_, e) => PaintFloatPill(e.Graphics);
+        _floatForm.Controls.Add(_floatInner);
+
+        var initWa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+        _floatForm.Location = new Point(initWa.Right - _floatForm.Width - 20, initWa.Bottom - _floatForm.Height - 24);
+        _floatForm.Show();
+        ApplyWin11RoundedCorners(_floatForm.Handle);
 
         btnReadAll.Click += async (_, _) => await MarkAllReadAsync();
         btnPair.Click += (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" }));
@@ -272,17 +340,36 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _btnPin.Click += (_, _) =>
         {
             _pinned = !_pinned;
-            _btnPin.BackColor = ColorTranslator.FromHtml(_pinned ? "#3B82F6" : "#1E293B");
+            _btnPin.BackColor = ColorTranslator.FromHtml(_pinned ? "#2563EB" : "#F1F5F9");
+            _btnPin.ForeColor = ColorTranslator.FromHtml(_pinned ? "#FFFFFF" : "#0F172A");
         };
 
         _popup.Deactivate += (_, _) =>
         {
-            if (!_pinned) _popup.Hide();
+            if (!_pinned)
+            {
+                if (_floatForm.Visible && _floatForm.Bounds.Contains(Cursor.Position)) return;
+                _popup.Hide();
+            }
         };
 
         // Tray context menu
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开紧凑面板", null, (_, _) => ShowPopup());
+        _miFloat = new ToolStripMenuItem("显示桌面悬浮条") { Checked = true };
+        _miFloat.Click += (_, _) =>
+        {
+            _miFloat.Checked = !_miFloat.Checked;
+            if (_miFloat.Checked) _floatForm.Show(); else _floatForm.Hide();
+        };
+        menu.Items.Add(_miFloat);
+        menu.Items.Add("重置悬浮条位置", null, (_, _) =>
+        {
+            var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+            _floatForm.Location = new Point(wa.Right - _floatForm.Width - 20, wa.Bottom - _floatForm.Height - 24);
+            _miFloat.Checked = true;
+            _floatForm.Show();
+        });
         menu.Items.Add("手机扫码对接 (Web / APK)", null, (_, _) =>
             OpenSafeHttpUrl(_config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" })));
         menu.Items.Add("在浏览器打开完整看板", null, (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/")));
@@ -296,18 +383,45 @@ internal sealed class TellMeTrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出 TellMe", null, (_, _) => ExitApp());
 
+        menu.Opening += (_, _) =>
+        {
+            _menuOpen = true;
+            _hoverOpenTimer.Stop();
+        };
+        menu.Closed += (_, _) =>
+        {
+            _menuOpen = false;
+            _hoverOpenTimer.Stop();
+        };
+
         _notifyIcon.ContextMenuStrip = menu;
 
         _hoverOpenTimer = new System.Windows.Forms.Timer { Interval = 320 };
         _hoverOpenTimer.Tick += (_, _) =>
         {
             _hoverOpenTimer.Stop();
-            if (!_popup.Visible) ShowPopup();
+            if (_menuOpen || menu.Visible || _popup.Visible) return;
+            if (Control.MouseButtons != MouseButtons.None) return;
+            var cur = Cursor.Position;
+            if (Math.Abs(cur.X - _lastHoverPos.X) > 24 || Math.Abs(cur.Y - _lastHoverPos.Y) > 24) return;
+            ShowPopup();
         };
 
+        _notifyIcon.MouseDown += (_, e) =>
+        {
+            _hoverOpenTimer.Stop();
+            if (e.Button == MouseButtons.Right)
+            {
+                _menuOpen = true;
+                if (_popup.Visible && !_pinned) _popup.Hide();
+            }
+        };
         _notifyIcon.MouseMove += (_, _) =>
         {
-            if (!_popup.Visible && !_hoverOpenTimer.Enabled) _hoverOpenTimer.Start();
+            if (_menuOpen || menu.Visible || _popup.Visible) return;
+            if (Control.MouseButtons != MouseButtons.None) return;
+            _lastHoverPos = Cursor.Position;
+            if (!_hoverOpenTimer.Enabled) _hoverOpenTimer.Start();
         };
         _notifyIcon.MouseClick += (_, e) =>
         {
@@ -319,6 +433,102 @@ internal sealed class TellMeTrayContext : ApplicationContext
             }
         };
 
+        _notifyIcon.BalloonTipClicked += (_, _) => ShowPopup();
+
+        _floatHoverTimer = new System.Windows.Forms.Timer { Interval = 180 };
+        _floatHoverTimer.Tick += (_, _) =>
+        {
+            _floatHoverTimer.Stop();
+            if (_floatDragging || _menuOpen || menu.Visible || !_floatForm.Visible) return;
+            if (!_floatForm.Bounds.Contains(Cursor.Position)) return;
+            if (!_popup.Visible)
+            {
+                _floatOpenedPopup = true;
+                ShowPopup(anchorToFloat: true);
+            }
+        };
+
+        _floatLeaveTimer = new System.Windows.Forms.Timer { Interval = 280 };
+        _floatLeaveTimer.Tick += (_, _) =>
+        {
+            if (!_popup.Visible || _pinned || _menuOpen || menu.Visible || !_floatOpenedPopup) return;
+            var cur = Cursor.Position;
+            var pBounds = Rectangle.Inflate(_popup.Bounds, 14, 14);
+            var fBounds = Rectangle.Inflate(_floatForm.Bounds, 14, 14);
+            if (!pBounds.Contains(cur) && !fBounds.Contains(cur))
+            {
+                _floatOpenedPopup = false;
+                _popup.Hide();
+            }
+        };
+        _floatLeaveTimer.Start();
+
+        EventHandler floatEnter = (_, _) =>
+        {
+            if (_floatDragging || _menuOpen || menu.Visible) return;
+            if (!_popup.Visible && !_floatHoverTimer.Enabled) _floatHoverTimer.Start();
+        };
+        MouseEventHandler floatDown = (_, e) =>
+        {
+            _floatHoverTimer.Stop();
+            if (e.Button == MouseButtons.Left)
+            {
+                _floatDragging = true;
+                _floatMoved = false;
+                _floatDragOrigin = Cursor.Position;
+                _floatFormOrigin = _floatForm.Location;
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                _menuOpen = true;
+                menu.Show(Cursor.Position);
+            }
+        };
+        MouseEventHandler floatMove = (_, _) =>
+        {
+            if (_floatDragging)
+            {
+                var cur = Cursor.Position;
+                var dx = cur.X - _floatDragOrigin.X;
+                var dy = cur.Y - _floatDragOrigin.Y;
+                if (Math.Abs(dx) > 4 || Math.Abs(dy) > 4)
+                {
+                    _floatMoved = true;
+                    if (_popup.Visible && !_pinned) _popup.Hide();
+                    _floatForm.Location = ClampFloatLocation(_floatFormOrigin.X + dx, _floatFormOrigin.Y + dy);
+                }
+            }
+            else if (!_menuOpen && !menu.Visible && !_popup.Visible && !_floatHoverTimer.Enabled)
+            {
+                _floatHoverTimer.Start();
+            }
+        };
+        MouseEventHandler floatUp = (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && _floatDragging)
+            {
+                var wasMoved = _floatMoved;
+                _floatDragging = false;
+                _floatMoved = false;
+                if (wasMoved)
+                {
+                    _floatForm.Location = ClampFloatLocation(_floatForm.Left, _floatForm.Top);
+                }
+                else
+                {
+                    if (_popup.Visible) { _floatOpenedPopup = false; _popup.Hide(); }
+                    else { _floatOpenedPopup = true; ShowPopup(anchorToFloat: true); }
+                }
+            }
+        };
+        foreach (Control fc in new Control[] { _floatForm, _floatInner })
+        {
+            fc.MouseEnter += floatEnter;
+            fc.MouseDown += floatDown;
+            fc.MouseMove += floatMove;
+            fc.MouseUp += floatUp;
+        }
+
         _uiTimer = new System.Windows.Forms.Timer { Interval = 200 };
         _uiTimer.Tick += (_, _) => DrainQueue();
         _uiTimer.Start();
@@ -326,16 +536,18 @@ internal sealed class TellMeTrayContext : ApplicationContext
         StartSseWorker();
     }
 
-    private static Button CreateHeaderButton(string text, int x, int w) => new()
+    private static Button CreateHeaderButton(string text, int w) => new()
     {
         Text = text,
-        Location = new Point(x, 9),
         Size = new Size(w, 28),
+        Margin = new Padding(0, 0, 8, 0),
+        Padding = new Padding(0),
+        TextAlign = ContentAlignment.MiddleCenter,
         FlatStyle = FlatStyle.Flat,
-        BackColor = ColorTranslator.FromHtml("#1E293B"),
-        ForeColor = ColorTranslator.FromHtml("#E2E8F0"),
-        Font = new Font("Segoe UI", 8f),
-        FlatAppearance = { BorderSize = 1, BorderColor = ColorTranslator.FromHtml("#334155") },
+        BackColor = ColorTranslator.FromHtml("#F1F5F9"),
+        ForeColor = ColorTranslator.FromHtml("#0F172A"),
+        Font = new Font("Segoe UI", 8.5f),
+        FlatAppearance = { BorderSize = 1, BorderColor = ColorTranslator.FromHtml("#CBD5E1") },
     };
 
     private static void OpenSafeHttpUrl(string url)
@@ -432,17 +644,112 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _summaryLabel.Text = $"{stateText}{muteText}";
         _btnMute.Text = _muted ? "解音" : "静音";
 
+        UpdateFloatPillLayout();
+
         var tip = $"TellMe ({connText}){muteText} - {stateText}";
         _notifyIcon.Text = tip.Length > 63 ? tip[..60] + "..." : tip;
     }
 
-    private void ShowPopup()
+    private Point ClampFloatLocation(int x, int y)
     {
-        var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
-        var x = Math.Max(wa.Left + 8, wa.Right - _popup.Width - 12);
-        var y = Math.Max(wa.Top + 8, wa.Bottom - _popup.Height - 12);
+        var center = new Point(x + _floatForm.Width / 2, y + _floatForm.Height / 2);
+        var wa = Screen.FromPoint(center).WorkingArea;
+        var cx = Math.Max(wa.Left + 4, Math.Min(x, wa.Right - _floatForm.Width - 4));
+        var cy = Math.Max(wa.Top + 4, Math.Min(y, wa.Bottom - _floatForm.Height - 4));
+        return new Point(cx, cy);
+    }
+
+    private void UpdateFloatPillLayout()
+    {
+        var nums = new List<string>();
+        if (_counts.WaitingInput > 0) nums.Add(_counts.WaitingInput.ToString());
+        if (_counts.CompletedUnread > 0) nums.Add(_counts.CompletedUnread.ToString());
+        if (_counts.ErrorUnread > 0) nums.Add(_counts.ErrorUnread.ToString());
+        if (_counts.Running > 0) nums.Add(_counts.Running.ToString());
+
+        int targetW;
+        if (nums.Count == 0)
+        {
+            targetW = 96;
+        }
+        else
+        {
+            int calcW = 12;
+            foreach (var n in nums) calcW += 13 + Math.Max(12, n.Length * 8 + 4) + 8;
+            targetW = Math.Max(54, calcW + 4);
+        }
+
+        if (_floatForm.Width != targetW)
+        {
+            var rightEdge = _floatForm.Right;
+            _floatForm.Width = targetW;
+            _floatForm.Location = ClampFloatLocation(rightEdge - targetW, _floatForm.Top);
+        }
+        _floatInner.Invalidate();
+    }
+
+    private void PaintFloatPill(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        var h = _floatInner.ClientSize.Height;
+        var dotY = (h - 10) / 2;
+        var textY = (h - 17) / 2;
+
+        var items = new List<(string Hex, string Num)>();
+        if (_counts.WaitingInput > 0) items.Add(("#D97706", _counts.WaitingInput.ToString()));
+        if (_counts.CompletedUnread > 0) items.Add(("#059669", _counts.CompletedUnread.ToString()));
+        if (_counts.ErrorUnread > 0) items.Add(("#DC2626", _counts.ErrorUnread.ToString()));
+        if (_counts.Running > 0) items.Add(("#2563EB", _counts.Running.ToString()));
+
+        using var textBrush = new SolidBrush(ColorTranslator.FromHtml("#0F172A"));
+        if (items.Count == 0)
+        {
+            using var dotBrush = new SolidBrush(ColorTranslator.FromHtml("#94A3B8"));
+            g.FillEllipse(dotBrush, 12, dotY, 10, 10);
+            g.DrawString(_connected ? "TellMe" : "重连中", _floatFont, textBrush, 28, textY);
+            return;
+        }
+
+        int x = 12;
+        foreach (var (hex, num) in items)
+        {
+            using var dotBrush = new SolidBrush(ColorTranslator.FromHtml(hex));
+            g.FillEllipse(dotBrush, x, dotY, 10, 10);
+            g.DrawString(num, _floatFont, textBrush, x + 13, textY);
+            x += 13 + Math.Max(12, num.Length * 8 + 4) + 8;
+        }
+    }
+
+    private void ShowPopup(bool anchorToFloat = false)
+    {
+        Rectangle wa;
+        int x, y;
+        if (anchorToFloat && _floatForm.Visible)
+        {
+            wa = Screen.FromControl(_floatForm).WorkingArea;
+            x = _floatForm.Right - _popup.Width;
+            if (x < wa.Left + 8) x = _floatForm.Left;
+            x = Math.Max(wa.Left + 8, Math.Min(x, wa.Right - _popup.Width - 8));
+            var yAbove = _floatForm.Top - _popup.Height - 8;
+            var yBelow = _floatForm.Bottom + 8;
+            if (yAbove >= wa.Top + 8) y = yAbove;
+            else if (yBelow + _popup.Height <= wa.Bottom - 8) y = yBelow;
+            else y = Math.Max(wa.Top + 8, wa.Bottom - _popup.Height - 12);
+        }
+        else
+        {
+            wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+            x = Math.Max(wa.Left + 8, wa.Right - _popup.Width - 12);
+            y = Math.Max(wa.Top + 8, wa.Bottom - _popup.Height - 12);
+        }
         _popup.Location = new Point(x, y);
-        if (!_popup.Visible) _popup.Show();
+        if (!_popup.Visible)
+        {
+            _popup.Show();
+            ApplyWin11RoundedCorners(_popup.Handle);
+        }
         _popup.Activate();
         RenderSessions();
     }
@@ -464,9 +771,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 _sessionFlow.Controls.Add(new Label
                 {
                     Text = _connected ? "暂无会话记录\r\n等待 AI 工具事件上报..." : $"正在连接 TellMe Hub ({_config.HubUrl})...",
-                    ForeColor = ColorTranslator.FromHtml("#94A3B8"),
+                    ForeColor = ColorTranslator.FromHtml("#64748B"),
                     Font = new Font("Segoe UI", 9.5f),
-                    Size = new Size(358, 84),
+                    Size = new Size(366, 84),
                     TextAlign = ContentAlignment.MiddleCenter,
                 });
                 return;
@@ -475,14 +782,21 @@ internal sealed class TellMeTrayContext : ApplicationContext
             foreach (var s in _sessions)
             {
                 var (accentColor, badge) = GetVisualMeta(s);
+                var cardWrap = new Panel
+                {
+                    Width = 368,
+                    Height = 70,
+                    Margin = new Padding(0, 0, 0, 8),
+                    Padding = new Padding(1),
+                    BackColor = ColorTranslator.FromHtml("#E2E8F0"),
+                };
                 var card = new Panel
                 {
-                    Width = 358,
-                    Height = 68,
-                    Margin = new Padding(0, 0, 0, 6),
-                    BackColor = ColorTranslator.FromHtml("#131A26"),
+                    Dock = DockStyle.Fill,
+                    BackColor = ColorTranslator.FromHtml("#FFFFFF"),
                     Cursor = Cursors.Hand,
                 };
+                cardWrap.Controls.Add(card);
                 card.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 5, BackColor = accentColor });
 
                 var toolLabel = GetToolLabel(s.Tool);
@@ -493,7 +807,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     ForeColor = accentColor,
                     Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
                     Location = new Point(12, 6),
-                    Size = new Size(312, 16),
+                    Size = new Size(322, 16),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblTop);
@@ -502,10 +816,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var btnX = new Label
                 {
                     Text = "X",
-                    ForeColor = ColorTranslator.FromHtml("#64748B"),
+                    ForeColor = ColorTranslator.FromHtml("#94A3B8"),
                     Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
                     TextAlign = ContentAlignment.MiddleCenter,
-                    Location = new Point(332, 4),
+                    Location = new Point(340, 4),
                     Size = new Size(20, 20),
                     Cursor = Cursors.Hand,
                 };
@@ -515,10 +829,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var lblTitle = new Label
                 {
                     Text = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel),
-                    ForeColor = ColorTranslator.FromHtml("#F8FAFC"),
+                    ForeColor = ColorTranslator.FromHtml("#0F172A"),
                     Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
                     Location = new Point(12, 23),
-                    Size = new Size(338, 18),
+                    Size = new Size(344, 18),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblTitle);
@@ -526,10 +840,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var lblSum = new Label
                 {
                     Text = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd,
-                    ForeColor = ColorTranslator.FromHtml("#94A3B8"),
+                    ForeColor = ColorTranslator.FromHtml("#475569"),
                     Font = new Font("Segoe UI", 8.2f),
                     Location = new Point(12, 43),
-                    Size = new Size(338, 18),
+                    Size = new Size(344, 18),
                     AutoEllipsis = true,
                 };
                 card.Controls.Add(lblSum);
@@ -537,7 +851,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 EventHandler focusHandler = async (_, _) =>
                 {
                     _pinned = false;
-                    _btnPin.BackColor = ColorTranslator.FromHtml("#1E293B");
+                    _btnPin.BackColor = ColorTranslator.FromHtml("#F1F5F9");
+                    _btnPin.ForeColor = ColorTranslator.FromHtml("#0F172A");
                     _popup.Hide();
                     await FocusSessionAsync(sid);
                 };
@@ -546,7 +861,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 lblTitle.Click += focusHandler;
                 lblSum.Click += focusHandler;
 
-                _sessionFlow.Controls.Add(card);
+                _sessionFlow.Controls.Add(cardWrap);
             }
         }
         finally
@@ -557,10 +872,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
     private static (Color Color, string Badge) GetVisualMeta(SessionItem s)
     {
-        if (s.Status == "waiting_input") return (ColorTranslator.FromHtml("#F59E0B"), "[等待确认]");
-        if (s.Status == "completed" && s.Unread) return (ColorTranslator.FromHtml("#10B981"), "[已完成]");
-        if (s.Status == "error" && s.Unread) return (ColorTranslator.FromHtml("#EF4444"), "[异常]");
-        if (s.Status == "running") return (ColorTranslator.FromHtml("#3B82F6"), "[进行中]");
+        if (s.Status == "waiting_input") return (ColorTranslator.FromHtml("#D97706"), "[等待确认]");
+        if (s.Status == "completed" && s.Unread) return (ColorTranslator.FromHtml("#059669"), "[已完成]");
+        if (s.Status == "error" && s.Unread) return (ColorTranslator.FromHtml("#DC2626"), "[异常]");
+        if (s.Status == "running") return (ColorTranslator.FromHtml("#2563EB"), "[进行中]");
         return (ColorTranslator.FromHtml("#64748B"), "[已读/空闲]");
     }
 
@@ -579,9 +894,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
         var accentHex = s.Status switch
         {
-            "waiting_input" => "#F59E0B",
-            "error" => "#EF4444",
-            _ => "#10B981",
+            "waiting_input" => "#D97706",
+            "error" => "#DC2626",
+            _ => "#059669",
         };
         var accent = ColorTranslator.FromHtml(accentHex);
         var toolLabel = GetToolLabel(s.Tool);
@@ -597,6 +912,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var subtitle = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
         var body = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : "点击卡片打开面板或点 X 手工关闭";
 
+        // 1) Push to Windows 10/11 Notification Center via registered AUMID WinRT Toast
+        SendWindowsSystemToast(header, subtitle, s.Summary);
+
+        // 2) Light-theme sticky floating toast card
         const int w = 356;
         const int h = 92;
         var form = new Form
@@ -606,14 +925,14 @@ internal sealed class TellMeTrayContext : ApplicationContext
             ShowInTaskbar = false,
             TopMost = true,
             Size = new Size(w, h),
-            BackColor = accent,
+            BackColor = ColorTranslator.FromHtml("#CBD5E1"),
         };
 
         var inner = new Panel
         {
             Location = new Point(1, 1),
             Size = new Size(w - 2, h - 2),
-            BackColor = ColorTranslator.FromHtml("#111827"),
+            BackColor = ColorTranslator.FromHtml("#FFFFFF"),
             Cursor = Cursors.Hand,
         };
         form.Controls.Add(inner);
@@ -622,7 +941,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var lblTitle = new Label
         {
             Text = header,
-            ForeColor = ColorTranslator.FromHtml("#F8FAFC"),
+            ForeColor = accent,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
             Location = new Point(14, 10),
             Size = new Size(w - 52, 20),
@@ -633,7 +952,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var btnClose = new Label
         {
             Text = "X",
-            ForeColor = ColorTranslator.FromHtml("#94A3B8"),
+            ForeColor = ColorTranslator.FromHtml("#64748B"),
             Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleCenter,
             Location = new Point(w - 32, 8),
@@ -646,7 +965,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var lblSub = new Label
         {
             Text = subtitle,
-            ForeColor = ColorTranslator.FromHtml("#E2E8F0"),
+            ForeColor = ColorTranslator.FromHtml("#0F172A"),
             Font = new Font("Segoe UI", 9f, FontStyle.Bold),
             Location = new Point(14, 34),
             Size = new Size(w - 28, 20),
@@ -657,7 +976,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var lblBody = new Label
         {
             Text = body,
-            ForeColor = ColorTranslator.FromHtml("#94A3B8"),
+            ForeColor = ColorTranslator.FromHtml("#475569"),
             Font = new Font("Segoe UI", 8.2f),
             Location = new Point(14, 58),
             Size = new Size(w - 28, 20),
@@ -678,7 +997,54 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _toastStack.Insert(0, (key, form));
         RelayoutToasts();
         form.Show();
+        ApplyWin11RoundedCorners(form.Handle);
         try { SystemSounds.Asterisk.Play(); } catch { }
+    }
+
+    private void SendWindowsSystemToast(string title, string line1, string? line2)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                const string aumid = "TellMe.Desktop";
+                using (var key = Registry.CurrentUser.CreateSubKey($@"Software\Classes\AppUserModelId\{aumid}"))
+                {
+                    key?.SetValue("DisplayName", "TellMe");
+                }
+                using (var nKey = Registry.CurrentUser.CreateSubKey($@"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{aumid}"))
+                {
+                    nKey?.SetValue("ShowInActionCenter", 1, RegistryValueKind.DWord);
+                }
+
+                const string psScript = @"
+$aumid = 'TellMe.Desktop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$tpl = if ([string]::IsNullOrWhiteSpace($env:TELLME_T2)) { [Windows.UI.Notifications.ToastTemplateType]::ToastText02 } else { [Windows.UI.Notifications.ToastTemplateType]::ToastText04 }
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($tpl)
+$texts = $xml.GetElementsByTagName('text')
+$texts.Item(0).AppendChild($xml.CreateTextNode($env:TELLME_T0)) | Out-Null
+$texts.Item(1).AppendChild($xml.CreateTextNode($env:TELLME_T1)) | Out-Null
+if ($texts.Length -ge 3 -and -not [string]::IsNullOrWhiteSpace($env:TELLME_T2)) { $texts.Item(2).AppendChild($xml.CreateTextNode($env:TELLME_T2)) | Out-Null }
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+";
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{psScript.Replace("\r", " ").Replace("\n", "; ").Replace("\"", "\\\"")}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                psi.Environment["TELLME_T0"] = title;
+                psi.Environment["TELLME_T1"] = line1;
+                psi.Environment["TELLME_T2"] = line2 ?? "";
+                using var p = Process.Start(psi);
+                p?.WaitForExit(3500);
+            }
+            catch { }
+        });
     }
 
     private void CloseFloatingToast(string key)
@@ -1005,6 +1371,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
         try { _cts.Cancel(); } catch { }
         _uiTimer.Stop();
         _hoverOpenTimer.Stop();
+        _floatHoverTimer.Stop();
+        _floatLeaveTimer.Stop();
         while (_toastStack.Count > 0)
         {
             var t = _toastStack[0];
@@ -1014,6 +1382,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         if (_currentIconHandle != IntPtr.Zero) DestroyIcon(_currentIconHandle);
+        try { _floatForm.Close(); _floatForm.Dispose(); } catch { }
         _popup.Close();
         ExitThread();
     }

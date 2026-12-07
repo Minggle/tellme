@@ -22,12 +22,14 @@ function resolveHerdrBinary(customBin) {
 
 export function mapHerdrAgentTool(agent) {
   const rawKind = String(
-    agent?.kind ||
+    agent?.agent ||
+      agent?.kind ||
       agent?.agent_kind ||
       agent?.agentKind ||
       agent?.tool ||
       agent?.provider ||
       agent?.command ||
+      agent?.agent_session?.agent ||
       '',
   )
     .trim()
@@ -110,6 +112,23 @@ function formatHerdrTitle(agent, fallbackTool) {
   return shortName || fallbackTool;
 }
 
+export function extractLastUserPromptFromPaneText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const cleanAnsi = rawText.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
+  const lines = cleanAnsi.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].replace(/[│┃]+$/g, '').trimEnd();
+    // Skip input box lines like "│ > ..."
+    if (/^\s*[│┃╭╰─]/.test(line)) continue;
+    const match = line.match(/^\s*[❯›]\s+(.+?)\s*$/);
+    if (!match) continue;
+    const text = match[1].replace(/\s+/g, ' ').trim();
+    if (!text || text.length < 1) continue;
+    return text.length > 80 ? `${text.slice(0, 79)}…` : text;
+  }
+  return '';
+}
+
 function safeParseJson(text) {
   if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
@@ -127,7 +146,7 @@ export function createHerdrWatcher(options = {}) {
     config = {},
     herdrBin = resolveHerdrBinary(options.herdrBin || config?.watchers?.herdrBin),
     pollMs = Number(options.pollMs || config?.watchers?.herdrPollMs) || 4000,
-    timeoutMs = Number(options.timeoutMs) || 3000,
+    timeoutMs = Number(options.timeoutMs) || 6000,
     localHost = options.host || config?.hostAlias || os.hostname(),
     localHostOs = options.hostOs || config?.os || process.platform,
     includeLocalHooked = Boolean(options.includeLocalHooked),
@@ -174,7 +193,24 @@ export function createHerdrWatcher(options = {}) {
     }
   }
 
-  function processTargetAgents({ targetKey, hostName, hostOsName, isRemote, agents }) {
+  async function readHerdrPanePrompt(targetKey, isRemote, paneId) {
+    if (!paneId) return '';
+    try {
+      const args = isRemote
+        ? ['--machine', targetKey, 'agent', 'read', paneId, '--lines', '120']
+        : ['agent', 'read', paneId, '--lines', '120'];
+      const { stdout } = await execFileAsync(herdrBin, args, {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      return extractLastUserPromptFromPaneText(stdout);
+    } catch {
+      return '';
+    }
+  }
+
+  async function processTargetAgents({ targetKey, hostName, hostOsName, isRemote, agents }) {
     if (!store) return 0;
     const prevTracked = trackedByTarget.get(targetKey) || new Map();
     const nextTracked = new Map();
@@ -188,18 +224,39 @@ export function createHerdrWatcher(options = {}) {
         continue;
       }
 
-      const mappedState = mapHerdrState(agent?.state ?? agent?.status ?? agent?.lifecycle_state);
+      const mappedState = mapHerdrState(
+        agent?.agent_status ?? agent?.state ?? agent?.status ?? agent?.lifecycle_state,
+      );
       if (!mappedState) continue;
 
       const paneId = String(agent?.pane_id || agent?.paneId || agent?.id || agent?.name || '').trim();
       if (!paneId) continue;
 
       const rawSessionId = `herdr:${targetKey}:${paneId}`;
-      const cwd = String(agent?.cwd || agent?.workdir || agent?.working_dir || '').trim();
+      const cwd = String(agent?.cwd || agent?.foreground_cwd || agent?.workdir || agent?.working_dir || '').trim();
       const title = formatHerdrTitle(agent, tool);
-      const summary = String(agent?.summary || agent?.message || '').trim();
+      const stateSeq = Number(agent?.state_change_seq ?? agent?.completion_seq ?? 0) || 0;
+      const fallbackSummary = String(
+        agent?.summary ||
+          agent?.message ||
+          agent?.terminal_title_stripped ||
+          agent?.terminal_title ||
+          '',
+      ).trim();
 
       const prev = prevTracked.get(rawSessionId);
+      const unchanged =
+        prev &&
+        prev.status === mappedState.status &&
+        prev.title === title &&
+        prev.stateSeq === stateSeq;
+
+      let summary = prev?.summary || fallbackSummary;
+      if (!unchanged) {
+        const panePrompt = await readHerdrPanePrompt(targetKey, isRemote, paneId);
+        summary = panePrompt || fallbackSummary;
+      }
+
       nextTracked.set(rawSessionId, {
         host: hostName,
         hostOs: hostOsName,
@@ -208,10 +265,12 @@ export function createHerdrWatcher(options = {}) {
         title,
         cwd,
         status: mappedState.status,
+        stateSeq,
+        summary,
       });
 
       // Avoid emitting duplicate idle/running events if nothing changed
-      if (prev && prev.status === mappedState.status && prev.title === title) {
+      if (unchanged) {
         continue;
       }
 
@@ -292,7 +351,7 @@ export function createHerdrWatcher(options = {}) {
         return { polled: false, reason: 'missing', ingested: 0 };
       }
       if (localRes.ok) {
-        totalIngested += processTargetAgents({
+        totalIngested += await processTargetAgents({
           targetKey: 'local',
           hostName: localHost,
           hostOsName: localHostOs,
@@ -316,7 +375,7 @@ export function createHerdrWatcher(options = {}) {
         const remoteRes = await runHerdr(['--machine', selector, 'agent', 'list']);
         if (!remoteRes.ok) continue;
 
-        totalIngested += processTargetAgents({
+        totalIngested += await processTargetAgents({
           targetKey: selector,
           hostName: label,
           hostOsName: String(machine?.os || 'linux'),

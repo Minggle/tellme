@@ -227,14 +227,22 @@ export async function sendNativeNotification(payload = {}, context = {}) {
     const psScript = `
 $t = $env:TELLME_NOTIFY_TITLE
 $b = $env:TELLME_NOTIFY_BODY
+$aumid = 'TellMe.Desktop'
 try {
+  $regPath = "HKCU:\\Software\\Classes\\AppUserModelId\\$aumid"
+  if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+  Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'TellMe' -ErrorAction SilentlyContinue
+  $notifReg = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\$aumid"
+  if (-not (Test-Path $notifReg)) { New-Item -Path $notifReg -Force | Out-Null }
+  Set-ItemProperty -Path $notifReg -Name 'ShowInActionCenter' -Type DWord -Value 1 -ErrorAction SilentlyContinue
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
   $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
   $texts = $xml.GetElementsByTagName('text')
   $texts.Item(0).AppendChild($xml.CreateTextNode($t)) | Out-Null
   $texts.Item(1).AppendChild($xml.CreateTextNode($b)) | Out-Null
   $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('TellMe').Show($toast)
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
 } catch {
   exit 1
 }

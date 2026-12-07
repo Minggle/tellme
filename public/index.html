@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0B0F17">
-  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#F4F6FA">
+  <meta name="color-scheme" content="light">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>TellMe — AI 会话监控中心</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" href="/icon-512.png">
@@ -148,19 +148,23 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="pair-copy-btn">复制</button>
               </div>
               <p class="qr-hint" id="pair-hint"></p>
-              <div id="pair-apk-download" class="apk-download-row hidden">
-                <a
-                  href="https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android.apk"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="btn btn-primary btn-sm apk-dl-link"
-                >⬇️ 下载安卓 APK（GitHub）</a>
-                <a
-                  href="https://github.com/Minggle/tellme/releases/latest"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="btn btn-secondary btn-sm apk-dl-link"
-                >查看全部安装包</a>
+              <div id="pair-apk-download" class="apk-download-block hidden">
+                <div class="apk-dl-title">📲 手机扫码直接下载安卓 APK</div>
+                <div class="qr-box apk-dl-qr-box" id="pair-apk-dl-qr"></div>
+                <div class="apk-download-row">
+                  <a
+                    href="https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android.apk"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="btn btn-primary btn-sm apk-dl-link"
+                  >⬇️ 下载安卓 APK（GitHub）</a>
+                  <a
+                    href="https://github.com/Minggle/tellme/releases/latest"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="btn btn-secondary btn-sm apk-dl-link"
+                  >查看全部安装包</a>
+                </div>
               </div>
             </div>
           </div>

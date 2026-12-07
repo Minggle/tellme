@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -28,6 +29,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -44,6 +47,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startQrScanActivity()
+            } else {
+                Toast.makeText(this, "需要相机权限才能扫描二维码", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+    private val qrScanLauncher =
+        registerForActivityResult(ScanContract()) { result ->
+            val contents = result.contents?.trim().orEmpty()
+            if (contents.isNotEmpty()) {
+                handleScannedQrText(contents)
+            }
+        }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,7 +73,7 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1020"))
+            setBackgroundColor(Color.parseColor("#F4F6FA"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -63,23 +83,38 @@ class MainActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#111827"))
+            setBackgroundColor(Color.parseColor("#FFFFFF"))
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
         statusLabel = TextView(this).apply {
             text = "TellMe"
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Color.parseColor("#0F172A"))
             textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val btnQr = Button(this).apply {
+            text = "扫码"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#2563EB"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { launchQrScanner() }
         }
 
         val btnRefresh = Button(this).apply {
             text = "刷新"
             textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#1E293B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#E2E8F0"))
             setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(6)
+            }
             setOnClickListener { loadDashboard() }
         }
 
@@ -87,23 +122,24 @@ class MainActivity : AppCompatActivity() {
             text = "设置"
             textSize = 12f
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#10B981"))
+            setBackgroundColor(Color.parseColor("#059669"))
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(8)
+                marginStart = dp(6)
             }
             setOnClickListener { showSettingsDialog() }
         }
 
         topBar.addView(statusLabel)
+        topBar.addView(btnQr)
         topBar.addView(btnRefresh)
         topBar.addView(btnSettings)
 
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B1020"))
+            setBackgroundColor(Color.parseColor("#F4F6FA"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -154,6 +190,63 @@ class MainActivity : AppCompatActivity() {
         if (!handlePairingIntent(intent) && prefs.isConfigured()) {
             webView.reload()
         }
+    }
+
+    private fun launchQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startQrScanActivity()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun startQrScanActivity() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请扫描 TellMe 看板配对二维码")
+            setBeepEnabled(true)
+            setOrientationLocked(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun handleScannedQrText(raw: String) {
+        val uri = try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            null
+        }
+        if (uri == null) {
+            Toast.makeText(this, "无法识别的二维码内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        var targetUrl = ""
+        var targetToken = ""
+        if (uri.scheme == "tellme" && uri.host == "pair") {
+            targetUrl = uri.getQueryParameter("url")?.trim().orEmpty()
+            targetToken = uri.getQueryParameter("token")?.trim().orEmpty()
+        } else if (uri.scheme == "http" || uri.scheme == "https") {
+            targetToken = uri.getQueryParameter("token")?.trim().orEmpty()
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            targetUrl = "${uri.scheme}://${uri.host.orEmpty()}$portPart"
+        }
+
+        if (targetUrl.isEmpty()) {
+            Toast.makeText(this, "二维码不包含有效的 TellMe Hub 地址", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        prefs.hubUrl = targetUrl
+        prefs.token = targetToken
+        prefs.backgroundServiceEnabled = true
+        syncBackgroundService()
+        loadDashboard()
+        Toast.makeText(this, "已扫码配对：${prefs.hubUrl}", Toast.LENGTH_LONG).show()
     }
 
     private fun handlePairingIntent(intent: Intent?): Boolean {
@@ -330,6 +423,15 @@ class MainActivity : AppCompatActivity() {
             isChecked = prefs.autoStartOnBoot
         }
 
+        val btnScanQr = Button(this).apply {
+            text = "📷 扫码配对"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#2563EB"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+
+        container.addView(btnScanQr)
         container.addView(urlInput)
         container.addView(tokenInput)
         container.addView(actionRow)
@@ -337,7 +439,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(screenOnCheck)
         container.addView(bootCheck)
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("TellMe 连接设置")
             .setView(container)
             .setPositiveButton("保存并连接") { _, _ ->
@@ -351,7 +453,13 @@ class MainActivity : AppCompatActivity() {
                 loadDashboard()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .create()
+
+        btnScanQr.setOnClickListener {
+            dialog.dismiss()
+            launchQrScanner()
+        }
+        dialog.show()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

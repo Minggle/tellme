@@ -1,15 +1,19 @@
-name: Build TellMe Windows EXE
+name: Build TellMe Windows Installer
 
 on:
   push:
     branches: [main]
     paths:
-      - 'windows/TellMeApp/**'
+      - 'windows/**'
+      - 'src/**'
+      - 'public/**'
+      - 'adapters/**'
+      - 'package.json'
       - '.github/workflows/windows-exe.yml'
   workflow_dispatch:
 
 jobs:
-  build-exe:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -24,13 +28,31 @@ jobs:
         working-directory: windows/TellMeApp
         run: dotnet publish TellMe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 
-      - name: Stage TellMe.exe artifact
+      - name: Build TellMe-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = Get-Item $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = Get-Item $defaultPath
+            }
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item windows/TellMeApp/publish/TellMe.exe dist/TellMe.exe -Force
+          & $iscc.FullName "windows\installer\TellMe.iss"
+          Copy-Item "windows\TellMeApp\publish\TellMe.exe" "dist\TellMe.exe" -Force
 
-      - name: Upload TellMe Windows EXE
+      - name: Upload TellMe-Setup.exe Installer (All-in-One)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tellme-windows-setup
+          path: dist/TellMe-Setup.exe
+          retention-days: 90
+
+      - name: Upload TellMe.exe Standalone Client
         uses: actions/upload-artifact@v4
         with:
           name: tellme-windows-exe

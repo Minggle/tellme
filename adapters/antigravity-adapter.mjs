@@ -206,6 +206,74 @@ export function formatProjectSessionTitle(cwd, sessionName) {
   return project ? `【${project}】` : name;
 }
 
+function stripMarkdownForSummary(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[#>*`_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractUserRequestText(content) {
+  if (!content || typeof content !== 'string') return '';
+  let text = content;
+  const reqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (reqMatch) {
+    text = reqMatch[1];
+  } else {
+    text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '');
+  }
+  text = text
+    .replace(/<\/?USER_REQUEST>/gi, '')
+    .replace(/@\[[^\]]+\]/g, '')
+    .replace(/^\s*\/[a-z0-9_-]+\s+/i, '');
+  return cleanTitleText(text, 80);
+}
+
+export function readLastTurnSummary(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  const target = transcriptPath.endsWith('transcript_full.jsonl')
+    ? transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
+    : transcriptPath;
+  const filePath = fs.existsSync(target) ? target : transcriptPath;
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    const stat = fs.statSync(filePath);
+    const readSize = Math.min(stat.size, 131072);
+    if (readSize <= 0) return '';
+    const fd = fs.openSync(filePath, 'r');
+    let tail = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+      tail = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const lines = tail.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line || !line.startsWith('{')) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
+        const u = extractUserRequestText(parsed.content);
+        if (u) return u;
+      }
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export function hasPendingBackgroundTask(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return false;
   const target = transcriptPath.endsWith('transcript_full.jsonl')
@@ -267,6 +335,9 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
     readFirstUserInput(transcriptPath);
   const title = formatProjectSessionTitle(cwd, sessionName);
 
+  const rawSummary = cleanTitleText(data.summary ?? data.message ?? '', 80);
+  const summary = rawSummary || readLastTurnSummary(transcriptPath);
+
   return {
     tool,
     event,
@@ -276,7 +347,7 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
     cwd,
     toolName: data.toolName ?? data.tool_name ?? '',
     title,
-    summary: data.summary ?? data.message ?? '',
+    summary,
     source: data.source ?? '',
     meta: data.meta && typeof data.meta === 'object' ? data.meta : {},
   };
@@ -302,7 +373,9 @@ async function runCli() {
     ) {
       payload.event = 'PreInvocation';
       payload.status = 'running';
-      payload.summary = '等待后台任务完成…';
+      if (!payload.summary) {
+        payload.summary = readLastTurnSummary(payload.transcriptPath) || '进行中…';
+      }
     }
     await reportEvent(payload);
   } catch (err) {

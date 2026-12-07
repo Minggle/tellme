@@ -1,20 +1,20 @@
 :root {
-  --bg: #0B0F17;
-  --surface: #131A26;
-  --surface-hover: #182233;
-  --surface-elevated: #1A2333;
-  --border: #1E293B;
-  --border-strong: #2D3B52;
+  --bg: #F4F6FA;
+  --surface: #FFFFFF;
+  --surface-hover: #F1F5F9;
+  --surface-elevated: #FFFFFF;
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
 
-  --text-primary: #F1F5F9;
-  --text-secondary: #94A3B8;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
   --text-muted: #64748B;
 
-  /* 5-state strict palette */
-  --state-waiting: #F59E0B;
-  --state-completed: #10B981;
-  --state-error: #EF4444;
-  --state-running: #3B82F6;
+  /* 5-state strict palette (high contrast on light background) */
+  --state-waiting: #D97706;
+  --state-completed: #059669;
+  --state-error: #DC2626;
+  --state-running: #2563EB;
   --state-idle: #64748B;
 
   --radius-sm: 6px;
@@ -86,7 +86,7 @@ input:focus-visible {
   position: sticky;
   top: 0;
   z-index: 30;
-  background: rgba(11, 15, 23, 0.92);
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -407,7 +407,7 @@ input:focus-visible {
   justify-content: space-between;
   gap: 10px;
   padding: 12px 14px;
-  background: rgba(26, 35, 51, 0.65);
+  background: rgba(241, 245, 249, 0.9);
   border-bottom: 1px solid var(--border);
 }
 
@@ -424,7 +424,7 @@ input:focus-visible {
   justify-content: center;
   padding: 2px 8px;
   border-radius: 6px;
-  background: #1E293B;
+  background: #E2E8F0;
   color: var(--text-primary);
   font-size: 11px;
   font-weight: 700;
@@ -706,7 +706,7 @@ input:focus-visible {
   gap: 4px;
   font-size: 11px;
   color: var(--text-secondary);
-  background: rgba(30, 41, 59, 0.72);
+  background: rgba(241, 245, 249, 0.92);
   padding: 1px 6px;
   border-radius: 4px;
   max-width: 180px;
@@ -737,7 +737,7 @@ input:focus-visible {
 .focus-btn {
   appearance: none;
   border: 1px solid var(--border-strong);
-  background: rgba(30, 41, 59, 0.75);
+  background: rgba(241, 245, 249, 0.95);
   color: var(--text-primary);
   font-size: 11px;
   font-weight: 600;
@@ -799,7 +799,7 @@ input:focus-visible {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(5, 8, 14, 0.78);
+  background: rgba(15, 23, 42, 0.38);
   backdrop-filter: blur(6px);
   display: flex;
   align-items: center;
@@ -814,7 +814,7 @@ input:focus-visible {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   padding: 16px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1014,7 +1014,7 @@ input:focus-visible {
   padding: 10px 12px;
   border-radius: var(--radius-sm);
   font-size: 12px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
   animation: toast-in 0.18s ease-out;
 }
 
@@ -1152,7 +1152,7 @@ input:focus-visible {
     grid-template-columns: repeat(4, 1fr);
     gap: 6px;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
-    background: rgba(11, 15, 23, 0.96);
+    background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
@@ -1334,8 +1334,8 @@ body.mode-menubar .toast-container {
 }
 
 .pair-card {
-  background: var(--bg-surface, #131A26);
-  border: 1px solid var(--border-subtle, #1E293B);
+  background: var(--surface, #FFFFFF);
+  border: 1px solid var(--border, #E2E8F0);
   border-radius: 14px;
   padding: 14px;
   display: flex;
@@ -1362,9 +1362,9 @@ body.mode-menubar .toast-container {
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(16, 185, 129, 0.16);
-  color: #34D399;
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(5, 150, 105, 0.12);
+  color: #059669;
+  border: 1px solid rgba(5, 150, 105, 0.3);
 }
 
 .pair-qr-box {
@@ -1391,9 +1391,9 @@ body.mode-menubar .pair-qr-box {
 
 .dismiss-btn {
   appearance: none;
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  background: rgba(30, 41, 59, 0.65);
-  color: #94A3B8;
+  border: 1px solid var(--border-strong, #CBD5E1);
+  background: #F8FAFC;
+  color: #64748B;
   border-radius: 7px;
   padding: 4px 7px;
   font-size: 11px;
@@ -1403,9 +1403,9 @@ body.mode-menubar .pair-qr-box {
 }
 
 .dismiss-btn:hover {
-  background: rgba(239, 68, 68, 0.2);
-  border-color: rgba(239, 68, 68, 0.55);
-  color: #FCA5A5;
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #DC2626;
 }
 
 .bark-form {
@@ -1419,7 +1419,7 @@ body.mode-menubar .pair-qr-box {
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: var(--text-primary, #F8FAFC);
+  color: var(--text-primary, #0F172A);
   cursor: pointer;
 }
 
@@ -1428,9 +1428,9 @@ body.mode-menubar .pair-qr-box {
   box-sizing: border-box;
   padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid #334155;
-  background: #0B0F17;
-  color: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: #0F172A;
   font-size: 12px;
 }
 
@@ -1439,12 +1439,35 @@ body.mode-menubar .pair-qr-box {
   gap: 8px;
 }
 
+.apk-download-block {
+  width: 100%;
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.apk-dl-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.apk-dl-qr-box {
+  width: 156px;
+  height: 156px;
+  margin: 0 auto;
+}
+
 .apk-download-row {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 2px;
 }
 
 .apk-dl-link {
