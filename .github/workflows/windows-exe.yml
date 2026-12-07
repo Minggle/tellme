@@ -12,6 +12,9 @@ on:
       - '.github/workflows/windows-exe.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -54,3 +57,13 @@ jobs:
           name: tellme-windows-exe
           path: dist/TellMe.exe
           retention-days: 90
+
+      - name: Sync artifacts to latest GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = gh release list --limit 1 --json tagName --jq ".[0].tagName"
+          if ($tag) {
+            gh release upload $tag "dist/TellMe-Setup.exe" "dist/TellMe.exe" --clobber
+          }

@@ -8,6 +8,9 @@ on:
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -50,3 +53,13 @@ jobs:
           name: tellme-android-debug-apk
           path: dist/tellme-android-debug.apk
           retention-days: 90
+
+      - name: Sync APK to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/tellme-android-debug.apk dist/TellMe-Android.apk
+          TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
+          if [ -n "$TAG" ]; then
+            gh release upload "$TAG" dist/TellMe-Android.apk --clobber
+          fi
