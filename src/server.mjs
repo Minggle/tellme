@@ -879,15 +879,53 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  function detectPendingToolApproval(filePath, now) {
+    try {
+      const stat = fs.statSync(filePath);
+      const quietMs = now - stat.mtimeMs;
+      if (quietMs < 15_000 || quietMs > 30 * 60 * 1000) return null;
+      const readSize = Math.min(stat.size, 32768);
+      if (readSize <= 0) return null;
+      const fd = fs.openSync(filePath, 'r');
+      let tail = '';
+      try {
+        const buf = Buffer.alloc(readSize);
+        fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+        tail = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const lines = tail.split(/\r?\n/).filter((l) => l && l.trim().startsWith('{'));
+      if (lines.length === 0) return null;
+      const last = JSON.parse(lines[lines.length - 1]);
+      if (last?.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls) && last.tool_calls.length > 0) {
+        const tc = last.tool_calls[last.tool_calls.length - 1];
+        const toolName = String(tc?.name || 'tool');
+        let detail = '';
+        if (tc?.args && typeof tc.args === 'object') {
+          const rawSummary = tc.args.toolSummary || tc.args.CommandLine || tc.args.Path || '';
+          detail = String(rawSummary).replace(/^"|"$/g, '').replace(/\s+/g, ' ').trim();
+          if (detail.length > 64) detail = `${detail.slice(0, 63)}…`;
+        }
+        return {
+          toolName,
+          summary: detail ? `等待确认：${detail}` : `等待确认：${toolName}`,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   function reconcileStaleRunningSessions() {
     try {
       const sessions = store.listSessions({ view: 'flat' });
       const now = Date.now();
       let changed = 0;
       for (const s of sessions) {
-        if (s.status !== 'running') continue;
+        if (s.status !== 'running' && s.status !== 'idle') continue;
         const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
-        let isStale = false;
 
         if (s.transcriptPath && typeof s.transcriptPath === 'string') {
           const compactPath = s.transcriptPath.endsWith('transcript_full.jsonl')
@@ -895,6 +933,37 @@ export function createTellMeServer(options = {}) {
             : s.transcriptPath;
           const targetPath = fs.existsSync(compactPath) ? compactPath : s.transcriptPath;
           if (fs.existsSync(targetPath)) {
+            // 1) Detect pending Antigravity tool permission / ask_question approval
+            if (s.tool === 'antigravity' || s.tool === 'agy') {
+              const pendingApproval = detectPendingToolApproval(targetPath, now);
+              if (pendingApproval) {
+                const res = store.ingestEvent(
+                  {
+                    tool: s.tool,
+                    host: s.host,
+                    hostOs: s.hostOs,
+                    sessionId: s.rawSessionId,
+                    event: 'antigravity_approval_detected',
+                    status: 'waiting_input',
+                    title: s.title,
+                    summary: pendingApproval.summary,
+                    cwd: s.cwd,
+                    transcriptPath: s.transcriptPath,
+                    timestamp: now,
+                  },
+                  { host: s.host, hostOs: s.hostOs },
+                );
+                if (res) {
+                  handleIngestedResult(res);
+                }
+                continue;
+              }
+            }
+
+            if (s.status !== 'running') continue;
+
+            // 2) Reconcile stale running sessions (while protecting active background tasks & Swarm workers)
+            let isStale = false;
             try {
               const stat = fs.statSync(targetPath);
               const quietMs = now - stat.mtimeMs;
@@ -909,14 +978,30 @@ export function createTellMeServer(options = {}) {
             } catch {
               // ignore stat failure
             }
-          } else if (idleSinceUpdate > 30 * 60 * 1000) {
-            isStale = true;
+            if (isStale) {
+              store.ingestEvent(
+                {
+                  tool: s.tool,
+                  host: s.host,
+                  hostOs: s.hostOs,
+                  sessionId: s.rawSessionId,
+                  event: 'stale_reconcile',
+                  status: 'idle',
+                  title: s.title,
+                  summary: s.summary,
+                  cwd: s.cwd,
+                  transcriptPath: s.transcriptPath,
+                  timestamp: now,
+                },
+                { host: s.host, hostOs: s.hostOs },
+              );
+              changed += 1;
+            }
+            continue;
           }
-        } else if (idleSinceUpdate > 30 * 60 * 1000) {
-          isStale = true;
         }
 
-        if (isStale) {
+        if (s.status === 'running' && idleSinceUpdate > 30 * 60 * 1000) {
           store.ingestEvent(
             {
               tool: s.tool,
@@ -944,19 +1029,24 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  let reconcileTimer = null;
+
   async function start() {
     if (startWatchersFlag) {
       reconcileStaleRunningSessions();
       codexWatcher.start();
       macosWatcher.start();
       herdrWatcher.start();
+      if (!reconcileTimer) {
+        reconcileTimer = setInterval(() => {
+          reconcileStaleRunningSessions();
+        }, 6000);
+        reconcileTimer.unref?.();
+      }
     }
 
     if (!heartbeatTimer) {
       heartbeatTimer = setInterval(() => {
-        if (startWatchersFlag) {
-          reconcileStaleRunningSessions();
-        }
         for (const [clientId, client] of sseClients.entries()) {
           if (client.res.writableEnded || client.res.destroyed) {
             sseClients.delete(clientId);
@@ -994,6 +1084,10 @@ export function createTellMeServer(options = {}) {
   }
 
   async function stop() {
+    if (reconcileTimer) {
+      clearInterval(reconcileTimer);
+      reconcileTimer = null;
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
