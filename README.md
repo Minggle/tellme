@@ -17,8 +17,9 @@
 - [macOS 快速安装](#macos-快速安装)
 - [Windows 部署指引](#windows-部署指引)
 - [macOS + Windows 通过 Tailscale 多机汇总](#macos--windows-通过-tailscale-多机汇总)
+- [通过 Alma Relay 实现公网远程推送（无需 Tailscale）](#通过-alma-relay-实现公网远程推送无需-tailscale)
 - [Web / PWA 看板与手机扫码](#web--pwa-看板与手机扫码)
-- [远程推送扩展口与第二期规划](#远程推送扩展口与第二期规划)
+- [远程推送扩展口与移动端客户端](#远程推送扩展口与移动端客户端)
 - [开发验证与故障排查](#开发验证与故障排查)
 - [License](#license)
 
@@ -65,12 +66,14 @@ tellme/
 │   ├── config.mjs               # ~/.tellme/config.json 与环境变量加载
 │   ├── protocol.mjs             # 6 工具归一化、5 态优先级、分组与排序算法
 │   ├── store.mjs                # 原生 node:sqlite (DatabaseSync) WAL 持久化
-│   ├── server.mjs               # HTTP + SSE (/api/stream) + 静态资源服务
+│   ├── server.mjs               # HTTP + SSE (/api/stream) + Relay 配置接口与静态服务
+│   ├── relay-client.mjs         # Alma Relay 反向隧道与 /api/ws 虚拟 WebSocket 客户端
 │   ├── platform.mjs             # LAN/Tailscale 发现、原生通知、窗口唤起
-│   ├── notifier-hook.mjs        # 远程推送预留扩展口（ntfy / Bark / Webhook）
-│   └── watchers/                # codex-sqlite & macos-notify 只读监听器
-├── adapters/                    # 6 类工具适配器、dsh-plugin 与安装/卸载脚本
-├── public/                      # 统一暗黑高对比 Web / PWA 前端与离线 SVG 二维码
+│   ├── notifier-hook.mjs        # 远程推送扩展口（ntfy / Bark / Webhook）
+│   └── watchers/                # codex-sqlite、herdr & macos-notify 只读监听器
+├── adapters/                    # 工具适配器、dsh-plugin 与安装/卸载脚本
+├── public/                      # 统一 Web / PWA 前端（支持 /c/<code>/ 前缀与 WS）
+├── android/                     # 原生 Kotlin Android APK（支持 SSE 与中继 WSS 保活）
 ├── menubar/                     # macOS TellMeBar.app (Swift 6 + AppKit + WKWebView)
 ├── launchd/                     # macOS LaunchAgents 安装与卸载脚本
 ├── windows/                     # Windows 托盘、通知监听、VBS 无黑窗启动与自启脚本
@@ -233,6 +236,41 @@ node adapters\install-adapters.mjs --uninstall
 
 ---
 
+## 通过 Alma Relay 实现公网远程推送（无需 Tailscale）
+
+如果手机不想常驻 Tailscale，可结合自建的 **[Alma Relay](https://github.com/yetone/alma-relay)**（支持 **Cloudflare Workers 免费套餐** 或 **Docker / VPS**），由桌面端 TellMe Hub 主动建立加密出站隧道：
+
+```text
+TellMe Hub (Mac/Win) ──出站 WSS /agent──▶ Alma Relay ◀──WSS /c/<code>/api/ws── TellMe APK / Web
+```
+
+### 1. 在看板中一键配置（推荐）
+
+打开 TellMe 看板 → **「📱 手机」→「☁️ 远程中继」**：
+1. 勾选 **「启用 Alma Relay 远程中继隧道」**；
+2. 填入你的中继地址（例如 `https://alma-relay.example.com`）；
+3. 若中继启用了 `RELAY_REGISTRATION_KEY`，将其填入密钥框；
+4. 连接码留空点击 **「保存并连接」**，Hub 会自动生成 256 位随机连接码并建立连接，状态变为 **🟢 已连接** 后，切回 **「🤖 安卓 APK」** 或 **「🌐 Web / iPad」** 下的 **「☁️ 远程中继」** 通道扫码即可配对。
+
+### 2. 也支持配置文件或环境变量
+
+在 `~/.tellme/config.json` 中配置（或使用环境变量 `TELLME_RELAY_ENABLED` / `TELLME_RELAY_URL` / `TELLME_RELAY_CODE` / `TELLME_RELAY_KEY`）：
+
+```json
+{
+  "relay": {
+    "enabled": true,
+    "url": "https://alma-relay.example.com",
+    "code": "留空首次启动自动生成",
+    "key": "你的 RELAY_REGISTRATION_KEY（可选）"
+  }
+}
+```
+
+> **Cloudflare Workers 免费版省电/休眠优化**：中继模式下，Web 看板与 Android APK（`v0.0.3+`）均自动走 **WebSocket（`/api/ws`）** 替代长连 SSE，且 APK 使用 45 秒协议层 `Ping`（由 Cloudflare 边缘自动应答，不唤醒 Durable Object），实现零服务器成本与极低功耗远程推送。
+
+---
+
 ## Web / PWA 看板与手机扫码
 
 启动 Hub 后，直接访问 `http://127.0.0.1:3789/`：
@@ -246,10 +284,10 @@ node adapters\install-adapters.mjs --uninstall
 
 ---
 
-## 远程推送扩展口与第二期规划
+## 远程推送扩展口与移动端客户端
 
-- **远程推送钩子 (`src/notifier-hook.mjs`)**：已预留 `registerNotifier(name, handler)` 与 `dispatchRemoteNotification()` 接口，并在 `config.json` 中预置 `remoteNotifiers`（`ntfy`、`bark`、`webhook`）结构（默认全部 `enabled: false`），方便后续按需接入手机远程推送。
-- **第二期规划（Android APK）**：第一期稳定运行后，将启动第二期安卓原生客户端，通过 SSE/WebSocket 与系统通知渠道实现手机端后台常驻保活与强提醒通知。
+- **远程推送钩子 (`src/notifier-hook.mjs`)**：内置 `ntfy`、`bark`、`webhook` 通道与 `registerNotifier(name, handler)` 扩展口。iPhone / iPad 可直接在看板 **「📱 手机」→「🍎 iPad Bark」** 填入 Bark Device Key，实现锁屏 APNs 秒达通知。
+- **Android 原生客户端 (`android/`)**：支持局域网 / Tailscale（SSE）与 Alma Relay 公网中继（OkHttp WSS + 45s 边缘无唤醒 Ping）两种后台保活推送模式，支持扫码一键配对与自动开机恢复，详见 [android/README.md](./android/README.md)。
 
 ---
 
