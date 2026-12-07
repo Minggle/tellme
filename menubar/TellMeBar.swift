@@ -967,6 +967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 isMuted = muted
             }
             updateStatusDisplay()
+            reconcileActiveNotifications(from: json)
 
         case "session_upsert":
             if let countsDict = json["counts"] as? [String: Any] {
@@ -977,9 +978,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             }
             updateStatusDisplay()
 
-            let shouldNotify = (json["shouldNotify"] as? Bool) ?? false
-            if shouldNotify && !isMuted, let session = json["session"] as? [String: Any] {
-                dispatchNotification(for: session)
+            if let session = json["session"] as? [String: Any] {
+                let sessionId = (session["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let status = (session["status"] as? String) ?? ""
+                let unread = (session["unread"] as? Bool) ?? false
+                let shouldNotify = (json["shouldNotify"] as? Bool) ?? false
+
+                if shouldNotify && !isMuted {
+                    dispatchNotification(for: session)
+                } else if !sessionId.isEmpty && shouldDismissNotification(status: status, unread: unread) {
+                    dismissNotification(forSessionId: sessionId)
+                }
             }
 
         case "mute_change":
@@ -994,6 +1003,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     // MARK: - Native Notifications
+
+    private func shouldDismissNotification(status: String, unread: Bool) -> Bool {
+        if status == "running" || status == "idle" {
+            return true
+        }
+        if (status == "completed" || status == "error") && !unread {
+            return true
+        }
+        return false
+    }
+
+    private func dismissNotification(forSessionId sessionId: String) {
+        FloatingToastManager.shared.dismiss(key: sessionId)
+        if Bundle.main.bundleIdentifier != nil {
+            let id = "tellme-session-\(sessionId)"
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+        }
+    }
+
+    private func reconcileActiveNotifications(from payload: [String: Any]) {
+        let activeKeys = FloatingToastManager.shared.activeKeys().filter { !$0.hasPrefix("test-") }
+        guard !activeKeys.isEmpty else { return }
+
+        if counts.waitingInput == 0 && counts.completedUnread == 0 && counts.errorUnread == 0 {
+            for key in activeKeys {
+                dismissNotification(forSessionId: key)
+            }
+            return
+        }
+
+        if let sessions = payload["sessions"] as? [[String: Any]] {
+            var sessionMap: [String: [String: Any]] = [:]
+            for s in sessions {
+                if let id = (s["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                    sessionMap[id] = s
+                }
+            }
+            for key in activeKeys {
+                guard let session = sessionMap[key] else {
+                    dismissNotification(forSessionId: key)
+                    continue
+                }
+                let status = (session["status"] as? String) ?? ""
+                let unread = (session["unread"] as? Bool) ?? false
+                if shouldDismissNotification(status: status, unread: unread) {
+                    dismissNotification(forSessionId: key)
+                }
+            }
+        }
+    }
 
     private func dispatchNotification(for session: [String: Any]) {
         let sessionId = (session["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? UUID().uuidString
@@ -1047,7 +1107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             content.sound = .default
 
             let request = UNNotificationRequest(
-                identifier: "tellme-\(UUID().uuidString)",
+                identifier: "tellme-session-\(sessionId)",
                 content: content,
                 trigger: nil
             )
@@ -1253,6 +1313,10 @@ final class FloatingToastManager {
             ctx.duration = 0.18
             panel.animator().alphaValue = 1
         }
+    }
+
+    func activeKeys() -> [String] {
+        items.map(\.key)
     }
 
     func dismiss(key: String) {
