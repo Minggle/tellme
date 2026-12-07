@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 import UserNotifications
 import WebKit
 
@@ -101,12 +102,7 @@ struct StatusCounts: Sendable {
     }
 
     var menuBarTitle: String {
-        var parts: [String] = []
-        if waitingInput > 0 { parts.append("🟡\(waitingInput)") }
-        if completedUnread > 0 { parts.append("🟢\(completedUnread)") }
-        if errorUnread > 0 { parts.append("🔴\(errorUnread)") }
-        if running > 0 { parts.append("🔵\(running)") }
-        return parts.isEmpty ? "⚪" : parts.joined(separator: " ")
+        "🟡\(waitingInput) 🟢\(completedUnread) 🔴\(errorUnread) 🔵\(running)"
     }
 }
 
@@ -138,9 +134,9 @@ final class PopoverViewController: NSViewController, WKNavigationDelegate {
     var onRequestClose: (() -> Void)?
 
     override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 500))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 660))
         container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0).cgColor
+        container.layer?.backgroundColor = NSColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1.0).cgColor
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
@@ -389,7 +385,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         self.popoverController = controller
 
         let pop = NSPopover()
-        pop.contentSize = NSSize(width: 380, height: 500)
+        pop.contentSize = NSSize(width: 420, height: 660)
+        pop.appearance = NSAppearance(named: .aqua)
         pop.behavior = .applicationDefined
         pop.animates = true
         pop.delegate = self
@@ -931,11 +928,13 @@ final class FloatingToastManager {
         let accentColor: NSColor
         switch status {
         case "waiting_input":
-            accentColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+            accentColor = NSColor(calibratedRed: 0.851, green: 0.467, blue: 0.024, alpha: 1.0) // #D97706
         case "error":
-            accentColor = NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
+            accentColor = NSColor(calibratedRed: 0.851, green: 0.176, blue: 0.125, alpha: 1.0) // #D92D20
+        case "running":
+            accentColor = NSColor(calibratedRed: 0.000, green: 0.478, blue: 1.000, alpha: 1.0) // #007AFF
         default:
-            accentColor = NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0)
+            accentColor = NSColor(calibratedRed: 0.122, green: 0.545, blue: 0.298, alpha: 1.0) // #1F8B4C
         }
 
         let panel = NSPanel(
@@ -948,6 +947,7 @@ final class FloatingToastManager {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.appearance = NSAppearance(named: .aqua)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
@@ -957,40 +957,64 @@ final class FloatingToastManager {
             onClick()
         }
         container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.10, blue: 0.16, alpha: 0.96).cgColor
-        container.layer?.cornerRadius = 12
+        container.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.98).cgColor
+        container.layer?.cornerRadius = 14
+        container.layer?.masksToBounds = true
         container.layer?.borderWidth = 1
-        container.layer?.borderColor = accentColor.withAlphaComponent(0.55).cgColor
+        container.layer?.borderColor = NSColor(calibratedRed: 0.898, green: 0.898, blue: 0.918, alpha: 1.0).cgColor
 
-        let accentBar = NSView(frame: NSRect(x: 0, y: 0, width: 5, height: cardHeight))
-        accentBar.wantsLayer = true
-        accentBar.layer?.backgroundColor = accentColor.cgColor
-        container.addSubview(accentBar)
+        // Top-row left-to-right gradient banner matching Windows & Web Apple cards
+        let headerH: CGFloat = 32
+        let headerView = NSView(frame: NSRect(x: 0, y: cardHeight - headerH, width: cardWidth, height: headerH))
+        headerView.wantsLayer = true
+        let grad = CAGradientLayer()
+        grad.frame = headerView.bounds
+        grad.startPoint = CGPoint(x: 0.0, y: 0.5)
+        grad.endPoint = CGPoint(x: 1.0, y: 0.5)
+        grad.colors = [
+            accentColor.withAlphaComponent(0.32).cgColor,
+            accentColor.withAlphaComponent(0.13).cgColor,
+            accentColor.withAlphaComponent(0.0).cgColor
+        ]
+        grad.locations = [0.0, 0.55, 1.0]
+        headerView.layer?.addSublayer(grad)
+        container.addSubview(headerView)
+
+        let sep = NSView(frame: NSRect(x: 0, y: cardHeight - headerH, width: cardWidth, height: 1))
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = accentColor.withAlphaComponent(0.16).cgColor
+        container.addSubview(sep)
+
+        let dot = NSView(frame: NSRect(x: 14, y: cardHeight - 20, width: 7, height: 7))
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = accentColor.cgColor
+        dot.layer?.cornerRadius = 3.5
+        container.addSubview(dot)
 
         let titleField = NSTextField(labelWithString: title)
-        titleField.frame = NSRect(x: 16, y: cardHeight - 28, width: cardWidth - 48, height: 20)
-        titleField.font = NSFont.boldSystemFont(ofSize: 13)
-        titleField.textColor = .white
+        titleField.frame = NSRect(x: 27, y: cardHeight - 26, width: cardWidth - 58, height: 18)
+        titleField.font = NSFont.boldSystemFont(ofSize: 12)
+        titleField.textColor = accentColor
         titleField.lineBreakMode = .byTruncatingTail
         container.addSubview(titleField)
 
-        let closeBtn = ToastCloseButton(frame: NSRect(x: cardWidth - 28, y: cardHeight - 28, width: 20, height: 20))
+        let closeBtn = ToastCloseButton(frame: NSRect(x: cardWidth - 28, y: cardHeight - 26, width: 20, height: 20))
         closeBtn.onClose = { [weak self] in
             self?.dismiss(key: key)
         }
         container.addSubview(closeBtn)
 
         let subField = NSTextField(labelWithString: subtitle)
-        subField.frame = NSRect(x: 16, y: cardHeight - 51, width: cardWidth - 28, height: 18)
-        subField.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        subField.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
+        subField.frame = NSRect(x: 14, y: cardHeight - 54, width: cardWidth - 28, height: 19)
+        subField.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        subField.textColor = NSColor(calibratedRed: 0.114, green: 0.114, blue: 0.122, alpha: 1.0) // #1D1D1F
         subField.lineBreakMode = .byTruncatingTail
         container.addSubview(subField)
 
         let bodyField = NSTextField(labelWithString: body)
-        bodyField.frame = NSRect(x: 16, y: 12, width: cardWidth - 28, height: 18)
-        bodyField.font = NSFont.systemFont(ofSize: 11)
-        bodyField.textColor = NSColor(calibratedWhite: 0.68, alpha: 1.0)
+        bodyField.frame = NSRect(x: 14, y: 12, width: cardWidth - 28, height: 18)
+        bodyField.font = NSFont.systemFont(ofSize: 11.5)
+        bodyField.textColor = NSColor(calibratedRed: 0.431, green: 0.431, blue: 0.451, alpha: 1.0) // #6E6E73
         bodyField.lineBreakMode = .byTruncatingTail
         container.addSubview(bodyField)
 
@@ -1076,7 +1100,7 @@ private final class ToastCloseButton: NSView {
         label.frame = bounds
         label.alignment = .center
         label.font = NSFont.systemFont(ofSize: 12, weight: .bold)
-        label.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        label.textColor = NSColor(calibratedRed: 0.682, green: 0.682, blue: 0.698, alpha: 1.0) // #AEAEB2
         addSubview(label)
     }
 
