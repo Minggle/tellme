@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { TOOL_META } from './protocol.mjs';
 
@@ -288,7 +289,8 @@ export async function focusToolWindow({ tool, cwd, host } = {}, context = {}) {
   const localHosts = new Set(
     [config.hostAlias, os.hostname(), 'localhost', '127.0.0.1'].filter(Boolean),
   );
-  if (host && !localHosts.has(host)) {
+  const isLocalHerdrTool = tool === 'kimi_code' || tool === 'opencode';
+  if (host && !localHosts.has(host) && !isLocalHerdrTool) {
     return { focused: false, reason: 'remote_host', method: 'none' };
   }
 
@@ -334,19 +336,39 @@ export async function focusToolWindow({ tool, cwd, host } = {}, context = {}) {
 
   if (platform === 'win32') {
     const processNames = TOOL_META[tool]?.winProcessNames || ['WindowsTerminal'];
+    const projectHint = cwd ? path.basename(String(cwd).replace(/[\\/]+$/, '')) : '';
     const psScript = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinFocusHelper {
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+"@
 $targets = ($env:TELLME_FOCUS_TARGETS -split ',')
+$hint = [string]$env:TELLME_FOCUS_HINT
 $wshell = New-Object -ComObject WScript.Shell
+$candidates = @()
 foreach ($name in $targets) {
   $procs = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-  if ($procs) {
-    if ($wshell.AppActivate($procs[0].Id)) {
-      Write-Output $name
-      exit 0
-    }
-  }
+  if ($procs) { $candidates += $procs }
 }
-exit 1
+if ($candidates.Count -eq 0) { exit 1 }
+$chosen = $null
+if (-not [string]::IsNullOrWhiteSpace($hint)) {
+  $chosen = $candidates | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle.IndexOf($hint, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
+}
+if ($null -eq $chosen) { $chosen = $candidates[0] }
+$hwnd = $chosen.MainWindowHandle
+if ([WinFocusHelper]::IsIconic($hwnd)) { [WinFocusHelper]::ShowWindow($hwnd, 9) | Out-Null }
+[WinFocusHelper]::BringWindowToTop($hwnd) | Out-Null
+[WinFocusHelper]::SetForegroundWindow($hwnd) | Out-Null
+try { $wshell.AppActivate($chosen.Id) | Out-Null } catch {}
+Write-Output $chosen.ProcessName
+exit 0
 `.trim();
 
     try {
@@ -354,11 +376,12 @@ exit 1
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
         {
-          timeout: 3000,
+          timeout: 3500,
           windowsHide: true,
           env: {
             ...process.env,
             TELLME_FOCUS_TARGETS: processNames.join(','),
+            TELLME_FOCUS_HINT: projectHint,
           },
         },
       );

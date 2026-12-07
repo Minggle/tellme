@@ -51,7 +51,7 @@ export const TOOL_META = {
     shortLabel: 'Codex',
     macosApp: 'ChatGPT',
     macosApps: ['ChatGPT', 'Codex', 'Ghostty', 'iTerm2', 'Terminal'],
-    winProcessNames: ['WindowsTerminal', 'codex'],
+    winProcessNames: ['Codex', 'WindowsTerminal', 'codex'],
   },
   deepseek_harness: {
     tool: 'deepseek_harness',
@@ -75,7 +75,7 @@ export const TOOL_META = {
     shortLabel: 'Kimi',
     macosApp: 'Terminal',
     macosApps: ['Ghostty', 'iTerm2', 'iTerm', 'Terminal', 'Warp'],
-    winProcessNames: ['WindowsTerminal', 'pwsh', 'kimi'],
+    winProcessNames: ['herdr', 'WindowsTerminal', 'pwsh', 'kimi'],
   },
   opencode: {
     tool: 'opencode',
@@ -83,7 +83,7 @@ export const TOOL_META = {
     shortLabel: 'OpenCode',
     macosApp: 'Terminal',
     macosApps: ['Ghostty', 'iTerm2', 'iTerm', 'Terminal', 'Warp'],
-    winProcessNames: ['WindowsTerminal', 'pwsh', 'opencode'],
+    winProcessNames: ['herdr', 'WindowsTerminal', 'pwsh', 'opencode'],
   },
 };
 

@@ -16,8 +16,14 @@ namespace TellMeApp;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0].StartsWith("tellme://", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleProtocolLaunch(args[0]);
+            return;
+        }
+
         using var mutex = new Mutex(true, "TellMeApp_SingleInstance_Mutex", out bool isNew);
         if (!isNew)
         {
@@ -26,6 +32,44 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         Application.Run(new TellMeTrayContext());
+    }
+
+    private static void HandleProtocolLaunch(string rawUri)
+    {
+        try
+        {
+            if (!Uri.TryCreate(rawUri, UriKind.Absolute, out var uri)) return;
+            var host = (uri.Host ?? "").ToLowerInvariant();
+            if (host != "focus") return;
+
+            var query = uri.Query.TrimStart('?');
+            string sessionId = "";
+            foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var idx = part.IndexOf('=');
+                if (idx <= 0) continue;
+                var k = Uri.UnescapeDataString(part[..idx]);
+                var v = Uri.UnescapeDataString(part[(idx + 1)..]);
+                if (string.Equals(k, "id", StringComparison.OrdinalIgnoreCase))
+                {
+                    sessionId = v.Trim();
+                    break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(sessionId)) return;
+
+            var cfg = TellMeConfig.Load();
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{cfg.HubUrl}/api/sessions/{Uri.EscapeDataString(sessionId)}/focus");
+            if (!string.IsNullOrWhiteSpace(cfg.Token))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.Token);
+                req.Headers.Add("X-TellMe-Token", cfg.Token);
+            }
+            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            client.SendAsync(req).GetAwaiter().GetResult();
+        }
+        catch { }
     }
 }
 
@@ -1173,7 +1217,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         return (ColorTranslator.FromHtml("#F2F2F7"), ColorTranslator.FromHtml("#8E8E93"), "空闲");
     }
 
-    // Dispatch native Windows 10/11 Notification Center toast only (no duplicate custom floating card)
+    // Dispatch native Windows 10/11 Notification Center toast with click-to-focus protocol launch
     private void ShowFloatingToast(SessionItem s)
     {
         var toolLabel = GetToolLabel(s.Tool);
@@ -1188,10 +1232,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var header = isRemote ? $"{toolLabel} · {statusText} [{s.Host}]" : $"{toolLabel} · {statusText}";
         var subtitle = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
 
-        SendWindowsSystemToast(header, subtitle, s.Summary);
+        SendWindowsSystemToast(s.Id, header, subtitle, s.Summary);
     }
 
-    private void SendWindowsSystemToast(string title, string line1, string? line2)
+    private void SendWindowsSystemToast(string sessionId, string title, string line1, string? line2)
     {
         _ = Task.Run(() =>
         {
@@ -1207,16 +1251,34 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     nKey?.SetValue("ShowInActionCenter", 1, RegistryValueKind.DWord);
                 }
 
+                var exePath = Environment.ProcessPath;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                {
+                    using var proto = Registry.CurrentUser.CreateSubKey(@"Software\Classes\tellme");
+                    proto?.SetValue("", "URL:TellMe Protocol");
+                    proto?.SetValue("URL Protocol", "");
+                    using var cmd = Registry.CurrentUser.CreateSubKey(@"Software\Classes\tellme\shell\open\command");
+                    cmd?.SetValue("", $"\"{exePath}\" \"%1\"");
+                }
+
+                var launchUri = string.IsNullOrWhiteSpace(sessionId)
+                    ? ""
+                    : $"tellme://focus?id={Uri.EscapeDataString(sessionId)}";
+
                 const string psScript = @"
 $aumid = 'TellMe.Desktop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$tpl = if ([string]::IsNullOrWhiteSpace($env:TELLME_T2)) { [Windows.UI.Notifications.ToastTemplateType]::ToastText02 } else { [Windows.UI.Notifications.ToastTemplateType]::ToastText04 }
-$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($tpl)
-$texts = $xml.GetElementsByTagName('text')
-$texts.Item(0).AppendChild($xml.CreateTextNode($env:TELLME_T0)) | Out-Null
-$texts.Item(1).AppendChild($xml.CreateTextNode($env:TELLME_T1)) | Out-Null
-if ($texts.Length -ge 3 -and -not [string]::IsNullOrWhiteSpace($env:TELLME_T2)) { $texts.Item(2).AppendChild($xml.CreateTextNode($env:TELLME_T2)) | Out-Null }
+$xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+$esc = { param($s) [System.Security.SecurityElement]::Escape([string]$s) }
+$t0 = & $esc $env:TELLME_T0
+$t1 = & $esc $env:TELLME_T1
+$t2 = & $esc $env:TELLME_T2
+$launch = & $esc $env:TELLME_LAUNCH
+$launchAttrs = if ([string]::IsNullOrWhiteSpace($launch)) { '' } else { ' activationType=""protocol"" launch=""' + $launch + '""' }
+$line2Xml = if ([string]::IsNullOrWhiteSpace($t2)) { '' } else { '<text>' + $t2 + '</text>' }
+$rawXml = '<toast' + $launchAttrs + '><visual><binding template=""ToastGeneric""><text>' + $t0 + '</text><text>' + $t1 + '</text>' + $line2Xml + '</binding></visual></toast>'
+$xml.LoadXml($rawXml)
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
 ";
@@ -1230,6 +1292,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 psi.Environment["TELLME_T0"] = title;
                 psi.Environment["TELLME_T1"] = line1;
                 psi.Environment["TELLME_T2"] = line2 ?? "";
+                psi.Environment["TELLME_LAUNCH"] = launchUri;
                 using var p = Process.Start(psi);
                 p?.WaitForExit(3500);
             }
