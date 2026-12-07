@@ -1088,35 +1088,19 @@ $miTest.Add_Click({
 $miReadAll.Add_Click({ $btnReadAll.PerformClick() })
 $miMute.Add_Click({ $btnMute.PerformClick() })
 
-# Hover-to-open support on tray icon (guards against stealing focus from right-click menu)
+# Tray icon: click-only (no hover auto-open since desktop floating pill handles hover)
 $appState.MenuOpen = $false
-$appState.LastHoverPos = [System.Drawing.Point]::Empty
-
-$hoverOpenTimer = New-Object System.Windows.Forms.Timer
-$hoverOpenTimer.Interval = 320
-$hoverOpenTimer.Add_Tick({
-    $hoverOpenTimer.Stop()
-    if ($appState.MenuOpen -or $contextMenu.Visible -or $popup.Visible) { return }
-    if ([System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return }
-    $cur = [System.Windows.Forms.Cursor]::Position
-    $last = $appState.LastHoverPos
-    if ([Math]::Abs($cur.X - $last.X) -gt 24 -or [Math]::Abs($cur.Y - $last.Y) -gt 24) { return }
-    Show-PopupWindow
-})
 
 $contextMenu.Add_Opening({
     $appState.MenuOpen = $true
-    $hoverOpenTimer.Stop()
 })
 $contextMenu.Add_Closed({
     $appState.MenuOpen = $false
-    $hoverOpenTimer.Stop()
 })
 
 $notifyIcon.ContextMenuStrip = $contextMenu
 $notifyIcon.Add_MouseDown({
     param($sender, $e)
-    $hoverOpenTimer.Stop()
     if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
         $appState.MenuOpen = $true
         if ($popup.Visible -and -not $appState.Pinned) {
@@ -1124,17 +1108,8 @@ $notifyIcon.Add_MouseDown({
         }
     }
 })
-$notifyIcon.Add_MouseMove({
-    if ($appState.MenuOpen -or $contextMenu.Visible -or $popup.Visible) { return }
-    if ([System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None) { return }
-    $appState.LastHoverPos = [System.Windows.Forms.Cursor]::Position
-    if (-not $hoverOpenTimer.Enabled) {
-        $hoverOpenTimer.Start()
-    }
-})
 $notifyIcon.Add_MouseClick({
     param($sender, $e)
-    $hoverOpenTimer.Stop()
     if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
         if ($popup.Visible) {
             $popup.Hide()
@@ -1436,7 +1411,6 @@ $appContext = New-Object System.Windows.Forms.ApplicationContext
 $miExit.Add_Click({
     $shared.Stop = $true
     $uiTimer.Stop()
-    $hoverOpenTimer.Stop()
     $floatHoverTimer.Stop()
     $floatLeaveTimer.Stop()
     Close-AllFloatingToasts
@@ -1452,7 +1426,6 @@ try {
 } finally {
     $shared.Stop = $true
     $uiTimer.Stop()
-    try { $hoverOpenTimer.Stop() } catch {}
     try { $floatHoverTimer.Stop() } catch {}
     try { $floatLeaveTimer.Stop() } catch {}
     Close-AllFloatingToasts

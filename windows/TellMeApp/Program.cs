@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
 
 namespace TellMeApp;
@@ -416,12 +418,17 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
     private int S(int px) => (int)Math.Round(px * _dpiScale);
     private readonly Panel _headerDotsPanel;
+    private readonly Panel _webPanel;
+    private WebView2? _webView;
+    private bool _webViewInitializing;
+    private string _activeView = "sessions"; // "sessions" | "pair" | "dashboard"
+    private readonly ApplePillButton _btnPair;
     private readonly ApplePillButton _btnMute;
+    private readonly ApplePillButton _btnWeb;
     private readonly ApplePillButton _btnPin;
     private readonly ToolStripMenuItem _miStartup;
     private readonly ToolStripMenuItem _miFloat;
     private readonly System.Windows.Forms.Timer _uiTimer;
-    private readonly System.Windows.Forms.Timer _hoverOpenTimer;
     private readonly System.Windows.Forms.Timer _floatHoverTimer;
     private readonly System.Windows.Forms.Timer _floatLeaveTimer;
 
@@ -440,7 +447,6 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private bool _floatOpenedPopup;
     private Point _floatDragOrigin = Point.Empty;
     private Point _floatFormOrigin = Point.Empty;
-    private Point _lastHoverPos = Point.Empty;
     private IntPtr _currentIconHandle = IntPtr.Zero;
     private string _currentColorHex = "";
 
@@ -517,12 +523,12 @@ internal sealed class TellMeTrayContext : ApplicationContext
         header.Controls.Add(actionRow);
 
         var btnReadAll = CreateHeaderButton("已读", S(72));
-        var btnPair = CreateHeaderButton("手机", S(72));
+        _btnPair = CreateHeaderButton("手机", S(72));
         _btnMute = CreateHeaderButton("静音", S(72));
-        var btnWeb = CreateHeaderButton("看板", S(72));
+        _btnWeb = CreateHeaderButton("看板", S(72));
         _btnPin = CreateHeaderButton("钉住", S(72));
         _btnPin.Margin = new Padding(0);
-        actionRow.Controls.AddRange(new Control[] { btnReadAll, btnPair, _btnMute, btnWeb, _btnPin });
+        actionRow.Controls.AddRange(new Control[] { btnReadAll, _btnPair, _btnMute, _btnWeb, _btnPin });
 
         _sessionFlow = new FlowLayoutPanel
         {
@@ -535,6 +541,15 @@ internal sealed class TellMeTrayContext : ApplicationContext
         };
         root.Controls.Add(_sessionFlow);
         _sessionFlow.BringToFront();
+
+        _webPanel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = ColorTranslator.FromHtml("#F5F5F7"),
+            Visible = false,
+        };
+        root.Controls.Add(_webPanel);
+        _webPanel.BringToFront();
 
         // Desktop Floating Pill Widget (Win11 native rounded corners + always-visible 4 colored dots, DPI-scaled)
         _floatForm = new Form
@@ -564,9 +579,9 @@ internal sealed class TellMeTrayContext : ApplicationContext
         ApplyWin11RoundedCorners(_floatForm.Handle);
 
         btnReadAll.Click += async (_, _) => await MarkAllReadAsync();
-        btnPair.Click += (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" }));
+        _btnPair.Click += async (_, _) => await ToggleInlineViewAsync("pair");
         _btnMute.Click += async (_, _) => await ToggleMuteAsync();
-        btnWeb.Click += (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/"));
+        _btnWeb.Click += async (_, _) => await ToggleInlineViewAsync("dashboard");
         _btnPin.Click += (_, _) =>
         {
             _pinned = !_pinned;
@@ -612,49 +627,22 @@ internal sealed class TellMeTrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出 TellMe", null, (_, _) => ExitApp());
 
-        menu.Opening += (_, _) =>
-        {
-            _menuOpen = true;
-            _hoverOpenTimer.Stop();
-        };
-        menu.Closed += (_, _) =>
-        {
-            _menuOpen = false;
-            _hoverOpenTimer.Stop();
-        };
+        menu.Opening += (_, _) => _menuOpen = true;
+        menu.Closed += (_, _) => _menuOpen = false;
 
         _notifyIcon.ContextMenuStrip = menu;
 
-        _hoverOpenTimer = new System.Windows.Forms.Timer { Interval = 320 };
-        _hoverOpenTimer.Tick += (_, _) =>
-        {
-            _hoverOpenTimer.Stop();
-            if (_menuOpen || menu.Visible || _popup.Visible) return;
-            if (Control.MouseButtons != MouseButtons.None) return;
-            var cur = Cursor.Position;
-            if (Math.Abs(cur.X - _lastHoverPos.X) > 24 || Math.Abs(cur.Y - _lastHoverPos.Y) > 24) return;
-            ShowPopup();
-        };
-
+        // Tray icon: click-only (no hover auto-open since desktop floating pill handles hover)
         _notifyIcon.MouseDown += (_, e) =>
         {
-            _hoverOpenTimer.Stop();
             if (e.Button == MouseButtons.Right)
             {
                 _menuOpen = true;
                 if (_popup.Visible && !_pinned) _popup.Hide();
             }
         };
-        _notifyIcon.MouseMove += (_, _) =>
-        {
-            if (_menuOpen || menu.Visible || _popup.Visible) return;
-            if (Control.MouseButtons != MouseButtons.None) return;
-            _lastHoverPos = Cursor.Position;
-            if (!_hoverOpenTimer.Enabled) _hoverOpenTimer.Start();
-        };
         _notifyIcon.MouseClick += (_, e) =>
         {
-            _hoverOpenTimer.Stop();
             if (e.Button == MouseButtons.Left)
             {
                 if (_popup.Visible) _popup.Hide();
@@ -763,6 +751,72 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _uiTimer.Start();
 
         StartSseWorker();
+    }
+
+    private async Task ToggleInlineViewAsync(string targetView)
+    {
+        if (_activeView == targetView)
+        {
+            SwitchToNativeSessionsView();
+            return;
+        }
+
+        var url = targetView == "pair"
+            ? _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" })
+            : _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar" });
+
+        _activeView = targetView;
+        _btnPair.Active = targetView == "pair";
+        _btnWeb.Active = targetView == "dashboard";
+        _sessionFlow.Visible = false;
+        _webPanel.Visible = true;
+        _webPanel.BringToFront();
+
+        try
+        {
+            if (_webView is null && !_webViewInitializing)
+            {
+                _webViewInitializing = true;
+                var userDataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TellMe",
+                    "WebView2");
+                Directory.CreateDirectory(userDataDir);
+                var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
+                var wv = new WebView2
+                {
+                    Dock = DockStyle.Fill,
+                    DefaultBackgroundColor = ColorTranslator.FromHtml("#F5F5F7"),
+                };
+                _webPanel.Controls.Clear();
+                _webPanel.Controls.Add(wv);
+                await wv.EnsureCoreWebView2Async(env);
+                _webView = wv;
+                _webViewInitializing = false;
+            }
+
+            if (_webView is not null)
+            {
+                _webView.Source = new Uri(url);
+            }
+        }
+        catch
+        {
+            _webViewInitializing = false;
+            SwitchToNativeSessionsView();
+            OpenSafeHttpUrl(url);
+        }
+    }
+
+    private void SwitchToNativeSessionsView()
+    {
+        _activeView = "sessions";
+        _btnPair.Active = false;
+        _btnWeb.Active = false;
+        _webPanel.Visible = false;
+        _sessionFlow.Visible = true;
+        _sessionFlow.BringToFront();
+        RenderSessions();
     }
 
     private ApplePillButton CreateHeaderButton(string text, int w) =>
@@ -1486,9 +1540,9 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
     {
         try { _cts.Cancel(); } catch { }
         _uiTimer.Stop();
-        _hoverOpenTimer.Stop();
         _floatHoverTimer.Stop();
         _floatLeaveTimer.Stop();
+        try { _webView?.Dispose(); } catch { }
         while (_toastStack.Count > 0)
         {
             var t = _toastStack[0];
