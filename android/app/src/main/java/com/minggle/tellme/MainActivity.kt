@@ -5,11 +5,14 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebChromeClient
@@ -29,6 +32,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import java.net.HttpURLConnection
@@ -73,63 +80,72 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F4F6FA"))
+            setBackgroundColor(Color.parseColor("#F5F5F7"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
+        // Light status bar & navigation bar icons for crisp light theme
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.parseColor("#FFFFFF")
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#FFFFFF"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
 
         statusLabel = TextView(this).apply {
             text = "TellMe"
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(Color.parseColor("#1D1D1F"))
             textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
 
-        val btnQr = Button(this).apply {
-            text = "扫码"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#2563EB"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+        fun makeTopPill(label: String, bgHex: String, fgHex: String, marginStartDp: Int = 0): Button {
+            return Button(this).apply {
+                text = label
+                textSize = 12f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                stateListAnimator = null
+                setTextColor(Color.parseColor(fgHex))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = dp(9).toFloat()
+                }
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(marginStartDp)
+                }
+            }
+        }
+
+        val btnQr = makeTopPill("扫码", "#007AFF", "#FFFFFF", 0).apply {
             setOnClickListener { launchQrScanner() }
         }
-
-        val btnRefresh = Button(this).apply {
-            text = "刷新"
-            textSize = 12f
-            setTextColor(Color.parseColor("#0F172A"))
-            setBackgroundColor(Color.parseColor("#E2E8F0"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = dp(6)
-            }
+        val btnRefresh = makeTopPill("刷新", "#F2F2F7", "#1D1D1F", 6).apply {
             setOnClickListener { loadDashboard() }
         }
-
-        val btnSettings = Button(this).apply {
-            text = "设置"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#059669"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = dp(6)
-            }
+        val btnSettings = makeTopPill("设置", "#E6F7EC", "#1F8B4C", 6).apply {
             setOnClickListener { showSettingsDialog() }
         }
 
@@ -138,8 +154,13 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(btnRefresh)
         topBar.addView(btnSettings)
 
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#E5E5EA"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        }
+
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#F4F6FA"))
+            setBackgroundColor(Color.parseColor("#F5F5F7"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -168,8 +189,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(topBar)
+        root.addView(divider)
         root.addView(webView)
         setContentView(root)
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+            val bars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            topBar.setPadding(dp(14), bars.top + dp(10), dp(14), dp(10))
+            v.setPadding(bars.left, 0, bars.right, bars.bottom)
+            windowInsets
+        }
 
         applyKeepScreenOn()
         requestNotificationPermissionIfNeeded()
