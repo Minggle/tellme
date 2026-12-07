@@ -695,20 +695,108 @@ function uninstallCodex(paths, { dryRun }) {
   };
 }
 
-function inspectDsh(paths) {
+const DSH_TELLME_BLOCK_RE = /\r?\n?- insert:\r?\n(?:\s*# tellme\r?\n)?\s*- id:\s*tellme-dsh[\s\S]*?(?=\r?\n- insert:|\s*$)/;
+
+function installDsh(paths, { dryRun }) {
   const detected = fs.existsSync(paths.dshProfileDir);
   const patchPath = path.join(paths.dshProfileDir, 'cordis.patch.yml');
   const notifyMeDir = path.join(paths.dshProfileDir, 'node_modules', 'dsh-notify-me');
+  const targetPluginDir = path.join(paths.dshProfileDir, 'node_modules', '@tellme', 'dsh-plugin');
+
+  if (!detected) {
+    return {
+      target: 'dsh',
+      detected: false,
+      profileDir: paths.dshProfileDir,
+      hasPatchFile: false,
+      hasDshNotifyMe: false,
+      pluginDir: paths.dshPluginDir,
+      action: 'skipped_missing',
+      dryRun,
+    };
+  }
+
+  let backup = null;
+  let action = 'unchanged';
+
+  if (!dryRun && fs.existsSync(paths.dshPluginDir)) {
+    fs.mkdirSync(path.dirname(targetPluginDir), { recursive: true });
+    fs.cpSync(paths.dshPluginDir, targetPluginDir, { recursive: true, force: true });
+  }
+
+  const hasPatchFile = fs.existsSync(patchPath);
+  const raw = hasPatchFile ? fs.readFileSync(patchPath, 'utf8') : '';
+  if (!/id:\s*tellme-dsh\b/.test(raw)) {
+    const snippet = [
+      '',
+      '- insert:',
+      '    # tellme',
+      '    - id: tellme-dsh',
+      '      name: "@tellme/dsh-plugin"',
+      '      config:',
+      '        hubUrl: "http://127.0.0.1:3789"',
+      '        token: ""',
+      '        timeoutMs: 1500',
+      '        includeSubagents: false',
+      '',
+    ].join('\n');
+    if (hasPatchFile) {
+      backup = backupFile(patchPath, 'dsh-cordis.patch.yml', paths, dryRun);
+    }
+    const nextContent = raw ? `${raw.replace(/\s*$/, '')}\n${snippet}` : snippet.trimStart();
+    writeFileSafe(patchPath, nextContent, dryRun);
+    action = hasPatchFile ? 'updated' : 'created';
+  }
+
   return {
     target: 'dsh',
-    detected,
+    detected: true,
     profileDir: paths.dshProfileDir,
-    hasPatchFile: fs.existsSync(patchPath),
+    hasPatchFile: true,
     hasDshNotifyMe: fs.existsSync(notifyMeDir),
-    pluginDir: paths.dshPluginDir,
-    instructions: detected
-      ? `Detected DSH desktop profile at ${paths.dshProfileDir}. Existing dsh-notify-me was untouched. Link ${paths.dshPluginDir} or point dsh-notify-me hostFallback.target to http://127.0.0.1:3789/api/events (see ${path.join(paths.dshPluginDir, 'README.md')}).`
-      : `DSH desktop profile not found at ${paths.dshProfileDir}.`,
+    pluginDir: targetPluginDir,
+    action,
+    backup,
+    dryRun,
+  };
+}
+
+function uninstallDsh(paths, { dryRun }) {
+  const detected = fs.existsSync(paths.dshProfileDir);
+  const patchPath = path.join(paths.dshProfileDir, 'cordis.patch.yml');
+  const targetPluginDir = path.join(paths.dshProfileDir, 'node_modules', '@tellme', 'dsh-plugin');
+
+  if (!detected) {
+    return { target: 'dsh', detected: false, action: 'skipped_missing', dryRun };
+  }
+
+  let backup = null;
+  let changed = false;
+
+  if (fs.existsSync(patchPath)) {
+    const raw = fs.readFileSync(patchPath, 'utf8');
+    if (/id:\s*tellme-dsh\b/.test(raw)) {
+      backup = backupFile(patchPath, 'dsh-cordis.patch.yml', paths, dryRun);
+      const next = raw.replace(DSH_TELLME_BLOCK_RE, '');
+      writeFileSafe(patchPath, next.endsWith('\n') || !next ? next : `${next}\n`, dryRun);
+      changed = true;
+    }
+  }
+
+  if (fs.existsSync(targetPluginDir)) {
+    if (!dryRun) {
+      fs.rmSync(targetPluginDir, { recursive: true, force: true });
+    }
+    changed = true;
+  }
+
+  return {
+    target: 'dsh',
+    detected: true,
+    profileDir: paths.dshProfileDir,
+    action: changed ? 'uninstalled' : 'unchanged',
+    backup,
+    dryRun,
   };
 }
 
@@ -725,7 +813,7 @@ export function installAdapters(options = {}) {
     claude: installClaude(paths, { dryRun }),
     antigravity: installAntigravity(paths, { dryRun }),
     codex: installCodex(paths, { dryRun }),
-    dsh: inspectDsh(paths),
+    dsh: installDsh(paths, { dryRun }),
   };
 
   return results;
@@ -744,7 +832,7 @@ export function uninstallAdapters(options = {}) {
     claude: uninstallClaude(paths, { dryRun }),
     antigravity: uninstallAntigravity(paths, { dryRun }),
     codex: uninstallCodex(paths, { dryRun }),
-    dsh: inspectDsh(paths),
+    dsh: uninstallDsh(paths, { dryRun }),
   };
 
   return results;
