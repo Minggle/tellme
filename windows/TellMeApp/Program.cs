@@ -461,12 +461,15 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _notifyIcon = new NotifyIcon { Visible = true, Text = "TellMe - 连接中..." };
         UpdateTrayDotIcon("#64748B");
 
+        var initWa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+        var popupHeight = Math.Min(S(760), Math.Max(S(560), initWa.Height - S(68)));
+
         // Frameless compact popup (Apple / macOS Sonoma light style, DPI-scaled)
         _popup = new Form
         {
             Text = "TellMe",
             AutoScaleMode = AutoScaleMode.None,
-            Size = new Size(S(424), S(564)),
+            Size = new Size(S(424), popupHeight),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
@@ -512,8 +515,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
         var actionRow = new FlowLayoutPanel
         {
-            Location = new Point(S(14), S(48)),
-            Size = new Size(S(396), S(34)),
+            Location = new Point(S(16), S(48)),
+            Size = new Size(S(392), S(34)),
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             Margin = new Padding(0),
@@ -522,7 +525,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         };
         header.Controls.Add(actionRow);
 
-        var btnReadAll = CreateHeaderButton("已读", S(72));
+        var btnReadAll = CreateHeaderButton("全已读", S(72));
         _btnPair = CreateHeaderButton("手机", S(72));
         _btnMute = CreateHeaderButton("静音", S(72));
         _btnWeb = CreateHeaderButton("看板", S(72));
@@ -530,13 +533,20 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _btnPin.Margin = new Padding(0);
         actionRow.Controls.AddRange(new Control[] { btnReadAll, _btnPair, _btnMute, _btnWeb, _btnPin });
 
+        var headerTip = new ToolTip();
+        headerTip.SetToolTip(btnReadAll, "将所有未读已完成/异常会话全部标为已读");
+        headerTip.SetToolTip(_btnPair, "在框内显示手机扫码配对与安卓 APK 下载码");
+        headerTip.SetToolTip(_btnMute, "切换全局通知静音");
+        headerTip.SetToolTip(_btnWeb, "在框内切换完整 Web 看板");
+        headerTip.SetToolTip(_btnPin, "钉住窗口（点击其他地方也不关闭）");
+
         _sessionFlow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoScroll = true,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
-            Padding = new Padding(S(14), S(12), S(14), S(12)),
+            Padding = new Padding(S(16), S(12), S(16), S(12)),
             BackColor = ColorTranslator.FromHtml("#F5F5F7"),
         };
         root.Controls.Add(_sessionFlow);
@@ -573,7 +583,6 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _floatInner.Paint += (_, e) => PaintFloatPill(e.Graphics);
         _floatForm.Controls.Add(_floatInner);
 
-        var initWa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
         _floatForm.Location = new Point(initWa.Right - _floatForm.Width - 20, initWa.Bottom - _floatForm.Height - 24);
         _floatForm.Show();
         ApplyWin11RoundedCorners(_floatForm.Handle);
@@ -733,8 +742,16 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 }
                 else
                 {
-                    if (_popup.Visible) { _floatOpenedPopup = false; _popup.Hide(); }
-                    else { _floatOpenedPopup = true; ShowPopup(anchorToFloat: true); }
+                    if (_popup.Visible && !_floatOpenedPopup)
+                    {
+                        _popup.Hide();
+                    }
+                    else
+                    {
+                        // Click-sticky mode: stays open when mouse leaves, closes only on outside click
+                        _floatOpenedPopup = false;
+                        ShowPopup(anchorToFloat: true);
+                    }
                 }
             }
         };
@@ -765,6 +782,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
             ? _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" })
             : _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar" });
 
+        _floatOpenedPopup = false;
         _activeView = targetView;
         _btnPair.Active = targetView == "pair";
         _btnWeb.Active = targetView == "dashboard";
@@ -1094,6 +1112,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 c.Dispose();
             }
 
+            var cardW = Math.Max(S(340), _sessionFlow.ClientSize.Width - S(32));
+
             if (_sessions.Count == 0)
             {
                 _sessionFlow.Controls.Add(new Label
@@ -1101,7 +1121,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     Text = _connected ? "暂无活跃会话\r\n等待 AI 工具事件上报..." : $"正在连接 TellMe Hub ({_config.HubUrl})...",
                     ForeColor = ColorTranslator.FromHtml("#86868B"),
                     Font = new Font("Microsoft YaHei UI", 9.5f),
-                    Size = new Size(S(380), S(92)),
+                    Size = new Size(cardW, S(92)),
                     TextAlign = ContentAlignment.MiddleCenter,
                 });
                 return;
@@ -1118,7 +1138,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
                 var card = new AppleSessionCard(
                     _dpiScale,
-                    S(380),
+                    cardW,
                     S(92),
                     pillBg,
                     accentColor,

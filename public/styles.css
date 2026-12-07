@@ -1375,12 +1375,23 @@ body.mode-menubar .toast-container {
 
 body.mode-menubar .pair-card {
   padding: 10px;
-  gap: 8px;
+  gap: 6px;
 }
 
 body.mode-menubar .pair-qr-box {
-  width: 168px;
-  height: 168px;
+  width: 146px;
+  height: 146px;
+}
+
+body.mode-menubar .apk-download-block {
+  margin-top: 6px;
+  padding-top: 8px;
+  gap: 6px;
+}
+
+body.mode-menubar .apk-dl-qr-box {
+  width: 136px;
+  height: 136px;
 }
 
 .session-actions {
