@@ -283,7 +283,7 @@ export function hasPendingBackgroundTask(transcriptPath) {
   try {
     if (!fs.existsSync(filePath)) return false;
     const stat = fs.statSync(filePath);
-    const readSize = Math.min(stat.size, 65536);
+    const readSize = Math.min(stat.size, 131072);
     if (readSize <= 0) return false;
     const fd = fs.openSync(filePath, 'r');
     let tail = '';
@@ -296,8 +296,13 @@ export function hasPendingBackgroundTask(transcriptPath) {
     }
 
     const activeTasks = new Set();
+    const childConvIds = new Set();
     for (const line of tail.split(/\r?\n/)) {
       if (!line) continue;
+      if (line.includes('All your background tasks have been stopped')) {
+        activeTasks.clear();
+        continue;
+      }
       const startedMatches = line.matchAll(/Tool is running as a background task with task id:\s*([^\s"\\]+)/g);
       for (const m of startedMatches) {
         if (m[1]) activeTasks.add(m[1]);
@@ -306,8 +311,40 @@ export function hasPendingBackgroundTask(transcriptPath) {
       for (const m of doneMatches) {
         if (m[1]) activeTasks.delete(m[1]);
       }
+      // Track Swarm workers & subagents spawned in this conversation
+      const swarmMatches = line.matchAll(/\\?"status\\?"\s*:\s*\\?"added\\?"[^}]*\\?"conversation_id\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi);
+      for (const m of swarmMatches) {
+        if (m[1]) childConvIds.add(m[1]);
+      }
+      const subagentMatches = line.matchAll(/\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi);
+      for (const m of subagentMatches) {
+        if (m[1]) childConvIds.add(m[1]);
+      }
     }
-    return activeTasks.size > 0;
+    if (activeTasks.size > 0) return true;
+
+    // Check if any spawned Swarm worker / subagent transcript was active within the last 120s
+    if (childConvIds.size > 0) {
+      const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\][^/\\]+[/\\]/i);
+      if (brainMatch) {
+        const brainRoot = brainMatch[1];
+        const now = Date.now();
+        for (const cid of childConvIds) {
+          const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+          try {
+            if (fs.existsSync(childLog)) {
+              const cStat = fs.statSync(childLog);
+              if (now - cStat.mtimeMs < 120_000) {
+                return true;
+              }
+            }
+          } catch {
+            // ignore unreadable child log
+          }
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }
