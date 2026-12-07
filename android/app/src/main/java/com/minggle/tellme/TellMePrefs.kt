@@ -33,9 +33,9 @@ class TellMePrefs(context: Context) {
         val base = hubUrl.trimEnd('/')
         if (base.isEmpty()) return ""
         return if (token.isNotEmpty()) {
-            "$base/?token=${android.net.Uri.encode(token)}"
+            "$base/?mode=apk&token=${android.net.Uri.encode(token)}"
         } else {
-            "$base/"
+            "$base/?mode=apk"
         }
     }
 

@@ -23,6 +23,7 @@
           <div class="brand-text">
             <span class="brand-name">TellMe</span>
             <span class="brand-sub">AI 会话通知聚合中心</span>
+            <span class="brand-hub apk-only-control" id="apk-hub-host"></span>
           </div>
         </div>
 
@@ -73,17 +74,32 @@
             <span class="btn-label" id="mute-label">声音开</span>
           </button>
 
-          <button type="button" class="btn btn-secondary desktop-only-control" id="wakelock-btn" aria-pressed="false" title="防止屏幕息屏">
+          <button type="button" class="btn btn-secondary desktop-only-control apk-keep-control" id="wakelock-btn" aria-pressed="false" title="防止屏幕息屏">
             <span class="btn-ico" aria-hidden="true">☀️</span>
             <span class="btn-label" id="wakelock-label">常亮关</span>
           </button>
 
-          <button type="button" class="btn btn-secondary desktop-only-control" id="qr-btn" title="手机扫码连接（Wi-Fi / Tailscale）">
+          <button type="button" class="btn btn-secondary apk-only-control" id="apk-refresh-btn" title="刷新看板">
+            <span class="btn-ico" aria-hidden="true">↻</span>
+            <span class="btn-label">刷新</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary apk-only-control" id="apk-scan-btn" title="扫码配对 Hub">
+            <span class="btn-ico" aria-hidden="true">📷</span>
+            <span class="btn-label">扫码</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary apk-only-control" id="apk-settings-btn" title="连接与保活设置">
+            <span class="btn-ico" aria-hidden="true">⚙️</span>
+            <span class="btn-label">设置</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary desktop-only-control apk-hide-control" id="qr-btn" title="手机扫码连接（Wi-Fi / Tailscale）">
             <span class="btn-ico" aria-hidden="true">📱</span>
             <span class="btn-label">扫码</span>
           </button>
 
-          <button type="button" class="btn btn-icon menubar-hide-control" id="token-btn" title="设置访问 Token" aria-label="设置访问 Token">
+          <button type="button" class="btn btn-icon menubar-hide-control apk-hide-control" id="token-btn" title="设置访问 Token" aria-label="设置访问 Token">
             🔑
           </button>
         </div>

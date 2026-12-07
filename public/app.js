@@ -249,11 +249,18 @@ if (urlToken) {
 }
 
 const isMenubarMode = urlMode === 'menubar';
+const isApkMode = urlMode === 'apk' || typeof window.TellMeAndroid !== 'undefined';
 if (isMenubarMode) {
   document.body.classList.add('mode-menubar');
 }
+if (isApkMode) {
+  document.body.classList.add('mode-apk');
+}
 
-const initialSavedView = safeStorageGet(STORAGE_KEYS.VIEW, 'grouped') === 'flat' ? 'flat' : 'grouped';
+const savedViewRaw = safeStorageGet(STORAGE_KEYS.VIEW, '');
+const initialSavedView = savedViewRaw === 'flat'
+  ? 'flat'
+  : (savedViewRaw === 'grouped' ? 'grouped' : (isApkMode ? 'flat' : 'grouped'));
 const state = {
   token: safeStorageGet(STORAGE_KEYS.TOKEN, ''),
   view: urlTab === 'pair' ? 'pair' : initialSavedView,
@@ -314,6 +321,10 @@ const els = {
   muteLabel: document.getElementById('mute-label'),
   wakelockBtn: document.getElementById('wakelock-btn'),
   wakelockLabel: document.getElementById('wakelock-label'),
+  apkHubHost: document.getElementById('apk-hub-host'),
+  apkRefreshBtn: document.getElementById('apk-refresh-btn'),
+  apkScanBtn: document.getElementById('apk-scan-btn'),
+  apkSettingsBtn: document.getElementById('apk-settings-btn'),
   qrBtn: document.getElementById('qr-btn'),
   tokenBtn: document.getElementById('token-btn'),
   dockReadAllBtn: document.getElementById('dock-read-all-btn'),
@@ -452,29 +463,66 @@ const isWakeLockCapable = (
   window.isSecureContext
 );
 
+function hasNativeKeepScreenOn() {
+  return Boolean(
+    window.TellMeAndroid &&
+    typeof window.TellMeAndroid.isKeepScreenOn === 'function' &&
+    typeof window.TellMeAndroid.toggleKeepScreenOn === 'function'
+  );
+}
+
+function updateApkNativeUI() {
+  if (!els.apkHubHost) return;
+  let hostText = window.location.host || '';
+  try {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.getHubHost === 'function') {
+      const nativeHost = String(window.TellMeAndroid.getHubHost() || '').trim();
+      if (nativeHost) hostText = nativeHost;
+    }
+  } catch {
+    // Fallback to window.location.host
+  }
+  els.apkHubHost.textContent = hostText;
+  els.apkHubHost.title = hostText;
+}
+
 function updateWakeLockUI() {
-  const active = Boolean(state.wakeLockSentinel);
-  const label = !isWakeLockCapable ? '常亮受限' : (active ? '常亮开' : '常亮关');
-  const dockTxt = !isWakeLockCapable ? '受限' : (active ? '常亮开' : '常亮');
+  const nativeCapable = hasNativeKeepScreenOn();
+  const capable = nativeCapable || isWakeLockCapable;
+  let active = Boolean(state.wakeLockSentinel);
+  if (nativeCapable) {
+    try {
+      active = Boolean(window.TellMeAndroid.isKeepScreenOn());
+    } catch {
+      active = false;
+    }
+  }
+  const label = !capable ? '常亮受限' : (active ? '常亮开' : '常亮关');
+  const dockTxt = !capable ? '受限' : (active ? '常亮开' : '常亮');
 
   if (els.wakelockBtn) {
     els.wakelockBtn.setAttribute('aria-pressed', String(active));
-    els.wakelockBtn.classList.toggle('is-unsupported', !isWakeLockCapable);
+    els.wakelockBtn.classList.toggle('is-unsupported', !capable);
   }
   if (els.wakelockLabel) {
     els.wakelockLabel.textContent = label;
   }
   if (els.dockWakelockBtn) {
     els.dockWakelockBtn.setAttribute('aria-pressed', String(active));
-    els.dockWakelockBtn.classList.toggle('is-unsupported', !isWakeLockCapable);
+    els.dockWakelockBtn.classList.toggle('is-unsupported', !capable);
   }
   if (els.dockWakelockTxt) {
     els.dockWakelockTxt.textContent = dockTxt;
   }
 }
 
+window.__tellmeSyncNative = () => {
+  updateApkNativeUI();
+  updateWakeLockUI();
+};
+
 function showCapabilityNoticeIfNeeded() {
-  if (isMenubarMode) return;
+  if (isMenubarMode || isApkMode) return;
   if (isWakeLockCapable) return;
   if (safeStorageGet(STORAGE_KEYS.NOTICE_DISMISSED, '') === '1') return;
 
@@ -517,6 +565,16 @@ async function releaseWakeLock() {
 }
 
 async function toggleWakeLock() {
+  if (hasNativeKeepScreenOn()) {
+    try {
+      const next = Boolean(window.TellMeAndroid.toggleKeepScreenOn());
+      updateWakeLockUI();
+      showToast(next ? '已开启屏幕常亮' : '已关闭屏幕常亮', next ? 'success' : 'info', 2000);
+    } catch {
+      showToast('切换屏幕常亮失败', 'error', 2400);
+    }
+    return;
+  }
   if (!isWakeLockCapable) {
     showToast('HTTP 模式下浏览器限制屏幕常亮，实时监控与提示音仍正常', 'warn', 4000);
     return;
@@ -1571,6 +1629,36 @@ els.dockMuteBtn.addEventListener('click', toggleMute);
 els.wakelockBtn.addEventListener('click', toggleWakeLock);
 els.dockWakelockBtn.addEventListener('click', toggleWakeLock);
 
+if (els.apkRefreshBtn) {
+  els.apkRefreshBtn.addEventListener('click', () => {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.reload === 'function') {
+      window.TellMeAndroid.reload();
+    } else {
+      window.location.reload();
+    }
+  });
+}
+
+if (els.apkScanBtn) {
+  els.apkScanBtn.addEventListener('click', () => {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.scanQr === 'function') {
+      window.TellMeAndroid.scanQr();
+    } else {
+      openQrModal();
+    }
+  });
+}
+
+if (els.apkSettingsBtn) {
+  els.apkSettingsBtn.addEventListener('click', () => {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.openSettings === 'function') {
+      window.TellMeAndroid.openSettings();
+    } else {
+      openTokenModal(false);
+    }
+  });
+}
+
 els.qrBtn.addEventListener('click', openQrModal);
 els.dockQrBtn.addEventListener('click', openQrModal);
 
@@ -1689,6 +1777,9 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 // Boot
 // ============================================================
 
+if (isApkMode) {
+  updateApkNativeUI();
+}
 renderAll();
 showCapabilityNoticeIfNeeded();
 connectSSE();

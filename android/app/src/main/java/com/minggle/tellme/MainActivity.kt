@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -46,9 +47,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: TellMePrefs
     private lateinit var rootView: LinearLayout
     private lateinit var topBarView: LinearLayout
+    private lateinit var topBarDivider: View
     private lateinit var webView: WebView
     private lateinit var statusLabel: TextView
     private lateinit var lanDiscovery: LanDiscoveryHelper
+    private var hasWebError: Boolean = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -159,7 +162,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(btnRefresh)
         topBar.addView(btnSettings)
 
-        val divider = View(this).apply {
+        topBarDivider = View(this).apply {
             setBackgroundColor(Color.parseColor("#E5E5EA"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         }
@@ -175,10 +178,15 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
+            addJavascriptInterface(TellMeJsBridge(), "TellMeAndroid")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    statusLabel.text = "TellMe · ${prefs.hubUrl.removePrefix("http://").removePrefix("https://")}"
+                    statusLabel.text = "TellMe · ${getHubHostDisplay()}"
+                    if (!hasWebError && prefs.isConfigured()) {
+                        setFallbackTopBarVisible(false)
+                        syncWebNativeState()
+                    }
                 }
 
                 override fun onReceivedError(
@@ -187,14 +195,16 @@ class MainActivity : AppCompatActivity() {
                     error: WebResourceError?
                 ) {
                     if (request?.isForMainFrame == true) {
+                        hasWebError = true
                         statusLabel.text = "连接失败，请点击右上角设置"
+                        setFallbackTopBarVisible(true)
                     }
                 }
             }
         }
 
         root.addView(topBar)
-        root.addView(divider)
+        root.addView(topBarDivider)
         root.addView(webView)
         setContentView(root)
 
@@ -203,20 +213,29 @@ class MainActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            val vPad = if (isLandscape) dp(5) else dp(10)
-            topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
-            v.setPadding(bars.left, 0, bars.right, bars.bottom)
+            val topBarShown = topBarView.visibility == View.VISIBLE
+            if (topBarShown) {
+                val vPad = if (isLandscape) dp(5) else dp(10)
+                topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
+                v.setPadding(bars.left, 0, bars.right, bars.bottom)
+            } else {
+                val topPad = if (isLandscape) 0 else bars.top
+                v.setPadding(bars.left, topPad, bars.right, bars.bottom)
+            }
             windowInsets
         }
 
+        applySystemBarPolicy()
         applyKeepScreenOn()
         requestNotificationPermissionIfNeeded()
 
         if (!handlePairingIntent(intent)) {
             if (prefs.isConfigured()) {
+                setFallbackTopBarVisible(false)
                 loadDashboard()
                 syncBackgroundService()
             } else {
+                setFallbackTopBarVisible(true)
                 showSettingsDialog()
             }
         }
@@ -224,8 +243,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applySystemBarPolicy()
         if (this::rootView.isInitialized) {
             ViewCompat.requestApplyInsets(rootView)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarPolicy()
         }
     }
 
@@ -356,11 +383,84 @@ class MainActivity : AppCompatActivity() {
     private fun loadDashboard() {
         val url = prefs.buildWebUrl()
         if (url.isEmpty()) {
+            setFallbackTopBarVisible(true)
             showSettingsDialog()
             return
         }
+        hasWebError = false
+        setFallbackTopBarVisible(false)
         statusLabel.text = "正在连接…"
         webView.loadUrl(url)
+    }
+
+    private fun getHubHostDisplay(): String {
+        return prefs.hubUrl.removePrefix("http://").removePrefix("https://")
+    }
+
+    private fun setFallbackTopBarVisible(visible: Boolean) {
+        val vis = if (visible) View.VISIBLE else View.GONE
+        if (this::topBarView.isInitialized) {
+            topBarView.visibility = vis
+        }
+        if (this::topBarDivider.isInitialized) {
+            topBarDivider.visibility = vis
+        }
+        if (this::rootView.isInitialized) {
+            ViewCompat.requestApplyInsets(rootView)
+        }
+    }
+
+    private fun applySystemBarPolicy() {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isLandscape) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    private fun syncWebNativeState() {
+        if (!this::webView.isInitialized) return
+        webView.post {
+            webView.evaluateJavascript("window.__tellmeSyncNative && window.__tellmeSyncNative()", null)
+        }
+    }
+
+    private inner class TellMeJsBridge {
+        @JavascriptInterface
+        fun openSettings() {
+            runOnUiThread { showSettingsDialog() }
+        }
+
+        @JavascriptInterface
+        fun scanQr() {
+            runOnUiThread { launchQrScanner() }
+        }
+
+        @JavascriptInterface
+        fun reload() {
+            runOnUiThread { loadDashboard() }
+        }
+
+        @JavascriptInterface
+        fun isKeepScreenOn(): Boolean = prefs.keepScreenOn
+
+        @JavascriptInterface
+        fun toggleKeepScreenOn(): Boolean {
+            val next = !prefs.keepScreenOn
+            prefs.keepScreenOn = next
+            runOnUiThread {
+                applyKeepScreenOn()
+                syncWebNativeState()
+            }
+            return next
+        }
+
+        @JavascriptInterface
+        fun getHubHost(): String = getHubHostDisplay()
     }
 
     private fun showSettingsDialog() {
