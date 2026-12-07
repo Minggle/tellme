@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusLabel: TextView
     private lateinit var lanDiscovery: LanDiscoveryHelper
     private var hasWebError: Boolean = false
+    private var webUiReady: Boolean = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -183,8 +184,9 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     statusLabel.text = "TellMe · ${getHubHostDisplay()}"
-                    if (!hasWebError && prefs.isConfigured()) {
-                        setFallbackTopBarVisible(false)
+                    if (!webUiReady || hasWebError || !prefs.isConfigured()) {
+                        setFallbackTopBarVisible(true)
+                    } else {
                         syncWebNativeState()
                     }
                 }
@@ -196,6 +198,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (request?.isForMainFrame == true) {
                         hasWebError = true
+                        webUiReady = false
                         statusLabel.text = "连接失败，请点击右上角设置"
                         setFallbackTopBarVisible(true)
                     }
@@ -230,12 +233,11 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
 
         if (!handlePairingIntent(intent)) {
+            setFallbackTopBarVisible(true)
             if (prefs.isConfigured()) {
-                setFallbackTopBarVisible(false)
                 loadDashboard()
                 syncBackgroundService()
             } else {
-                setFallbackTopBarVisible(true)
                 showSettingsDialog()
             }
         }
@@ -299,20 +301,78 @@ class MainActivity : AppCompatActivity() {
 
         var targetUrl = ""
         var targetToken = ""
+        var isExplicitPairScheme = false
         if (uri.scheme == "tellme" && uri.host == "pair") {
+            isExplicitPairScheme = true
             targetUrl = uri.getQueryParameter("url")?.trim().orEmpty()
             targetToken = uri.getQueryParameter("token")?.trim().orEmpty()
         } else if (uri.scheme == "http" || uri.scheme == "https") {
+            val hostLower = uri.host.orEmpty().lowercase()
+            val pathLower = uri.path.orEmpty().lowercase()
+            if (
+                hostLower == "github.com" ||
+                hostLower.endsWith(".github.com") ||
+                hostLower.endsWith(".githubusercontent.com") ||
+                pathLower.endsWith(".apk") ||
+                pathLower.contains("/releases/")
+            ) {
+                Toast.makeText(
+                    this,
+                    "这是 APK 下载码，请扫描上方的「TellMe 配对二维码」",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
             targetToken = uri.getQueryParameter("token")?.trim().orEmpty()
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
             targetUrl = "${uri.scheme}://${uri.host.orEmpty()}$portPart"
         }
 
-        if (targetUrl.isEmpty()) {
+        val normalizedUrl = TellMePrefs.normalizeUrl(targetUrl)
+        if (normalizedUrl.isEmpty()) {
             Toast.makeText(this, "二维码不包含有效的 TellMe Hub 地址", Toast.LENGTH_LONG).show()
             return
         }
 
+        if (isExplicitPairScheme) {
+            applyScannedPairing(normalizedUrl, targetToken)
+            return
+        }
+
+        // For generic http(s) QR codes, verify /api/health before overwriting Hub URL
+        Toast.makeText(this, "正在校验 TellMe Hub…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val isTellMeHub = try {
+                val conn = (URL("$normalizedUrl/api/health").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    ""
+                }
+                conn.disconnect()
+                code in 200..299 && (body.contains("\"ok\"") || body.contains("\"service\""))
+            } catch (_: Exception) {
+                false
+            }
+            runOnUiThread {
+                if (isTellMeHub) {
+                    applyScannedPairing(normalizedUrl, targetToken)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "该二维码不是有效的 TellMe Hub 地址，未修改当前配置",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun applyScannedPairing(targetUrl: String, targetToken: String) {
         prefs.hubUrl = targetUrl
         prefs.token = targetToken
         prefs.backgroundServiceEnabled = true
@@ -383,12 +443,14 @@ class MainActivity : AppCompatActivity() {
     private fun loadDashboard() {
         val url = prefs.buildWebUrl()
         if (url.isEmpty()) {
+            webUiReady = false
             setFallbackTopBarVisible(true)
             showSettingsDialog()
             return
         }
         hasWebError = false
-        setFallbackTopBarVisible(false)
+        webUiReady = false
+        setFallbackTopBarVisible(true)
         statusLabel.text = "正在连接…"
         webView.loadUrl(url)
     }
@@ -430,6 +492,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private inner class TellMeJsBridge {
+        @JavascriptInterface
+        fun notifyReady() {
+            runOnUiThread {
+                if (!hasWebError && prefs.isConfigured()) {
+                    webUiReady = true
+                    setFallbackTopBarVisible(false)
+                    syncWebNativeState()
+                }
+            }
+        }
+
         @JavascriptInterface
         fun openSettings() {
             runOnUiThread { showSettingsDialog() }

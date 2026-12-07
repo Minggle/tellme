@@ -1779,6 +1779,13 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 
 if (isApkMode) {
   updateApkNativeUI();
+  try {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.notifyReady === 'function') {
+      window.TellMeAndroid.notifyReady();
+    }
+  } catch {
+    // Ignore native bridge error
+  }
 }
 renderAll();
 showCapabilityNoticeIfNeeded();
