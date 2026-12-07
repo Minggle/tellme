@@ -640,7 +640,7 @@ $bodyPanel.Controls.Add($sessionFlow)
 # Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, clamped to WorkingArea)
 $floatForm = New-Object System.Windows.Forms.Form
 $floatForm.Text = 'TellMeWidget'
-$floatForm.Size = New-Object System.Drawing.Size(96, 34)
+$floatForm.Size = New-Object System.Drawing.Size(156, 34)
 $floatForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $floatForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $floatForm.ShowInTaskbar = $false
@@ -666,31 +666,34 @@ $floatInner.Add_Paint({
     $textY = [int](($h - 17) / 2)
 
     $c = $appState.Counts
-    $items = New-Object System.Collections.Generic.List[hashtable]
-    if ([int]$c.waiting_input -gt 0)    { $items.Add(@{ Hex = '#D97706'; Num = "$([int]$c.waiting_input)" }) }
-    if ([int]$c.completed_unread -gt 0) { $items.Add(@{ Hex = '#059669'; Num = "$([int]$c.completed_unread)" }) }
-    if ([int]$c.error_unread -gt 0)     { $items.Add(@{ Hex = '#DC2626'; Num = "$([int]$c.error_unread)" }) }
-    if ([int]$c.running -gt 0)          { $items.Add(@{ Hex = '#2563EB'; Num = "$([int]$c.running)" }) }
-
-    $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#0F172A'))
+    $activeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#0F172A'))
+    $zeroBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#94A3B8'))
     try {
-        if ($items.Count -eq 0) {
+        if (-not $appState.Connected) {
             $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#94A3B8'))
             try { $g.FillEllipse($dotBrush, 12, $dotY, 10, 10) } finally { $dotBrush.Dispose() }
-            $lbl = if ($appState.Connected) { 'TellMe' } else { '重连中' }
-            $g.DrawString($lbl, $floatFont, $textBrush, 28, $textY)
+            $g.DrawString('重连中', $floatFont, $zeroBrush, 28, $textY)
         } else {
+            $items = @(
+                @{ Hex = '#D97706'; Val = [int]$c.waiting_input },
+                @{ Hex = '#059669'; Val = [int]$c.completed_unread },
+                @{ Hex = '#DC2626'; Val = [int]$c.error_unread },
+                @{ Hex = '#2563EB'; Val = [int]$c.running }
+            )
             $x = 12
             foreach ($it in $items) {
+                $numStr = "$($it.Val)"
                 $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml($it.Hex))
                 try { $g.FillEllipse($dotBrush, $x, $dotY, 10, 10) } finally { $dotBrush.Dispose() }
-                $g.DrawString($it.Num, $floatFont, $textBrush, ($x + 13), $textY)
-                $numW = [Math]::Max(12, $it.Num.Length * 8 + 4)
+                $tb = if ($it.Val -gt 0) { $activeBrush } else { $zeroBrush }
+                $g.DrawString($numStr, $floatFont, $tb, ($x + 13), $textY)
+                $numW = [Math]::Max(12, $numStr.Length * 8 + 4)
                 $x += 13 + $numW + 8
             }
         }
     } finally {
-        $textBrush.Dispose()
+        $activeBrush.Dispose()
+        $zeroBrush.Dispose()
     }
 })
 
@@ -705,20 +708,20 @@ function Clamp-FloatLocation {
 
 function Update-FloatPillLayout {
     $c = $appState.Counts
-    $nums = @()
-    if ([int]$c.waiting_input -gt 0)    { $nums += "$([int]$c.waiting_input)" }
-    if ([int]$c.completed_unread -gt 0) { $nums += "$([int]$c.completed_unread)" }
-    if ([int]$c.error_unread -gt 0)     { $nums += "$([int]$c.error_unread)" }
-    if ([int]$c.running -gt 0)          { $nums += "$([int]$c.running)" }
-
-    if ($nums.Count -eq 0) {
-        $targetW = 96
+    if (-not $appState.Connected) {
+        $targetW = 104
     } else {
+        $nums = @(
+            "$([int]$c.waiting_input)",
+            "$([int]$c.completed_unread)",
+            "$([int]$c.error_unread)",
+            "$([int]$c.running)"
+        )
         $calcW = 12
         foreach ($n in $nums) {
             $calcW += 13 + [Math]::Max(12, $n.Length * 8 + 4) + 8
         }
-        $targetW = [Math]::Max(54, $calcW + 4)
+        $targetW = [Math]::Max(156, $calcW + 4)
     }
 
     if ($floatForm.Width -ne $targetW) {

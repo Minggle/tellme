@@ -315,12 +315,12 @@ internal sealed class TellMeTrayContext : ApplicationContext
         root.Controls.Add(_sessionFlow);
         _sessionFlow.BringToFront();
 
-        // Desktop Floating Pill Widget (Win11 native rounded corners + anti-aliased colored dots, DPI-scaled)
+        // Desktop Floating Pill Widget (Win11 native rounded corners + always-visible 4 colored dots, DPI-scaled)
         _floatForm = new Form
         {
             Text = "TellMeWidget",
             AutoScaleMode = AutoScaleMode.None,
-            Size = new Size(S(98), S(34)),
+            Size = new Size(S(156), S(34)),
             FormBorderStyle = FormBorderStyle.None,
             StartPosition = FormStartPosition.Manual,
             ShowInTaskbar = false,
@@ -670,22 +670,23 @@ internal sealed class TellMeTrayContext : ApplicationContext
 
     private void UpdateFloatPillLayout()
     {
-        var nums = new List<string>();
-        if (_counts.WaitingInput > 0) nums.Add(_counts.WaitingInput.ToString());
-        if (_counts.CompletedUnread > 0) nums.Add(_counts.CompletedUnread.ToString());
-        if (_counts.ErrorUnread > 0) nums.Add(_counts.ErrorUnread.ToString());
-        if (_counts.Running > 0) nums.Add(_counts.Running.ToString());
-
         int targetW;
-        if (nums.Count == 0)
+        if (!_connected)
         {
-            targetW = S(98);
+            targetW = S(104);
         }
         else
         {
+            var nums = new[]
+            {
+                _counts.WaitingInput.ToString(),
+                _counts.CompletedUnread.ToString(),
+                _counts.ErrorUnread.ToString(),
+                _counts.Running.ToString(),
+            };
             int calcW = S(12);
             foreach (var n in nums) calcW += S(14) + Math.Max(S(14), n.Length * S(9) + S(4)) + S(8);
-            targetW = Math.Max(S(56), calcW + S(4));
+            targetW = Math.Max(S(156), calcW + S(4));
         }
 
         if (_floatForm.Width != targetW)
@@ -708,27 +709,32 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var textH = (int)Math.Ceiling(g.MeasureString("8", _floatFont).Height);
         var textY = Math.Max(0, (h - textH) / 2);
 
-        var items = new List<(string Hex, string Num)>();
-        if (_counts.WaitingInput > 0) items.Add(("#D97706", _counts.WaitingInput.ToString()));
-        if (_counts.CompletedUnread > 0) items.Add(("#059669", _counts.CompletedUnread.ToString()));
-        if (_counts.ErrorUnread > 0) items.Add(("#DC2626", _counts.ErrorUnread.ToString()));
-        if (_counts.Running > 0) items.Add(("#2563EB", _counts.Running.ToString()));
+        using var activeTextBrush = new SolidBrush(ColorTranslator.FromHtml("#0F172A"));
+        using var zeroTextBrush = new SolidBrush(ColorTranslator.FromHtml("#94A3B8"));
 
-        using var textBrush = new SolidBrush(ColorTranslator.FromHtml("#0F172A"));
-        if (items.Count == 0)
+        if (!_connected)
         {
             using var dotBrush = new SolidBrush(ColorTranslator.FromHtml("#94A3B8"));
             g.FillEllipse(dotBrush, S(12), dotY, dotSize, dotSize);
-            g.DrawString(_connected ? "TellMe" : "重连中", _floatFont, textBrush, S(28), textY);
+            g.DrawString("重连中", _floatFont, zeroTextBrush, S(28), textY);
             return;
         }
 
-        int x = S(12);
-        foreach (var (hex, num) in items)
+        var items = new (string Hex, int Val)[]
         {
+            ("#D97706", _counts.WaitingInput),
+            ("#059669", _counts.CompletedUnread),
+            ("#DC2626", _counts.ErrorUnread),
+            ("#2563EB", _counts.Running),
+        };
+
+        int x = S(12);
+        foreach (var (hex, val) in items)
+        {
+            var num = val.ToString();
             using var dotBrush = new SolidBrush(ColorTranslator.FromHtml(hex));
             g.FillEllipse(dotBrush, x, dotY, dotSize, dotSize);
-            g.DrawString(num, _floatFont, textBrush, x + S(14), textY);
+            g.DrawString(num, _floatFont, val > 0 ? activeTextBrush : zeroTextBrush, x + S(14), textY);
             x += S(14) + Math.Max(S(14), num.Length * S(9) + S(4)) + S(8);
         }
     }
