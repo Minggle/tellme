@@ -7,20 +7,22 @@ DIST_DIR="${REPO_ROOT}/dist"
 APP_BUNDLE="${DIST_DIR}/TellMe.app"
 DMG_PATH="${DIST_DIR}/TellMe-macOS.dmg"
 INSTALL_TO_APPS="${1:-}"
+APP_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1)"
+APP_VERSION="${APP_VERSION:-0.0.2}"
 
 mkdir -p "${DIST_DIR}"
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources/hub"
 
-echo "Compiling TellMe standalone macOS app..."
-swiftc -parse-as-library -O \
+echo "Compiling TellMe standalone macOS app (v${APP_VERSION})..."
+swiftc -swift-version 6 -parse-as-library -O -warnings-as-errors \
   -framework AppKit \
   -framework WebKit \
   -framework UserNotifications \
   "${SCRIPT_DIR}/TellMeBar.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/TellMe"
 
-cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
+cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -42,9 +44,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
@@ -55,13 +57,14 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# Bundle Apple-style AppIcon and Hub runtime (src, public, package.json) inside Resources
+# Bundle Apple-style AppIcon and Hub runtime (src, public, adapters, package.json) inside Resources
 if [[ -f "${SCRIPT_DIR}/AppIcon.icns" ]]; then
   cp "${SCRIPT_DIR}/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 fi
 cp "${REPO_ROOT}/package.json" "${APP_BUNDLE}/Contents/Resources/hub/"
 cp -R "${REPO_ROOT}/src" "${APP_BUNDLE}/Contents/Resources/hub/"
 cp -R "${REPO_ROOT}/public" "${APP_BUNDLE}/Contents/Resources/hub/"
+cp -R "${REPO_ROOT}/adapters" "${APP_BUNDLE}/Contents/Resources/hub/"
 
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"

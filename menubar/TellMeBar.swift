@@ -246,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         NSApp.setActivationPolicy(.accessory)
 
         ensureBundledHubIfNeeded()
+        ensureBundledAdaptersIfNeeded()
         setupNotifications()
         setupPopover()
         setupStatusItem()
@@ -305,6 +306,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         } catch {
             // Non-fatal; SSE loop retries automatically
         }
+    }
+
+    private func bundledInstallerScriptPath() -> String? {
+        guard let resourceDir = Bundle.main.resourcePath else { return nil }
+        let script = (resourceDir as NSString).appendingPathComponent("hub/adapters/install-adapters.mjs")
+        return FileManager.default.fileExists(atPath: script) ? script : nil
+    }
+
+    private func isRunningFromEphemeralVolume() -> Bool {
+        let bundlePath = Bundle.main.bundlePath
+        return bundlePath.hasPrefix("/Volumes/") || bundlePath.contains("/AppTranslocation/")
+    }
+
+    private func adapterInstallMarkerPath() -> String {
+        let env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let dataDir = (env["TELLME_DATA_DIR"]?.isEmpty == false)
+            ? env["TELLME_DATA_DIR"]!
+            : (home as NSString).appendingPathComponent(".tellme")
+        return (dataDir as NSString).appendingPathComponent("adapters-installed.json")
+    }
+
+    private func ensureBundledAdaptersIfNeeded() {
+        guard let installerScript = bundledInstallerScriptPath() else { return }
+        // Avoid writing hook paths pointing into a read-only mounted DMG or AppTranslocation temp dir.
+        guard !isRunningFromEphemeralVolume() else { return }
+
+        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+        let currentBundlePath = Bundle.main.bundlePath
+        let markerPath = adapterInstallMarkerPath()
+
+        if let data = FileManager.default.contents(atPath: markerPath),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (json["version"] as? String) == currentVersion,
+           (json["bundlePath"] as? String) == currentBundlePath {
+            return
+        }
+
+        runBundledAdapterInstaller(
+            installerScript: installerScript,
+            markerPath: markerPath,
+            version: currentVersion,
+            bundlePath: currentBundlePath,
+            notifyUser: false
+        )
+    }
+
+    private func runBundledAdapterInstaller(
+        installerScript: String,
+        markerPath: String,
+        version: String,
+        bundlePath: String,
+        notifyUser: Bool
+    ) {
+        guard let nodeBin = Self.findNodeBinary() else {
+            if notifyUser {
+                showLocalNotice(title: "TellMe", body: "未检测到 Node.js (>= 22)，无法安装 AI 工具适配器。")
+            }
+            return
+        }
+        let workDir = ((installerScript as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+
+        Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: nodeBin)
+            proc.arguments = [installerScript]
+            proc.currentDirectoryURL = URL(fileURLWithPath: workDir)
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+
+            var succeeded = false
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                succeeded = (proc.terminationStatus == 0)
+            } catch {
+                succeeded = false
+            }
+
+            if succeeded {
+                let fm = FileManager.default
+                let markerDir = (markerPath as NSString).deletingLastPathComponent
+                try? fm.createDirectory(atPath: markerDir, withIntermediateDirectories: true)
+                let payload: [String: Any] = [
+                    "version": version,
+                    "bundlePath": bundlePath,
+                    "installedAt": ISO8601DateFormatter().string(from: Date())
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
+                    try? data.write(to: URL(fileURLWithPath: markerPath), options: .atomic)
+                }
+            }
+
+            if notifyUser {
+                await MainActor.run { [weak self] in
+                    self?.showLocalNotice(
+                        title: "TellMe 适配器安装",
+                        body: succeeded
+                            ? "已自动配置 Claude / Antigravity / Codex / DSH 适配器。"
+                            : "适配器安装失败，请检查 Node.js 环境或权限。"
+                    )
+                }
+            }
+        }
+    }
+
+    private func showLocalNotice(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let request = UNNotificationRequest(identifier: "tellme-notice-\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
     }
 
     private static func findNodeBinary() -> String? {
@@ -584,6 +697,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         testNotifyItem.target = self
         menu.addItem(testNotifyItem)
 
+        if bundledInstallerScriptPath() != nil {
+            let installAdaptersItem = NSMenuItem(
+                title: "🔌 安装/修复 AI 工具适配器",
+                action: #selector(menuInstallAdapters),
+                keyEquivalent: ""
+            )
+            installAdaptersItem.target = self
+            menu.addItem(installAdaptersItem)
+        }
+
         let muteItem = NSMenuItem(
             title: isMuted ? "取消静音通知" : "全局静音通知",
             action: #selector(menuToggleMute),
@@ -645,6 +768,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     @objc private func menuQuit() {
         NSApp.terminate(nil)
+    }
+
+    @objc private func menuInstallAdapters() {
+        guard let installerScript = bundledInstallerScriptPath() else { return }
+        if isRunningFromEphemeralVolume() {
+            showLocalNotice(title: "TellMe", body: "请先将 TellMe.app 拖入「应用程序」文件夹后再安装适配器。")
+            return
+        }
+        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+        runBundledAdapterInstaller(
+            installerScript: installerScript,
+            markerPath: adapterInstallMarkerPath(),
+            version: currentVersion,
+            bundlePath: Bundle.main.bundlePath,
+            notifyUser: true
+        )
     }
 
     // MARK: - SSE Streaming & Backoff

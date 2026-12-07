@@ -1,0 +1,42 @@
+name: Build TellMe macOS DMG
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'menubar/**'
+      - 'src/**'
+      - 'public/**'
+      - 'adapters/**'
+      - 'package.json'
+      - '.github/workflows/macos-dmg.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build TellMe.app and TellMe-macOS.dmg
+        run: bash menubar/build-app.sh
+
+      - name: Upload TellMe-macOS.dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: tellme-macos-dmg
+          path: dist/TellMe-macOS.dmg
+          retention-days: 90
+
+      - name: Sync DMG to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName')"
+          if [ -n "$tag" ]; then
+            gh release upload "$tag" "dist/TellMe-macOS.dmg" --clobber
+          fi
