@@ -63,7 +63,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $setupName = "dist\TellMe-Setup-v$ver.exe"
+          $exeName = "dist\TellMe-v$ver.exe"
+          Copy-Item "dist\TellMe-Setup.exe" $setupName -Force
+          Copy-Item "dist\TellMe.exe" $exeName -Force
           $tag = gh release list --limit 1 --json tagName --jq ".[0].tagName"
           if ($tag) {
-            gh release upload $tag "dist/TellMe-Setup.exe" "dist/TellMe.exe" --clobber
+            gh release upload $tag $setupName $exeName --clobber
           }

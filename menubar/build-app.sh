@@ -8,7 +8,8 @@ APP_BUNDLE="${DIST_DIR}/TellMe.app"
 DMG_PATH="${DIST_DIR}/TellMe-macOS.dmg"
 INSTALL_TO_APPS="${1:-}"
 APP_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.0.2}"
+APP_VERSION="${APP_VERSION:-0.0.4}"
+BUILD_DATE="$(date '+%Y-%m-%d %H:%M')"
 
 mkdir -p "${DIST_DIR}"
 rm -rf "${APP_BUNDLE}"
@@ -48,6 +49,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${APP_VERSION}</string>
+  <key>TellMeBuildDate</key>
+  <string>${BUILD_DATE}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>

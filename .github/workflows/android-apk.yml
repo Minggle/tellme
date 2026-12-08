@@ -58,8 +58,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp dist/tellme-android-debug.apk dist/TellMe-Android.apk
+          VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n 1)"
+          APK_NAME="dist/TellMe-Android-v${VER}.apk"
+          cp dist/tellme-android-debug.apk "$APK_NAME"
           TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
           if [ -n "$TAG" ]; then
-            gh release upload "$TAG" dist/TellMe-Android.apk --clobber
+            gh release upload "$TAG" "$APK_NAME" --clobber
           fi

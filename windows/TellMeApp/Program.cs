@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Media;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -678,6 +679,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         menu.Items.Add("全部标为已读", null, async (_, _) => await MarkAllReadAsync());
         menu.Items.Add("切换全局静音", null, async (_, _) => await ToggleMuteAsync());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("关于 TellMe / 检查更新", null, (_, _) => ShowAboutDialog());
         menu.Items.Add("退出 TellMe", null, (_, _) => ExitApp());
 
         menu.Opening += (_, _) => _menuOpen = true;
@@ -1370,6 +1372,315 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             _config.Save();
             RestartSseWorker();
         }
+    }
+
+    private const string RepoUrl = "https://github.com/Minggle/tellme";
+    private const string LatestReleaseApiUrl = "https://api.github.com/repos/Minggle/tellme/releases/latest";
+
+    private static string GetAppVersionString()
+    {
+        var ver = Assembly.GetExecutingAssembly().GetName().Version;
+        if (ver != null)
+        {
+            return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
+        }
+        return "0.0.4";
+    }
+
+    private static string GetAppBuildTimeString()
+    {
+        try
+        {
+            var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+            if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
+            {
+                return File.GetLastWriteTime(exePath).ToString("yyyy-MM-dd HH:mm");
+            }
+        }
+        catch { }
+        return DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+    }
+
+    private static int CompareSemVer(string a, string b)
+    {
+        static int[] ParseParts(string v)
+        {
+            var cleaned = (v ?? "").Trim().TrimStart('v', 'V');
+            var dash = cleaned.IndexOf('-');
+            if (dash >= 0) cleaned = cleaned[..dash];
+            var segs = cleaned.Split('.', StringSplitOptions.RemoveEmptyEntries);
+            var nums = new int[3];
+            for (int i = 0; i < Math.Min(3, segs.Length); i++)
+            {
+                int.TryParse(segs[i], out nums[i]);
+            }
+            return nums;
+        }
+        var pa = ParseParts(a);
+        var pb = ParseParts(b);
+        for (int i = 0; i < 3; i++)
+        {
+            if (pa[i] != pb[i]) return pa[i].CompareTo(pb[i]);
+        }
+        return 0;
+    }
+
+    private void ShowAboutDialog()
+    {
+        var currentVersion = GetAppVersionString();
+        var buildTime = GetAppBuildTimeString();
+        string? latestTag = null;
+        string? setupDownloadUrl = null;
+        string? releasePageUrl = RepoUrl + "/releases/latest";
+
+        using var dlg = new Form
+        {
+            Text = "关于 TellMe",
+            Size = new Size(460, 320),
+            StartPosition = FormStartPosition.CenterScreen,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            TopMost = true,
+            BackColor = Color.White,
+            Font = new Font("Microsoft YaHei UI", 9.5f),
+        };
+        try { dlg.Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? Application.ExecutablePath); } catch { }
+
+        var lblTitle = new Label
+        {
+            Text = $"TellMe  v{currentVersion}",
+            Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(29, 29, 31),
+            Location = new Point(20, 18),
+            AutoSize = true,
+        };
+        var lblDesc = new Label
+        {
+            Text = "跨平台多 AI 工具会话进度监控与通知聚合中心",
+            ForeColor = Color.FromArgb(99, 102, 106),
+            Location = new Point(20, 48),
+            AutoSize = true,
+        };
+
+        var lblVersion = new Label
+        {
+            Text = $"当前版本：v{currentVersion}",
+            ForeColor = Color.FromArgb(29, 29, 31),
+            Location = new Point(20, 82),
+            AutoSize = true,
+        };
+        var lblUpdated = new Label
+        {
+            Text = $"更新时间：{buildTime}",
+            ForeColor = Color.FromArgb(29, 29, 31),
+            Location = new Point(20, 106),
+            AutoSize = true,
+        };
+        var lblRepoPrefix = new Label
+        {
+            Text = "GitHub 地址：",
+            ForeColor = Color.FromArgb(29, 29, 31),
+            Location = new Point(20, 130),
+            AutoSize = true,
+        };
+        var linkRepo = new LinkLabel
+        {
+            Text = RepoUrl,
+            Location = new Point(112, 130),
+            AutoSize = true,
+            LinkColor = Color.FromArgb(0, 122, 255),
+        };
+        linkRepo.LinkClicked += (_, _) => OpenSafeHttpUrl(RepoUrl);
+
+        var lblStatus = new Label
+        {
+            Text = "点击「检查更新」获取 GitHub 最新版本信息。",
+            ForeColor = Color.FromArgb(71, 85, 105),
+            Location = new Point(20, 166),
+            Size = new Size(406, 40),
+        };
+
+        var progressBar = new ProgressBar
+        {
+            Location = new Point(20, 210),
+            Size = new Size(404, 14),
+            Style = ProgressBarStyle.Continuous,
+            Visible = false,
+        };
+
+        var btnCheck = new Button
+        {
+            Text = "检查更新",
+            Location = new Point(20, 236),
+            Size = new Size(104, 32),
+            FlatStyle = FlatStyle.System,
+        };
+        var btnInstall = new Button
+        {
+            Text = "安装更新",
+            Location = new Point(132, 236),
+            Size = new Size(116, 32),
+            Enabled = false,
+            FlatStyle = FlatStyle.System,
+        };
+        var btnClose = new Button
+        {
+            Text = "关闭",
+            DialogResult = DialogResult.Cancel,
+            Location = new Point(344, 236),
+            Size = new Size(80, 32),
+            FlatStyle = FlatStyle.System,
+        };
+
+        btnCheck.Click += async (_, _) =>
+        {
+            btnCheck.Enabled = false;
+            btnInstall.Enabled = false;
+            lblStatus.ForeColor = Color.FromArgb(71, 85, 105);
+            lblStatus.Text = "正在连接 GitHub 检查最新版本…";
+            try
+            {
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
+                client.DefaultRequestHeaders.UserAgent.ParseAdd($"TellMe-Windows/{currentVersion}");
+                client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                var resp = await client.GetAsync(LatestReleaseApiUrl);
+                resp.EnsureSuccessStatusCode();
+                var json = await resp.Content.ReadAsStringAsync();
+                var root = JsonNode.Parse(json)?.AsObject();
+                latestTag = root?["tag_name"]?.GetValue<string>()?.Trim() ?? "";
+                releasePageUrl = root?["html_url"]?.GetValue<string>()?.Trim() ?? (RepoUrl + "/releases/latest");
+                var publishedRaw = root?["published_at"]?.GetValue<string>() ?? "";
+                string publishedLocal = publishedRaw;
+                if (DateTimeOffset.TryParse(publishedRaw, out var dto))
+                {
+                    publishedLocal = dto.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+                }
+
+                setupDownloadUrl = null;
+                if (root?["assets"] is JsonArray assets)
+                {
+                    foreach (var item in assets)
+                    {
+                        var name = item?["name"]?.GetValue<string>() ?? "";
+                        var dl = item?["browser_download_url"]?.GetValue<string>() ?? "";
+                        if (name.StartsWith("TellMe-Setup", StringComparison.OrdinalIgnoreCase) &&
+                            name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrWhiteSpace(dl))
+                        {
+                            setupDownloadUrl = dl;
+                            break;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(latestTag))
+                {
+                    lblStatus.ForeColor = Color.FromArgb(180, 83, 9);
+                    lblStatus.Text = "未获取到有效版本号，可点击上方 GitHub 链接查看发布页。";
+                }
+                else
+                {
+                    var cmp = CompareSemVer(latestTag, currentVersion);
+                    if (cmp > 0)
+                    {
+                        lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                        lblStatus.Text = $"发现新版本 {latestTag}（发布于 {publishedLocal}），点击「安装更新」即可下载升级。";
+                        btnInstall.Text = $"安装更新 ({latestTag})";
+                        btnInstall.Enabled = !string.IsNullOrWhiteSpace(setupDownloadUrl);
+                    }
+                    else
+                    {
+                        lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
+                        lblStatus.Text = $"当前已是最新版本（{latestTag} · 发布于 {publishedLocal}）。";
+                        btnInstall.Text = "重新安装";
+                        btnInstall.Enabled = !string.IsNullOrWhiteSpace(setupDownloadUrl);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lblStatus.ForeColor = Color.FromArgb(220, 38, 38);
+                lblStatus.Text = $"检查更新失败：{ex.Message}";
+            }
+            finally
+            {
+                btnCheck.Enabled = true;
+            }
+        };
+
+        btnInstall.Click += async (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(setupDownloadUrl))
+            {
+                OpenSafeHttpUrl(releasePageUrl ?? RepoUrl);
+                return;
+            }
+            btnCheck.Enabled = false;
+            btnInstall.Enabled = false;
+            progressBar.Visible = true;
+            progressBar.Value = 0;
+            lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
+            lblStatus.Text = "正在下载最新安装包…";
+            try
+            {
+                var safeTag = string.IsNullOrWhiteSpace(latestTag) ? "latest" : latestTag.Replace("/", "_").Replace("\\", "_");
+                var targetFile = Path.Combine(Path.GetTempPath(), $"TellMe-Setup-{safeTag}.exe");
+                using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+                client.DefaultRequestHeaders.UserAgent.ParseAdd($"TellMe-Windows/{currentVersion}");
+                using var resp = await client.GetAsync(setupDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
+                resp.EnsureSuccessStatusCode();
+                var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+                await using (var src = await resp.Content.ReadAsStreamAsync())
+                await using (var dst = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                {
+                    var buffer = new byte[81920];
+                    long downloaded = 0;
+                    int read;
+                    while ((read = await src.ReadAsync(buffer)) > 0)
+                    {
+                        await dst.WriteAsync(buffer.AsMemory(0, read));
+                        downloaded += read;
+                        if (totalBytes > 0)
+                        {
+                            var pct = (int)Math.Min(100, (downloaded * 100L) / totalBytes);
+                            progressBar.Value = pct;
+                            lblStatus.Text = $"正在下载更新… {pct}% ({downloaded / 1048576.0:F1} / {totalBytes / 1048576.0:F1} MB)";
+                        }
+                        else
+                        {
+                            lblStatus.Text = $"正在下载更新… ({downloaded / 1048576.0:F1} MB)";
+                        }
+                    }
+                }
+
+                lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                lblStatus.Text = "下载完成，正在启动安装程序…";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = targetFile,
+                    UseShellExecute = true,
+                });
+                dlg.Close();
+                ExitApp();
+            }
+            catch (Exception ex)
+            {
+                lblStatus.ForeColor = Color.FromArgb(220, 38, 38);
+                lblStatus.Text = $"下载更新失败：{ex.Message}";
+                progressBar.Visible = false;
+                btnCheck.Enabled = true;
+                btnInstall.Enabled = true;
+            }
+        };
+
+        dlg.Controls.AddRange(new Control[]
+        {
+            lblTitle, lblDesc, lblVersion, lblUpdated, lblRepoPrefix, linkRepo,
+            lblStatus, progressBar, btnCheck, btnInstall, btnClose,
+        });
+        dlg.CancelButton = btnClose;
+        dlg.ShowDialog();
     }
 
     private static bool IsAutoStartEnabled()

@@ -727,6 +727,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
         menu.addItem(.separator())
 
+        let aboutItem = NSMenuItem(
+            title: "ℹ️ 关于 TellMe / 检查更新",
+            action: #selector(menuOpenAbout),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         let quitItem = NSMenuItem(
             title: "退出 TellMeBar",
             action: #selector(menuQuit),
@@ -738,6 +746,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+    }
+
+    private var aboutController: AboutWindowController?
+
+    @objc private func menuOpenAbout() {
+        if aboutController == nil {
+            aboutController = AboutWindowController()
+        }
+        aboutController?.show()
     }
 
     @objc private func menuTogglePin() {
@@ -1395,5 +1412,281 @@ private final class ToastCloseButton: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onClose?()
+    }
+}
+
+@MainActor
+private final class AboutWindowController: NSObject {
+    private let repoUrlString = "https://github.com/Minggle/tellme"
+    private let latestReleaseApi = "https://api.github.com/repos/Minggle/tellme/releases/latest"
+
+    private var window: NSWindow?
+    private var statusLabel: NSTextField?
+    private var progressBar: NSProgressIndicator?
+    private var checkButton: NSButton?
+    private var installButton: NSButton?
+
+    private var latestTag: String = ""
+    private var dmgDownloadUrl: String = ""
+    private var releaseHtmlUrl: String = "https://github.com/Minggle/tellme/releases/latest"
+
+    private var currentVersion: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+            return v
+        }
+        return "0.0.4"
+    }
+
+    private var buildTimeString: String {
+        if let d = Bundle.main.infoDictionary?["TellMeBuildDate"] as? String, !d.isEmpty {
+            return d
+        }
+        if let exe = Bundle.main.executablePath,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: exe),
+           let mod = attrs[.modificationDate] as? Date {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm"
+            return fmt.string(from: mod)
+        }
+        return "2026-12-08"
+    }
+
+    func show() {
+        if let existing = window {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 290),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "关于 TellMe"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.level = .floating
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 290))
+        win.contentView = content
+
+        let titleLabel = NSTextField(labelWithString: "TellMe  v\(currentVersion)")
+        titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
+        titleLabel.frame = NSRect(x: 24, y: 240, width: 392, height: 28)
+        content.addSubview(titleLabel)
+
+        let subLabel = NSTextField(labelWithString: "跨平台多 AI 工具会话进度监控与通知聚合中心")
+        subLabel.font = NSFont.systemFont(ofSize: 12)
+        subLabel.textColor = .secondaryLabelColor
+        subLabel.frame = NSRect(x: 24, y: 216, width: 392, height: 18)
+        content.addSubview(subLabel)
+
+        let verLabel = NSTextField(labelWithString: "当前版本：v\(currentVersion)")
+        verLabel.font = NSFont.systemFont(ofSize: 12.5)
+        verLabel.frame = NSRect(x: 24, y: 184, width: 392, height: 20)
+        content.addSubview(verLabel)
+
+        let dateLabel = NSTextField(labelWithString: "更新时间：\(buildTimeString)")
+        dateLabel.font = NSFont.systemFont(ofSize: 12.5)
+        dateLabel.frame = NSRect(x: 24, y: 160, width: 392, height: 20)
+        content.addSubview(dateLabel)
+
+        let repoPrefix = NSTextField(labelWithString: "GitHub 地址：")
+        repoPrefix.font = NSFont.systemFont(ofSize: 12.5)
+        repoPrefix.frame = NSRect(x: 24, y: 136, width: 92, height: 20)
+        content.addSubview(repoPrefix)
+
+        let repoBtn = NSButton(title: repoUrlString, target: self, action: #selector(openRepo))
+        repoBtn.isBordered = false
+        repoBtn.alignment = .left
+        repoBtn.font = NSFont.systemFont(ofSize: 12.5)
+        repoBtn.contentTintColor = .systemBlue
+        repoBtn.frame = NSRect(x: 112, y: 135, width: 304, height: 22)
+        content.addSubview(repoBtn)
+
+        let status = NSTextField(wrappingLabelWithString: "点击「检查更新」获取 GitHub 最新版本信息。")
+        status.font = NSFont.systemFont(ofSize: 12)
+        status.textColor = .secondaryLabelColor
+        status.frame = NSRect(x: 24, y: 80, width: 392, height: 42)
+        content.addSubview(status)
+        statusLabel = status
+
+        let prog = NSProgressIndicator(frame: NSRect(x: 24, y: 60, width: 392, height: 12))
+        prog.isIndeterminate = true
+        prog.style = .bar
+        prog.isHidden = true
+        content.addSubview(prog)
+        progressBar = prog
+
+        let btnCheck = NSButton(title: "检查更新", target: self, action: #selector(checkForUpdates))
+        btnCheck.bezelStyle = .rounded
+        btnCheck.frame = NSRect(x: 24, y: 18, width: 100, height: 30)
+        content.addSubview(btnCheck)
+        checkButton = btnCheck
+
+        let btnInstall = NSButton(title: "安装更新", target: self, action: #selector(installUpdate))
+        btnInstall.bezelStyle = .rounded
+        btnInstall.isEnabled = false
+        btnInstall.frame = NSRect(x: 132, y: 18, width: 132, height: 30)
+        content.addSubview(btnInstall)
+        installButton = btnInstall
+
+        let btnClose = NSButton(title: "关闭", target: self, action: #selector(closeWindow))
+        btnClose.bezelStyle = .rounded
+        btnClose.frame = NSRect(x: 340, y: 18, width: 76, height: 30)
+        content.addSubview(btnClose)
+
+        window = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openRepo() {
+        if let url = URL(string: repoUrlString) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func closeWindow() {
+        window?.close()
+    }
+
+    private func compareSemVer(_ a: String, _ b: String) -> Int {
+        func parse(_ raw: String) -> [Int] {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+            if let dash = s.firstIndex(of: "-") { s = String(s[..<dash]) }
+            let parts = s.split(separator: ".").map { Int($0) ?? 0 }
+            return [
+                parts.count > 0 ? parts[0] : 0,
+                parts.count > 1 ? parts[1] : 0,
+                parts.count > 2 ? parts[2] : 0,
+            ]
+        }
+        let pa = parse(a)
+        let pb = parse(b)
+        for i in 0..<3 where pa[i] != pb[i] {
+            return pa[i] < pb[i] ? -1 : 1
+        }
+        return 0
+    }
+
+    @objc private func checkForUpdates() {
+        guard let url = URL(string: latestReleaseApi) else { return }
+        checkButton?.isEnabled = false
+        installButton?.isEnabled = false
+        statusLabel?.textColor = .secondaryLabelColor
+        statusLabel?.stringValue = "正在连接 GitHub 检查最新版本…"
+
+        let curVer = currentVersion
+        Task {
+            do {
+                var req = URLRequest(url: url, timeoutInterval: 12)
+                req.setValue("TellMe-macOS/\(curVer)", forHTTPHeaderField: "User-Agent")
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw URLError(.cannotParseResponse)
+                }
+                let tag = (obj["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let htmlUrl = (obj["html_url"] as? String) ?? "\(self.repoUrlString)/releases/latest"
+                let publishedRaw = (obj["published_at"] as? String) ?? ""
+                var publishedText = publishedRaw
+                let iso = ISO8601DateFormatter()
+                if let date = iso.date(from: publishedRaw) {
+                    let fmt = DateFormatter()
+                    fmt.dateFormat = "yyyy-MM-dd HH:mm"
+                    publishedText = fmt.string(from: date)
+                }
+
+                var dmgUrl = ""
+                if let assets = obj["assets"] as? [[String: Any]] {
+                    for asset in assets {
+                        let name = (asset["name"] as? String) ?? ""
+                        let dl = (asset["browser_download_url"] as? String) ?? ""
+                        let lower = name.lowercased()
+                        if lower.hasPrefix("tellme-macos") && lower.hasSuffix(".dmg") && !dl.isEmpty {
+                            dmgUrl = dl
+                            break
+                        }
+                    }
+                }
+
+                self.latestTag = tag
+                self.releaseHtmlUrl = htmlUrl
+                self.dmgDownloadUrl = dmgUrl
+
+                if tag.isEmpty {
+                    self.statusLabel?.textColor = .systemOrange
+                    self.statusLabel?.stringValue = "未获取到有效版本号，可点击上方 GitHub 链接查看。"
+                } else if self.compareSemVer(tag, curVer) > 0 {
+                    self.statusLabel?.textColor = .systemGreen
+                    self.statusLabel?.stringValue = "发现新版本 \(tag)（发布于 \(publishedText)），点击「安装更新」下载 DMG。"
+                    self.installButton?.title = "安装更新 (\(tag))"
+                    self.installButton?.isEnabled = !dmgUrl.isEmpty
+                } else {
+                    self.statusLabel?.textColor = .systemBlue
+                    self.statusLabel?.stringValue = "当前已是最新版本（\(tag) · 发布于 \(publishedText)）。"
+                    self.installButton?.title = "重新安装"
+                    self.installButton?.isEnabled = !dmgUrl.isEmpty
+                }
+            } catch {
+                self.statusLabel?.textColor = .systemRed
+                self.statusLabel?.stringValue = "检查更新失败：\(error.localizedDescription)"
+            }
+            self.checkButton?.isEnabled = true
+        }
+    }
+
+    @objc private func installUpdate() {
+        guard !dmgDownloadUrl.isEmpty, let url = URL(string: dmgDownloadUrl) else {
+            if let fallback = URL(string: releaseHtmlUrl) {
+                NSWorkspace.shared.open(fallback)
+            }
+            return
+        }
+
+        checkButton?.isEnabled = false
+        installButton?.isEnabled = false
+        progressBar?.isHidden = false
+        progressBar?.startAnimation(nil)
+        statusLabel?.textColor = .systemBlue
+        statusLabel?.stringValue = "正在下载 TellMe-macOS.dmg…"
+
+        let curVer = currentVersion
+        let safeTag = latestTag.isEmpty ? "latest" : latestTag.replacingOccurrences(of: "/", with: "_")
+        Task {
+            do {
+                var req = URLRequest(url: url, timeoutInterval: 180)
+                req.setValue("TellMe-macOS/\(curVer)", forHTTPHeaderField: "User-Agent")
+                let (tmpUrl, response) = try await URLSession.shared.download(for: req)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                    ?? FileManager.default.temporaryDirectory
+                let dest = downloads.appendingPathComponent("TellMe-macOS-\(safeTag).dmg")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tmpUrl, to: dest)
+
+                self.progressBar?.stopAnimation(nil)
+                self.progressBar?.isHidden = true
+                self.statusLabel?.textColor = .systemGreen
+                self.statusLabel?.stringValue = "下载完成，已打开 DMG，请将 TellMe.app 拖入 Applications 覆盖升级。"
+                NSWorkspace.shared.open(dest)
+            } catch {
+                self.progressBar?.stopAnimation(nil)
+                self.progressBar?.isHidden = true
+                self.statusLabel?.textColor = .systemRed
+                self.statusLabel?.stringValue = "下载更新失败：\(error.localizedDescription)"
+            }
+            self.checkButton?.isEnabled = true
+            self.installButton?.isEnabled = true
+        }
     }
 }

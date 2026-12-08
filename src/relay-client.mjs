@@ -133,7 +133,7 @@ export function createRelayClient(options = {}) {
     getSnapshot,
     authorizeWs,
     hostAlias = 'tellme-hub',
-    version = '0.0.2',
+    version = '0.0.4',
     WebSocketImpl = globalThis.WebSocket,
     onStatusChange,
   } = options;
