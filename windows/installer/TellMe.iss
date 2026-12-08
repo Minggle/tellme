@@ -22,7 +22,8 @@ PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
 OutputBaseFilename=TellMe-Setup
 SetupIconFile=..\TellMeApp\app.ico
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\windows\TellMeApp\app.ico
+ChangesAssociations=yes
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/normal
 SolidCompression=yes
@@ -117,12 +118,13 @@ Source: "..\uninstall-startup.ps1"; DestDir: "{app}\windows"; Flags: ignoreversi
 Source: "..\TellMeApp\app.ico"; DestDir: "{app}\windows\TellMeApp"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-Name: "{userstartup}\TellMe"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: autostart
+Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"; Tasks: desktopicon
+Name: "{userstartup}\TellMe"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"; Tasks: autostart
 
 [Run]
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait skipifdoesntexist
 Filename: "cmd.exe"; Parameters: "/c node ""{app}\adapters\install-adapters.mjs"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: installadapters; StatusMsg: "正在配置本机 AI 工具适配器..."
 Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; Description: "立即启动 TellMe（Hub 后端 + 桌面悬浮条 + 托盘）"; Flags: nowait postinstall skipifsilent
 
