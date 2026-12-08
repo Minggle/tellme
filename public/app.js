@@ -311,6 +311,7 @@ const els = {
   pairTargetWeb: document.getElementById('pair-target-web'),
   pairTargetApk: document.getElementById('pair-target-apk'),
   pairTargetRelay: document.getElementById('pair-target-relay'),
+  pairTargetUpstream: document.getElementById('pair-target-upstream'),
   pairTargetBark: document.getElementById('pair-target-bark'),
   pairQrSection: document.getElementById('pair-qr-section'),
   pairApkDownload: document.getElementById('pair-apk-download'),
@@ -324,6 +325,19 @@ const els = {
   relayRegenBtn: document.getElementById('relay-regen-btn'),
   relayRefreshBtn: document.getElementById('relay-refresh-btn'),
   relayStatusText: document.getElementById('relay-status-text'),
+  pairUpstreamSection: document.getElementById('pair-upstream-section'),
+  upstreamEnabledInput: document.getElementById('upstream-enabled-input'),
+  upstreamHostInput: document.getElementById('upstream-host-input'),
+  upstreamUrlInput: document.getElementById('upstream-url-input'),
+  upstreamTokenInput: document.getElementById('upstream-token-input'),
+  upstreamSaveBtn: document.getElementById('upstream-save-btn'),
+  upstreamTestBtn: document.getElementById('upstream-test-btn'),
+  upstreamStatusText: document.getElementById('upstream-status-text'),
+  upstreamQrBlock: document.getElementById('upstream-qr-block'),
+  upstreamQrModeTabs: document.getElementById('upstream-qr-mode-tabs'),
+  upstreamQrSvg: document.getElementById('upstream-qr-svg'),
+  upstreamQrUrl: document.getElementById('upstream-qr-url'),
+  upstreamQrCopyBtn: document.getElementById('upstream-qr-copy-btn'),
   pairBarkSection: document.getElementById('pair-bark-section'),
   barkEnabledInput: document.getElementById('bark-enabled-input'),
   barkUrlInput: document.getElementById('bark-url-input'),
@@ -333,6 +347,7 @@ const els = {
   pairTabLan: document.getElementById('pair-tab-lan'),
   pairTabTailscale: document.getElementById('pair-tab-tailscale'),
   pairTabRelay: document.getElementById('pair-tab-relay'),
+  pairTabUpstream: document.getElementById('pair-tab-upstream'),
   pairTsSubtabs: document.getElementById('pair-ts-subtabs'),
   pairSvgContainer: document.getElementById('pair-svg-container'),
   pairUrlText: document.getElementById('pair-url-text'),
@@ -367,6 +382,7 @@ const els = {
   qrTabLan: document.getElementById('qr-tab-lan'),
   qrTabTailscale: document.getElementById('qr-tab-tailscale'),
   qrTabRelay: document.getElementById('qr-tab-relay'),
+  qrTabUpstream: document.getElementById('qr-tab-upstream'),
   qrTsSubtabs: document.getElementById('qr-ts-subtabs'),
   qrSvgContainer: document.getElementById('qr-svg-container'),
   qrUrlText: document.getElementById('qr-url-text'),
@@ -1349,6 +1365,19 @@ function getActiveQrUrl() {
     };
   }
 
+  if (state.qrChannel === 'upstream') {
+    if (qrUrls.upstream) {
+      return {
+        url: qrUrls.upstream,
+        reason: '直连云端中心 Hub（同时汇总监控所有上报至该中心的多台电脑）',
+      };
+    }
+    return {
+      url: '',
+      reason: '尚未启用多机云端中心 Hub，请先切换到「🖥️ 多机云端」填写中心 Hub 地址与 Token',
+    };
+  }
+
   // Tailscale channel
   const hasTsIp = Boolean(qrUrls.tailscale);
   const hasMagic = Boolean(qrUrls.magicDns);
@@ -1386,14 +1415,17 @@ function renderPairPanelContent() {
   const info = state.qrInfo;
   const isApk = state.qrTarget === 'apk';
   const isRelay = state.qrTarget === 'relay';
+  const isUpstream = state.qrTarget === 'upstream';
   const isBark = state.qrTarget === 'bark';
   els.pairModeBadge.textContent = isBark
     ? 'iPad / iPhone 锁屏推送'
-    : isRelay
-      ? 'Alma Relay 远程中继'
-      : isApk
-        ? '安卓 APK 一键配对'
-        : 'Web / iPad PWA 副屏';
+    : isUpstream
+      ? '多机云端中心 Hub'
+      : isRelay
+        ? 'Alma Relay 远程中继'
+        : isApk
+          ? '安卓 APK 一键配对'
+          : 'Web / iPad PWA 副屏';
   els.pairTargetWeb.classList.toggle('active', state.qrTarget === 'web');
   els.pairTargetWeb.setAttribute('aria-selected', String(state.qrTarget === 'web'));
   els.pairTargetApk.classList.toggle('active', isApk);
@@ -1402,15 +1434,22 @@ function renderPairPanelContent() {
     els.pairTargetRelay.classList.toggle('active', isRelay);
     els.pairTargetRelay.setAttribute('aria-selected', String(isRelay));
   }
+  if (els.pairTargetUpstream) {
+    els.pairTargetUpstream.classList.toggle('active', isUpstream);
+    els.pairTargetUpstream.setAttribute('aria-selected', String(isUpstream));
+  }
   if (els.pairTargetBark) {
     els.pairTargetBark.classList.toggle('active', isBark);
     els.pairTargetBark.setAttribute('aria-selected', String(isBark));
   }
   if (els.pairQrSection) {
-    els.pairQrSection.classList.toggle('hidden', isBark || isRelay);
+    els.pairQrSection.classList.toggle('hidden', isBark || isRelay || isUpstream);
   }
   if (els.pairRelaySection) {
     els.pairRelaySection.classList.toggle('hidden', !isRelay);
+  }
+  if (els.pairUpstreamSection) {
+    els.pairUpstreamSection.classList.toggle('hidden', !isUpstream);
   }
   if (els.pairBarkSection) {
     els.pairBarkSection.classList.toggle('hidden', !isBark);
@@ -1433,6 +1472,10 @@ function renderPairPanelContent() {
     loadRelaySettings();
     return;
   }
+  if (isUpstream) {
+    loadUpstreamSettings();
+    return;
+  }
   if (isBark) {
     loadBarkSettings();
     return;
@@ -1445,6 +1488,10 @@ function renderPairPanelContent() {
   if (els.pairTabRelay) {
     els.pairTabRelay.classList.toggle('active', state.qrChannel === 'relay');
     els.pairTabRelay.setAttribute('aria-selected', String(state.qrChannel === 'relay'));
+  }
+  if (els.pairTabUpstream) {
+    els.pairTabUpstream.classList.toggle('active', state.qrChannel === 'upstream');
+    els.pairTabUpstream.setAttribute('aria-selected', String(state.qrChannel === 'upstream'));
   }
 
   const qrUrls = info?.qrUrls || info?.urls || {};
@@ -1552,6 +1599,129 @@ async function saveRelaySettings(regenerateCode = false) {
   }
 }
 
+let upstreamQrMode = 'apk';
+
+function formatUpstreamStatus(upstream, hostAlias) {
+  if (!upstream?.enabled) {
+    return '状态：未启用（填写本机显示名称、中心 Hub 地址与 Token 并勾选启用后保存）';
+  }
+  const parts = [`状态：🟢 已启用（本机名称：${hostAlias || '未设置'}）`];
+  if (upstream.sentCount > 0 || upstream.failedCount > 0) {
+    parts.push(`已同步 ${upstream.sentCount} 次${upstream.failedCount ? ` / 失败 ${upstream.failedCount} 次` : ''}`);
+  }
+  if (upstream.lastError) {
+    parts.push(`最近错误：${upstream.lastError}`);
+  }
+  return parts.join(' · ');
+}
+
+function renderUpstreamQrBlock() {
+  if (!els.upstreamQrBlock) return;
+  const rawUrl = state.qrInfo?.qrUrls?.upstream || '';
+  if (!rawUrl) {
+    els.upstreamQrBlock.classList.add('hidden');
+    return;
+  }
+  els.upstreamQrBlock.classList.remove('hidden');
+  if (els.upstreamQrModeTabs) {
+    for (const btn of els.upstreamQrModeTabs.querySelectorAll('.qr-subtab')) {
+      btn.classList.toggle('active', btn.dataset.upstreamQrMode === upstreamQrMode);
+    }
+  }
+  const payload = buildPairingPayload(rawUrl, upstreamQrMode);
+  try {
+    els.upstreamQrSvg.innerHTML = generateQrSvg(payload, {
+      ariaLabel: `云端中心 Hub 扫码对接 ${payload}`,
+    });
+  } catch (err) {
+    els.upstreamQrSvg.innerHTML = `<div class="qr-unavailable">二维码生成失败：${escapeHtml(err.message)}</div>`;
+  }
+  els.upstreamQrUrl.textContent = payload;
+}
+
+async function loadUpstreamSettings() {
+  if (!els.upstreamUrlInput) return;
+  try {
+    const [data, info] = await Promise.all([
+      apiFetch('/api/upstream'),
+      apiFetch('/api/info').catch(() => null),
+    ]);
+    if (info) state.qrInfo = info;
+    const upstream = data?.upstream || {};
+    const hostAlias = data?.hostAlias || info?.host || '';
+    els.upstreamEnabledInput.checked = Boolean(upstream.enabled);
+    if (els.upstreamHostInput && !els.upstreamHostInput.matches(':focus')) {
+      els.upstreamHostInput.value = hostAlias;
+    }
+    if (!els.upstreamUrlInput.matches(':focus')) {
+      els.upstreamUrlInput.value = upstream.url || '';
+    }
+    if (els.upstreamTokenInput) {
+      els.upstreamTokenInput.placeholder = upstream.hasToken
+        ? '已保存 Token（留空保持不变，输入新值可覆盖）'
+        : '中心 Hub 访问 Token（TELLME_TOKEN）';
+    }
+    els.upstreamStatusText.textContent = formatUpstreamStatus(upstream, hostAlias);
+    renderUpstreamQrBlock();
+  } catch (err) {
+    if (err.message !== 'unauthorized') {
+      els.upstreamStatusText.textContent = `加载云端同步配置失败：${err.message}`;
+    }
+  }
+}
+
+async function saveUpstreamSettings() {
+  const enabled = Boolean(els.upstreamEnabledInput?.checked);
+  const hostAlias = String(els.upstreamHostInput?.value || '').trim();
+  const url = String(els.upstreamUrlInput?.value || '').trim();
+  const token = String(els.upstreamTokenInput?.value || '').trim();
+  try {
+    const body = { enabled, url };
+    if (hostAlias) body.hostAlias = hostAlias;
+    if (token) body.token = token;
+    const data = await apiFetch('/api/upstream', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    if (els.upstreamTokenInput) {
+      els.upstreamTokenInput.value = '';
+    }
+    const info = await apiFetch('/api/info').catch(() => null);
+    if (info) state.qrInfo = info;
+    els.upstreamStatusText.textContent = formatUpstreamStatus(data?.upstream, data?.hostAlias);
+    renderUpstreamQrBlock();
+    showToast('多机云端同步配置已保存', 'success', 2200);
+  } catch (err) {
+    els.upstreamStatusText.textContent = `保存失败：${err.message}`;
+  }
+}
+
+async function testUpstreamSettings() {
+  const url = String(els.upstreamUrlInput?.value || '').trim();
+  const token = String(els.upstreamTokenInput?.value || '').trim();
+  els.upstreamTestBtn.disabled = true;
+  els.upstreamStatusText.textContent = '正在测试云端中心 Hub 连通性与鉴权…';
+  try {
+    const body = {};
+    if (url) body.url = url;
+    if (token) body.token = token;
+    const res = await apiFetch('/api/upstream/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    if (res?.ok) {
+      const hostName = res.health?.host || 'Cloud Hub';
+      els.upstreamStatusText.textContent = `✅ 连接并鉴权成功！（${hostName} · 延迟 ${res.latencyMs || 0}ms）`;
+    } else {
+      els.upstreamStatusText.textContent = `❌ 连接失败：${res?.error || '请检查地址和 Token'}`;
+    }
+  } catch (err) {
+    els.upstreamStatusText.textContent = `❌ 连接失败：${err.message}`;
+  } finally {
+    els.upstreamTestBtn.disabled = false;
+  }
+}
+
 async function loadBarkSettings() {
   if (!els.barkUrlInput) return;
   try {
@@ -1646,6 +1816,10 @@ function renderQrModalContent() {
   if (els.qrTabRelay) {
     els.qrTabRelay.classList.toggle('active', state.qrChannel === 'relay');
     els.qrTabRelay.setAttribute('aria-selected', String(state.qrChannel === 'relay'));
+  }
+  if (els.qrTabUpstream) {
+    els.qrTabUpstream.classList.toggle('active', state.qrChannel === 'upstream');
+    els.qrTabUpstream.setAttribute('aria-selected', String(state.qrChannel === 'upstream'));
   }
 
   const qrUrls = info?.qrUrls || info?.urls || {};
@@ -1798,6 +1972,38 @@ if (els.pairTargetWeb && els.pairTargetApk) {
   if (els.relayRefreshBtn) {
     els.relayRefreshBtn.addEventListener('click', loadRelaySettings);
   }
+  if (els.pairTargetUpstream) {
+    els.pairTargetUpstream.addEventListener('click', () => {
+      state.qrTarget = 'upstream';
+      renderPairPanelContent();
+    });
+  }
+  if (els.upstreamSaveBtn) {
+    els.upstreamSaveBtn.addEventListener('click', saveUpstreamSettings);
+  }
+  if (els.upstreamTestBtn) {
+    els.upstreamTestBtn.addEventListener('click', testUpstreamSettings);
+  }
+  if (els.upstreamQrModeTabs) {
+    els.upstreamQrModeTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('.qr-subtab[data-upstream-qr-mode]');
+      if (!btn) return;
+      upstreamQrMode = btn.dataset.upstreamQrMode || 'apk';
+      renderUpstreamQrBlock();
+    });
+  }
+  if (els.upstreamQrCopyBtn) {
+    els.upstreamQrCopyBtn.addEventListener('click', async () => {
+      const text = els.upstreamQrUrl?.textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制云端中心 Hub 配对链接', 'success', 2000);
+      } catch {
+        showToast('复制失败，请手动选中复制', 'warn', 2400);
+      }
+    });
+  }
   if (els.pairTargetBark) {
     els.pairTargetBark.addEventListener('click', () => {
       state.qrTarget = 'bark';
@@ -1821,6 +2027,12 @@ if (els.pairTargetWeb && els.pairTargetApk) {
   if (els.pairTabRelay) {
     els.pairTabRelay.addEventListener('click', () => {
       state.qrChannel = 'relay';
+      ensurePairInfoLoaded(true);
+    });
+  }
+  if (els.pairTabUpstream) {
+    els.pairTabUpstream.addEventListener('click', () => {
+      state.qrChannel = 'upstream';
       ensurePairInfoLoaded(true);
     });
   }
@@ -1956,6 +2168,12 @@ els.qrTabTailscale.addEventListener('click', () => {
 if (els.qrTabRelay) {
   els.qrTabRelay.addEventListener('click', () => {
     state.qrChannel = 'relay';
+    renderQrModalContent();
+  });
+}
+if (els.qrTabUpstream) {
+  els.qrTabUpstream.addEventListener('click', () => {
+    state.qrChannel = 'upstream';
     renderQrModalContent();
   });
 }

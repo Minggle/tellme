@@ -36,7 +36,7 @@ export function isUpstreamForwardedRequest(req) {
 }
 
 export function createUpstreamForwarder(options = {}) {
-  const hostAlias = String(options.hostAlias || 'tellme-hub');
+  let hostAlias = String(options.hostAlias || 'tellme-hub');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
   let currentConfig = {
@@ -60,6 +60,13 @@ export function createUpstreamForwarder(options = {}) {
       token: String(next?.token || '').trim(),
       timeoutMs: normalizeTimeoutMs(next?.timeoutMs),
     };
+  }
+
+  function setHostAlias(nextAlias) {
+    const cleaned = String(nextAlias || '').trim();
+    if (cleaned) {
+      hostAlias = cleaned;
+    }
   }
 
   function isActive() {
@@ -270,6 +277,7 @@ export function createUpstreamForwarder(options = {}) {
 
   return {
     configure,
+    setHostAlias,
     isActive,
     getStatus,
     forwardSessionResult,

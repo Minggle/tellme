@@ -140,6 +140,9 @@
             <button type="button" class="qr-tab" id="pair-target-relay" role="tab" aria-selected="false" data-target="relay">
               ☁️ 远程中继
             </button>
+            <button type="button" class="qr-tab" id="pair-target-upstream" role="tab" aria-selected="false" data-target="upstream">
+              🖥️ 多机云端
+            </button>
             <button type="button" class="qr-tab" id="pair-target-bark" role="tab" aria-selected="false" data-target="bark">
               🍎 iPad Bark
             </button>
@@ -155,6 +158,9 @@
               </button>
               <button type="button" class="qr-tab" id="pair-tab-relay" role="tab" aria-selected="false" data-channel="relay">
                 ☁️ 远程中继
+              </button>
+              <button type="button" class="qr-tab" id="pair-tab-upstream" role="tab" aria-selected="false" data-channel="upstream">
+                🖥️ 云端中心 Hub
               </button>
             </div>
 
@@ -208,6 +214,37 @@
               <button type="button" class="btn btn-secondary btn-sm" id="relay-refresh-btn">刷新状态</button>
             </div>
             <p class="qr-hint" id="relay-status-text"></p>
+          </div>
+
+          <div id="pair-upstream-section" class="bark-form hidden">
+            <p class="qr-hint">
+              将本机进度异步同步到自建的 <b>云端中心 Hub</b>（如阿里云 ECS Docker 部署），多台不同地点的电脑互不依赖，手机扫下方专属二维码即可同时监控全部电脑。
+            </p>
+            <label class="bark-check-row">
+              <input type="checkbox" id="upstream-enabled-input">
+              <span>启用多机云端中心 Hub 异步同步</span>
+            </label>
+            <input type="text" id="upstream-host-input" class="bark-input" placeholder="本机显示名称（用于区分电脑，如 公司-Mac / 家里-Win）" autocomplete="off" spellcheck="false">
+            <input type="text" id="upstream-url-input" class="bark-input" placeholder="云端中心 Hub 地址，例如 https://tellme.example.com" autocomplete="off" spellcheck="false">
+            <input type="password" id="upstream-token-input" class="bark-input" placeholder="中心 Hub 访问 Token（TELLME_TOKEN）" autocomplete="off" spellcheck="false">
+            <div class="bark-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="upstream-save-btn">保存并启用</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="upstream-test-btn">🔍 测试连通</button>
+            </div>
+            <p class="qr-hint" id="upstream-status-text"></p>
+
+            <div id="upstream-qr-block" class="apk-download-block hidden">
+              <div class="apk-dl-title">📱 手机扫码直连云端中心 Hub（同时监控多台电脑）</div>
+              <div class="qr-subtabs" id="upstream-qr-mode-tabs">
+                <button type="button" class="qr-subtab active" data-upstream-qr-mode="apk">🤖 安卓 APK 扫码</button>
+                <button type="button" class="qr-subtab" data-upstream-qr-mode="web">🌐 Web / iPad 扫码</button>
+              </div>
+              <div class="qr-box pair-qr-box" id="upstream-qr-svg"></div>
+              <div class="qr-url-row">
+                <code class="qr-url-text" id="upstream-qr-url"></code>
+                <button type="button" class="btn btn-secondary btn-sm" id="upstream-qr-copy-btn">复制</button>
+              </div>
+            </div>
           </div>
 
           <div id="pair-bark-section" class="bark-form hidden">
@@ -267,6 +304,9 @@
         </button>
         <button type="button" class="qr-tab" id="qr-tab-relay" role="tab" aria-selected="false" data-channel="relay">
           ☁️ 远程中继
+        </button>
+        <button type="button" class="qr-tab" id="qr-tab-upstream" role="tab" aria-selected="false" data-channel="upstream">
+          🖥️ 云端中心 Hub
         </button>
       </div>
 

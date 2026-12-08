@@ -290,6 +290,14 @@ export function createTellMeServer(options = {}) {
     WebSocketImpl: options.WebSocketImpl,
   });
 
+  function getEffectiveHostAlias() {
+    const saved = store.getState('host_alias', null);
+    if (typeof saved === 'string' && saved.trim()) {
+      return saved.trim();
+    }
+    return config.hostAlias;
+  }
+
   function getEffectiveUpstreamConfig() {
     const fileUpstream = config?.upstream || {};
     const savedUpstream = store.getState('upstream_config', null);
@@ -303,7 +311,7 @@ export function createTellMeServer(options = {}) {
   }
 
   const upstreamForwarder = createUpstreamForwarder({
-    hostAlias: config.hostAlias,
+    hostAlias: getEffectiveHostAlias(),
     fetchImpl: options.upstreamFetchImpl,
   });
   upstreamForwarder.configure(getEffectiveUpstreamConfig());
@@ -552,10 +560,17 @@ export function createTellMeServer(options = {}) {
 
         const relayStatus = relayClient.getStatus();
         const relayClientUrl = relayStatus.clientUrl || null;
+        const effectiveUpstream = getEffectiveUpstreamConfig();
+        const upstreamBaseUrl = effectiveUpstream.enabled && effectiveUpstream.url ? effectiveUpstream.url : null;
+        const upstreamQrUrl = upstreamBaseUrl
+          ? effectiveUpstream.token
+            ? `${upstreamBaseUrl}/?token=${encodeURIComponent(effectiveUpstream.token)}`
+            : upstreamBaseUrl
+          : null;
 
         sendJson(res, 200, {
           ok: true,
-          host: config.hostAlias,
+          host: getEffectiveHostAlias(),
           os: config.os,
           port: actualPort,
           authRequired: Boolean(config.token),
@@ -563,12 +578,14 @@ export function createTellMeServer(options = {}) {
           urls: {
             ...netInfo.urls,
             relay: relayClientUrl,
+            upstream: upstreamBaseUrl,
           },
           qrUrls: {
             lan: withToken(netInfo.urls.lan),
             tailscale: withToken(netInfo.urls.tailscale),
             magicDns: withToken(netInfo.urls.magicDns),
             relay: withToken(relayClientUrl),
+            upstream: upstreamQrUrl,
           },
           relay: relayStatus,
           upstream: upstreamForwarder.getStatus(),
@@ -622,7 +639,7 @@ export function createTellMeServer(options = {}) {
           return;
         }
 
-        const defaults = { host: config.hostAlias, hostOs: config.os };
+        const defaults = { host: getEffectiveHostAlias(), hostOs: config.os };
         const normalizedList = rawEvents.map((item) => normalizeEvent(item, defaults));
         const results = normalizedList.map((ev) => store.ingestEvent(ev, defaults));
 
@@ -892,6 +909,7 @@ export function createTellMeServer(options = {}) {
       if (method === 'GET' && pathname === '/api/upstream') {
         sendJson(res, 200, {
           ok: true,
+          hostAlias: getEffectiveHostAlias(),
           upstream: upstreamForwarder.getStatus(),
         });
         return;
@@ -920,11 +938,17 @@ export function createTellMeServer(options = {}) {
         }
         const timeoutMs =
           body?.timeoutMs !== undefined ? normalizeTimeoutMs(body.timeoutMs) : prev.timeoutMs;
+        if (typeof body?.hostAlias === 'string' && body.hostAlias.trim()) {
+          const cleanAlias = body.hostAlias.trim().slice(0, 64);
+          store.setState('host_alias', cleanAlias);
+          upstreamForwarder.setHostAlias(cleanAlias);
+        }
         const nextUpstream = { enabled, url, token, timeoutMs };
         store.setState('upstream_config', nextUpstream);
         upstreamForwarder.configure(nextUpstream);
         sendJson(res, 200, {
           ok: true,
+          hostAlias: getEffectiveHostAlias(),
           upstream: upstreamForwarder.getStatus(),
         });
         return;

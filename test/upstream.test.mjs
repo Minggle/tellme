@@ -299,12 +299,13 @@ test('upstream API hot-reloads config, masks token, and tests connection', async
   const { url: localUrl } = await localHub.start();
 
   try {
-    // Save upstream config via POST /api/upstream
+    // Save upstream config + hostAlias via POST /api/upstream
     const saveRes = await fetch(`${localUrl}/api/upstream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         enabled: true,
+        hostAlias: 'Office-MacBook',
         url: cloudUrl,
         token,
         timeoutMs: 2500,
@@ -313,9 +314,17 @@ test('upstream API hot-reloads config, masks token, and tests connection', async
     assert.equal(saveRes.status, 200);
     const saveData = await saveRes.json();
     assert.equal(saveData.ok, true);
+    assert.equal(saveData.hostAlias, 'Office-MacBook');
     assert.equal(saveData.upstream.enabled, true);
     assert.equal(saveData.upstream.hasToken, true);
     assert.equal('token' in saveData.upstream, false, 'Must not leak plaintext token');
+
+    // /api/info should expose qrUrls.upstream & updated hostAlias for mobile pairing QR
+    const infoRes = await fetch(`${localUrl}/api/info`);
+    assert.equal(infoRes.status, 200);
+    const infoData = await infoRes.json();
+    assert.equal(infoData.host, 'Office-MacBook');
+    assert.equal(infoData.qrUrls.upstream, `${cloudUrl}/?token=${encodeURIComponent(token)}`);
 
     // Test with correct token
     const testOk = await fetch(`${localUrl}/api/upstream/test`, {
