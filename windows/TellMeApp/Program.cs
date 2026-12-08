@@ -189,6 +189,7 @@ internal sealed class SessionItem
     public string Summary { get; set; } = "";
     public string Cwd { get; set; } = "";
     public string Host { get; set; } = "";
+    public string HostOs { get; set; } = "";
 }
 
 internal sealed class CountsState
@@ -273,6 +274,7 @@ internal sealed class AppleSessionCard : Control
     private readonly Color _accent;
     private readonly string _badge;
     private readonly string _metaText;
+    private readonly string _hostOs;
     private readonly string _titleText;
     private readonly string _summaryText;
     private readonly Action _onFocus;
@@ -282,6 +284,7 @@ internal sealed class AppleSessionCard : Control
     private RectangleF _closeRect;
 
     private static readonly Font FontBadge = new("Microsoft YaHei UI", 7.8f, FontStyle.Bold);
+    private static readonly Font FontOsBadge = new("Microsoft YaHei UI", 7.3f, FontStyle.Bold);
     private static readonly Font FontMeta = new("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
     private static readonly Font FontTitle = new("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
     private static readonly Font FontSummary = new("Microsoft YaHei UI", 8.4f, FontStyle.Regular);
@@ -294,6 +297,7 @@ internal sealed class AppleSessionCard : Control
         Color accent,
         string badge,
         string metaText,
+        string hostOs,
         string titleText,
         string summaryText,
         Action onFocus,
@@ -305,6 +309,7 @@ internal sealed class AppleSessionCard : Control
         _accent = accent;
         _badge = badge;
         _metaText = metaText;
+        _hostOs = hostOs;
         _titleText = titleText;
         _summaryText = summaryText;
         _onFocus = onFocus;
@@ -315,6 +320,24 @@ internal sealed class AppleSessionCard : Control
     }
 
     private float F(float px) => px * _dpi;
+
+    private static (string Label, Color Bg, Color Fg, Color Border)? GetHostOsBadge(string hostOs)
+    {
+        var key = (hostOs ?? "").Trim().ToLowerInvariant();
+        if (key is "win32" or "windows" or "win")
+        {
+            return ("Win", ColorTranslator.FromHtml("#E0F2FE"), ColorTranslator.FromHtml("#0369A1"), ColorTranslator.FromHtml("#BAE6FD"));
+        }
+        if (key == "linux")
+        {
+            return ("Linux", ColorTranslator.FromHtml("#FFEDD5"), ColorTranslator.FromHtml("#C2410C"), ColorTranslator.FromHtml("#FED7AA"));
+        }
+        if (key is "darwin" or "macos" or "mac")
+        {
+            return ("Mac", ColorTranslator.FromHtml("#EDE9FE"), ColorTranslator.FromHtml("#6D28D9"), ColorTranslator.FromHtml("#DDD6FE"));
+        }
+        return null;
+    }
 
     protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { _hover = false; _hoverClose = false; Invalidate(); base.OnMouseLeave(e); }
@@ -409,13 +432,43 @@ internal sealed class AppleSessionCard : Control
             g.DrawLine(xPen, _closeRect.Left + inset, _closeRect.Top + inset, _closeRect.Right - inset, _closeRect.Bottom - inset);
             g.DrawLine(xPen, _closeRect.Right - inset, _closeRect.Top + inset, _closeRect.Left + inset, _closeRect.Bottom - inset);
 
-            // Meta text (Tool · Host)
+            // Meta text (Tool · Host) + colored OS badge (Win / Linux / Mac)
             var metaX = badgeX + badgeSize.Width + F(10f);
-            var metaW = Math.Max(0f, _closeRect.Left - metaX - F(6f));
-            if (metaW > F(20f))
+            var availableMetaW = Math.Max(0f, _closeRect.Left - metaX - F(6f));
+            var osInfo = GetHostOsBadge(_hostOs);
+            float osPillW = 0f;
+            float osGap = 0f;
+            if (osInfo.HasValue)
             {
+                var osTextSize = g.MeasureString(osInfo.Value.Label, FontOsBadge);
+                osPillW = osTextSize.Width + F(10f);
+                osGap = F(6f);
+            }
+
+            var maxMetaTextW = Math.Max(0f, availableMetaW - (osPillW > 0f ? osPillW + osGap : 0f));
+            float actualMetaW = 0f;
+            if (maxMetaTextW > F(20f) && !string.IsNullOrWhiteSpace(_metaText))
+            {
+                var measuredMeta = g.MeasureString(_metaText, FontMeta);
+                actualMetaW = Math.Min(measuredMeta.Width + F(2f), maxMetaTextW);
                 using var metaBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
-                g.DrawString(_metaText, FontMeta, metaBrush, new RectangleF(metaX, row1Y, metaW, row1H), sfLeft);
+                g.DrawString(_metaText, FontMeta, metaBrush, new RectangleF(metaX, row1Y, actualMetaW, row1H), sfLeft);
+            }
+
+            if (osInfo.HasValue && availableMetaW >= osPillW)
+            {
+                var osX = actualMetaW > 0f ? metaX + actualMetaW + osGap : metaX;
+                var osH = F(17f);
+                var osY = row1Y + (row1H - osH) / 2f;
+                var osRect = new RectangleF(osX, osY, osPillW, osH);
+                using var osPath = AppleUi.RoundedRect(osRect, osH / 2f);
+                using var osBgBrush = new SolidBrush(osInfo.Value.Bg);
+                using var osBorderPen = new Pen(osInfo.Value.Border, 1f);
+                using var osTextBrush = new SolidBrush(osInfo.Value.Fg);
+                using var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+                g.FillPath(osBgBrush, osPath);
+                g.DrawPath(osBorderPen, osPath);
+                g.DrawString(osInfo.Value.Label, FontOsBadge, osTextBrush, osRect, sfCenter);
             }
 
             // Row 2: Title
@@ -1190,6 +1243,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     accentColor,
                     badge,
                     metaText,
+                    s.HostOs,
                     titleText,
                     sumText,
                     onFocus: () =>
@@ -1384,7 +1438,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         {
             return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
-        return "0.0.4";
+        return "0.0.5";
     }
 
     private static string GetAppBuildTimeString()
@@ -2023,6 +2077,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         Summary = obj["summary"]?.GetValue<string>() ?? "",
         Cwd = obj["cwd"]?.GetValue<string>() ?? "",
         Host = obj["host"]?.GetValue<string>() ?? "",
+        HostOs = obj["hostOs"]?.GetValue<string>() ?? obj["host_os"]?.GetValue<string>() ?? "",
     };
 
     private void ExitApp()

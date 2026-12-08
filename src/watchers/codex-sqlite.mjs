@@ -6,6 +6,10 @@ import { normalizeEvent } from '../protocol.mjs';
 const RECENT_INITIAL_WINDOW_MS = 10 * 60 * 1000;
 const ACTIVE_WRITE_WINDOW_MS = 5000;
 const COMPLETED_ANTI_REGRESSION_GRACE_MS = 2000;
+const DEFAULT_STALE_RUNNING_MS = 10 * 60 * 1000;
+const DEFAULT_ACTIVE_TURN_STALE_MS = 30 * 60 * 1000;
+const TERMINAL_EVENT_GRACE_MS = 5000;
+const ROLLOUT_TAIL_BYTES = 64 * 1024;
 
 function isBusyError(err) {
   const msg = String(err?.message || err || '');
@@ -23,6 +27,84 @@ function getRolloutMtimeMs(rolloutPath) {
   } catch {
     return 0;
   }
+}
+
+export function inspectRolloutTurnState(rolloutPath) {
+  if (!rolloutPath || typeof rolloutPath !== 'string') return 'unknown';
+  let fd;
+  try {
+    fd = fs.openSync(rolloutPath, 'r');
+    const stat = fs.fstatSync(fd);
+    const size = Number(stat.size) || 0;
+    if (size <= 0) return 'unknown';
+
+    const readLen = Math.min(size, ROLLOUT_TAIL_BYTES);
+    const offset = size - readLen;
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+    if (bytesRead <= 0) return 'unknown';
+
+    const text = buf.toString('utf8', 0, bytesRead);
+    const lines = text.split(/\r?\n/);
+    // If we started mid-file, the first line may be truncated
+    const startIdx = offset > 0 ? 1 : 0;
+
+    for (let i = lines.length - 1; i >= startIdx; i -= 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!entry || typeof entry !== 'object') continue;
+
+      const entryType = String(entry.type || '').toLowerCase();
+      const payloadType = String(entry.payload?.type || '').toLowerCase();
+
+      if (entryType === 'event_msg') {
+        if (
+          payloadType === 'task_complete' ||
+          payloadType === 'turn_complete' ||
+          payloadType === 'agent-turn-complete' ||
+          payloadType === 'turn_ended'
+        ) {
+          return 'completed';
+        }
+        if (
+          payloadType === 'turn_aborted' ||
+          payloadType === 'task_aborted' ||
+          payloadType === 'turn_cancelled' ||
+          payloadType === 'turn_canceled'
+        ) {
+          return 'aborted';
+        }
+        if (
+          payloadType === 'task_started' ||
+          payloadType === 'turn_started' ||
+          payloadType === 'user_message' ||
+          payloadType === 'agent_reasoning' ||
+          payloadType === 'agent_message'
+        ) {
+          return 'active';
+        }
+      } else if (entryType === 'turn_context') {
+        return 'active';
+      }
+    }
+  } catch {
+    return 'unknown';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+  return 'unknown';
 }
 
 function readSessionIndexTitles(dbPath) {
@@ -91,7 +173,13 @@ export function createCodexSqliteWatcher(options = {}) {
     config = {},
     dbPath = options.dbPath || config?.watchers?.codexSqlitePath || '',
     pollMs = Number(options.pollMs || config?.watchers?.codexPollMs) || 2500,
-    staleRunningMs = Number(options.staleRunningMs || config?.watchers?.codexStaleRunningMs) || 90_000,
+    staleRunningMs = Number(options.staleRunningMs || config?.watchers?.codexStaleRunningMs) || DEFAULT_STALE_RUNNING_MS,
+    activeTurnStaleRunningMs =
+      Number(options.activeTurnStaleRunningMs || config?.watchers?.codexActiveTurnStaleRunningMs) ||
+      Math.max(
+        (Number(options.staleRunningMs || config?.watchers?.codexStaleRunningMs) || DEFAULT_STALE_RUNNING_MS) * 3,
+        DEFAULT_ACTIVE_TURN_STALE_MS,
+      ),
     host = options.host || config?.hostAlias,
     hostOs = options.hostOs || config?.os || process.platform,
     onEvent,
@@ -351,10 +439,44 @@ export function createCodexSqliteWatcher(options = {}) {
     const now = Date.now();
     const codexSessions = store.listSessions({ tool: 'codex', host });
     for (const sess of codexSessions) {
-      if (sess.status !== 'running') continue;
       const rolloutMtime = getRolloutMtimeMs(sess.transcriptPath);
       const lastActivity = Math.max(Number(sess.updatedAt) || 0, rolloutMtime || 0);
-      if (lastActivity > 0 && now - lastActivity >= staleRunningMs) {
+
+      // If an idle session resumes writing to its rollout file (e.g. after reconnect)
+      // before SQLite threads.updated_at flushes, bring it back to running.
+      if (sess.status === 'idle') {
+        if (
+          rolloutMtime > (Number(sess.updatedAt) || 0) &&
+          now - rolloutMtime <= ACTIVE_WRITE_WINDOW_MS &&
+          inspectRolloutTurnState(sess.transcriptPath) === 'active'
+        ) {
+          const res = store.ingestEvent(
+            {
+              tool: 'codex',
+              host: sess.host,
+              hostOs: sess.hostOs,
+              sessionId: sess.rawSessionId,
+              event: 'thread-active',
+              status: 'running',
+              title: sess.title,
+              cwd: sess.cwd,
+              transcriptPath: sess.transcriptPath,
+              timestamp: rolloutMtime,
+            },
+            { host: sess.host, hostOs: sess.hostOs },
+          );
+          if (res && res.changed && typeof onEvent === 'function') {
+            onEvent(res);
+          }
+        }
+        continue;
+      }
+
+      if (sess.status !== 'running') continue;
+
+      const rolloutState = inspectRolloutTurnState(sess.transcriptPath);
+
+      if (rolloutState === 'aborted' && lastActivity > 0 && now - lastActivity >= TERMINAL_EVENT_GRACE_MS) {
         const res = store.ingestEvent(
           {
             tool: 'codex',
@@ -370,7 +492,54 @@ export function createCodexSqliteWatcher(options = {}) {
           },
           { host: sess.host, hostOs: sess.hostOs },
         );
-        if (res && typeof onEvent === 'function') {
+        if (res && res.changed && typeof onEvent === 'function') {
+          onEvent(res);
+        }
+        continue;
+      }
+
+      if (rolloutState === 'completed' && lastActivity > 0 && now - lastActivity >= TERMINAL_EVENT_GRACE_MS) {
+        const res = store.ingestEvent(
+          {
+            tool: 'codex',
+            host: sess.host,
+            hostOs: sess.hostOs,
+            sessionId: sess.rawSessionId,
+            event: 'turn-ended',
+            status: 'completed',
+            title: sess.title,
+            cwd: sess.cwd,
+            transcriptPath: sess.transcriptPath,
+            timestamp: now,
+          },
+          { host: sess.host, hostOs: sess.hostOs },
+        );
+        if (res && res.changed && typeof onEvent === 'function') {
+          onEvent(res);
+        }
+        continue;
+      }
+
+      const effectiveStaleMs =
+        rolloutState === 'active' ? activeTurnStaleRunningMs : staleRunningMs;
+
+      if (lastActivity > 0 && now - lastActivity >= effectiveStaleMs) {
+        const res = store.ingestEvent(
+          {
+            tool: 'codex',
+            host: sess.host,
+            hostOs: sess.hostOs,
+            sessionId: sess.rawSessionId,
+            event: 'session_idle',
+            status: 'idle',
+            title: sess.title,
+            cwd: sess.cwd,
+            transcriptPath: sess.transcriptPath,
+            timestamp: now,
+          },
+          { host: sess.host, hostOs: sess.hostOs },
+        );
+        if (res && res.changed && typeof onEvent === 'function') {
           onEvent(res);
         }
       }

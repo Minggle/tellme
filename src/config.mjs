@@ -55,6 +55,7 @@ export function getDefaultConfig() {
       codexSqlite: true,
       codexSqlitePath: path.join(os.homedir(), '.codex', 'state_5.sqlite'),
       codexPollMs: 2500,
+      codexStaleRunningMs: 600_000,
       macosNotify: true,
       macosNotifyDbPath: path.join(
         os.homedir(),

@@ -1,6 +1,6 @@
 {
   "name": "tellme",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "Lightweight local-first cross-platform AI tool session monitor and notification hub",
   "type": "module",
   "license": "MIT",

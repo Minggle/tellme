@@ -206,9 +206,18 @@ function formatRelativeTime(ts) {
 }
 
 function formatHostOsTag(osName) {
-  if (osName === 'darwin') return 'Mac';
-  if (osName === 'win32') return 'Win';
-  if (osName === 'linux') return 'Linux';
+  const key = String(osName || '').trim().toLowerCase();
+  if (key === 'darwin' || key === 'macos' || key === 'mac') return 'Mac';
+  if (key === 'win32' || key === 'windows' || key === 'win') return 'Win';
+  if (key === 'linux') return 'Linux';
+  return '';
+}
+
+function getHostOsBadgeClass(osName) {
+  const key = String(osName || '').trim().toLowerCase();
+  if (key === 'darwin' || key === 'macos' || key === 'mac') return 'os-badge-mac';
+  if (key === 'win32' || key === 'windows' || key === 'win') return 'os-badge-win';
+  if (key === 'linux') return 'os-badge-linux';
   return '';
 }
 
@@ -1006,7 +1015,7 @@ function renderSessionCardHtml(session, showToolTag) {
   const vs = getVisualState(session);
   const toolMeta = TOOL_META[session.tool] || { label: session.tool, shortLabel: session.tool };
   const osTag = formatHostOsTag(session.hostOs);
-  const hostLabel = osTag ? `${session.host} · ${osTag}` : session.host;
+  const osBadgeClass = getHostOsBadgeClass(session.hostOs);
   const cwdShort = basename(session.cwd);
   const displayTitle = formatDisplayTitle(session);
   const summaryText = session.summary || (cwdShort ? `工作目录：${session.cwd}` : '');
@@ -1015,7 +1024,7 @@ function renderSessionCardHtml(session, showToolTag) {
   const elapsedText = isRunning ? formatDuration(Date.now() - startTs) : '';
   const relTime = formatRelativeTime(session.updatedAt);
 
-  const metaLine = [showToolTag ? toolMeta.label : '', hostLabel].filter(Boolean).join(' · ');
+  const metaLine = [showToolTag ? toolMeta.label : '', session.host].filter(Boolean).join(' · ');
 
   return `
     <article
@@ -1031,6 +1040,7 @@ function renderSessionCardHtml(session, showToolTag) {
           <span class="state-dot" aria-hidden="true"></span>
           <span class="state-label">${vs.label}</span>
           ${metaLine ? `<span class="banner-meta" title="${escapeHtml(metaLine)}">${escapeHtml(metaLine)}</span>` : ''}
+          ${osTag ? `<span class="os-badge ${osBadgeClass}">${escapeHtml(osTag)}</span>` : ''}
         </div>
         <div class="session-right-meta">
           ${isRunning ? `<span class="elapsed-badge" data-elapsed-start="${startTs}">${elapsedText}</span>` : ''}
@@ -1459,7 +1469,7 @@ function renderPairPanelContent() {
   if (els.pairApkDownload) {
     els.pairApkDownload.classList.toggle('hidden', !isApk);
     if (isApk && els.pairApkDlQr && !els.pairApkDlQr.dataset.rendered) {
-      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.4.apk';
+      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.5.apk';
       try {
         els.pairApkDlQr.innerHTML = generateQrSvg(apkDownloadUrl, {
           ariaLabel: `扫码下载 TellMe 安卓 APK ${apkDownloadUrl}`,

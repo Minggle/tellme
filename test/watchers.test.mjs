@@ -13,7 +13,7 @@ import {
   unregisterNotifier,
 } from '../src/notifier-hook.mjs';
 import { createStore } from '../src/store.mjs';
-import { createCodexSqliteWatcher } from '../src/watchers/codex-sqlite.mjs';
+import { createCodexSqliteWatcher, inspectRolloutTurnState } from '../src/watchers/codex-sqlite.mjs';
 import { createHerdrWatcher } from '../src/watchers/herdr.mjs';
 import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
 
@@ -255,6 +255,146 @@ describe('watchers: codex-sqlite', () => {
     const afterNewTurn = store.getSession(completedRes.session.id);
     assert.equal(afterNewTurn.status, 'running');
     assert.equal(afterNewTurn.unread, false);
+
+    codexDb.close();
+  });
+
+  it('keeps active Codex turns running across long thinking/reconnect pauses and reconciles terminal rollout events', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const codexDbPath = path.join(dir, 'state_5.sqlite');
+    const codexDb = createMockCodexDb(codexDbPath);
+
+    const now = Date.now();
+    const rolloutActive = path.join(dir, 'rollout-active.jsonl');
+    const rolloutAborted = path.join(dir, 'rollout-aborted.jsonl');
+    const rolloutDone = path.join(dir, 'rollout-done.jsonl');
+    const rolloutResume = path.join(dir, 'rollout-resume.jsonl');
+
+    fs.writeFileSync(
+      rolloutActive,
+      [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'turn_context', payload: {} }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'token_count' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      rolloutAborted,
+      [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      rolloutDone,
+      [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      rolloutResume,
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }) + '\n',
+      'utf8',
+    );
+
+    assert.equal(inspectRolloutTurnState(rolloutActive), 'active');
+    assert.equal(inspectRolloutTurnState(rolloutAborted), 'aborted');
+    assert.equal(inspectRolloutTurnState(rolloutDone), 'completed');
+
+    // Simulate 150s of silent waiting/reconnecting (longer than 120s HTTP 524 proxy timeout)
+    const past150s = new Date(now - 150_000);
+    fs.utimesSync(rolloutActive, past150s, past150s);
+    const past10s = new Date(now - 10_000);
+    fs.utimesSync(rolloutAborted, past10s, past10s);
+    fs.utimesSync(rolloutDone, past10s, past10s);
+
+    const activeSess = store.ingestEvent({
+      tool: 'codex',
+      host: 'win',
+      hostOs: 'win32',
+      sessionId: 'reconnect-thread',
+      event: 'thread-active',
+      status: 'running',
+      title: 'Long Thinking Task',
+      transcriptPath: rolloutActive,
+      timestamp: now - 150_000,
+    }).session;
+
+    const abortedSess = store.ingestEvent({
+      tool: 'codex',
+      host: 'win',
+      hostOs: 'win32',
+      sessionId: 'aborted-thread',
+      event: 'thread-active',
+      status: 'running',
+      title: 'Canceled Task',
+      transcriptPath: rolloutAborted,
+      timestamp: now - 10_000,
+    }).session;
+
+    const doneSess = store.ingestEvent({
+      tool: 'codex',
+      host: 'win',
+      hostOs: 'win32',
+      sessionId: 'done-thread',
+      event: 'thread-active',
+      status: 'running',
+      title: 'Missed Notify Task',
+      transcriptPath: rolloutDone,
+      timestamp: now - 10_000,
+    }).session;
+
+    // An idle session whose rollout just started writing again (e.g. after reconnect)
+    const resumeSess = store.ingestEvent({
+      tool: 'codex',
+      host: 'win',
+      hostOs: 'win32',
+      sessionId: 'resume-thread',
+      event: 'session_idle',
+      status: 'idle',
+      title: 'Resumed Task',
+      transcriptPath: rolloutResume,
+      timestamp: now - 60_000,
+    }).session;
+
+    const watcher = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'win',
+      hostOs: 'win32',
+      staleRunningMs: 120_000,
+      activeTurnStaleRunningMs: 600_000,
+    });
+
+    // Initial poll establishes watermark; second poll runs reconcileStaleRunning()
+    watcher.pollOnce();
+    watcher.pollOnce();
+
+    assert.equal(store.getSession(activeSess.id).status, 'running');
+    assert.equal(store.getSession(abortedSess.id).status, 'idle');
+    assert.equal(store.getSession(doneSess.id).status, 'completed');
+    assert.equal(store.getSession(doneSess.id).unread, true);
+    assert.equal(store.getSession(resumeSess.id).status, 'running');
+
+    // Once an active turn exceeds activeTurnStaleRunningMs, it still falls back to idle
+    const watcherShortActive = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'win',
+      hostOs: 'win32',
+      staleRunningMs: 60_000,
+      activeTurnStaleRunningMs: 100_000,
+    });
+    watcherShortActive.pollOnce();
+    watcherShortActive.pollOnce();
+    assert.equal(store.getSession(activeSess.id).status, 'idle');
 
     codexDb.close();
   });
