@@ -49,4 +49,6 @@
   - 若本机已安装 `/Applications/TellMe.app`（DMG 打包版，内置 Hub 与菜单栏），更新代码后应直接同步 `src/` 和 `public/` 到 `/Applications/TellMe.app/Contents/Resources/hub/` 并重启 `/Applications/TellMe.app`，**不要同时运行 `launchd/install-service.sh`**，否则会出现双菜单栏图标及 `3789` 端口占用冲突。
   - 若使用仓库源码 + `launchd` 模式（未装 `/Applications/TellMe.app`），则执行 `bash launchd/install-service.sh`。
 - **发版与 CI（`.github/workflows/`）**：
-  - 推送 `main` 分支会按改动路径自动触发三端构建（`android-apk.yml`、`macos-dmg.yml`、`windows-exe.yml`），并自动 `--clobber` 同步产物到最新 GitHub Release。
+  - 推送 `main` 分支会按改动路径自动触发三端构建（`android-apk.yml`、`macos-dmg.yml`、`windows-exe.yml`），并自动 `--clobber` 同步产物到最新 GitHub Release（建议先建好对应版本 Release 再推送或等待上传，避免产物落到旧 Release）。
+- **云端中心 Hub 部署信息**：
+  - 本机私有的云端中心 Hub SSH 与部署目录记录在项目根目录被 `.gitignore` 忽略的 `.tellme/deploy.md`（以及本地 `memory` 知识图谱实体 `tellme-aliyun-hub`），需要更新云端 Hub 时直接读取该文件即可，切勿将服务器 IP、SSH 密钥路径或 `.env` 提交进仓库。
