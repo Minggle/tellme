@@ -16,6 +16,8 @@
 - [仓库结构](#仓库结构)
 - [macOS 快速安装](#macos-快速安装)
 - [Windows 部署指引](#windows-部署指引)
+- [多端与多机接入方案总览](#多端与多机接入方案总览)
+- [多机云端中心 Hub（Docker 部署 + 本机异步同步）](#多机云端中心-hubdocker-部署--本机异步同步)
 - [macOS + Windows 通过 Tailscale 多机汇总](#macos--windows-通过-tailscale-多机汇总)
 - [通过 Alma Relay 实现公网远程推送（无需 Tailscale）](#通过-alma-relay-实现公网远程推送无需-tailscale)
 - [Web / PWA 看板与手机扫码](#web--pwa-看板与手机扫码)
@@ -62,12 +64,16 @@ tellme/
 ├── package.json                 # Node.js >= 22, type: module, 0 第三方依赖
 ├── LICENSE                      # MIT License
 ├── README.md                    # 项目文档（本文件）
+├── Dockerfile                   # 云端中心 Hub 镜像（node:22-alpine，非 root，/data 持久化）
+├── docker-compose.yml           # 云端中心 Hub Docker Compose 编排
+├── .env.example                 # Docker 部署环境变量模板
 ├── src/
 │   ├── config.mjs               # ~/.tellme/config.json 与环境变量加载
 │   ├── protocol.mjs             # 6 工具归一化、5 态优先级、分组与排序算法
 │   ├── store.mjs                # 原生 node:sqlite (DatabaseSync) WAL 持久化
-│   ├── server.mjs               # HTTP + SSE (/api/stream) + Relay 配置接口与静态服务
+│   ├── server.mjs               # HTTP + SSE (/api/stream) + Relay/Upstream 接口与静态服务
 │   ├── relay-client.mjs         # Alma Relay 反向隧道与 /api/ws 虚拟 WebSocket 客户端
+│   ├── upstream-forwarder.mjs   # 本机 Hub 异步上游转发器（防环路 + 弱网零阻塞）
 │   ├── platform.mjs             # LAN/Tailscale 发现、原生通知、窗口唤起
 │   ├── notifier-hook.mjs        # 远程推送扩展口（ntfy / Bark / Webhook）
 │   └── watchers/                # codex-sqlite、herdr & macos-notify 只读监听器
@@ -194,6 +200,86 @@ node adapters\install-adapters.mjs --uninstall
 
 ---
 
+## 多端与多机接入方案总览
+
+TellMe 原生支持按不同网络环境与设备数量灵活组合 5 种接入方式，全部可在看板 **「📱 手机」** 面板中可视化配置并生成对应离线二维码：
+
+| 接入通道 / 方案 | 适用场景 | 是否需要公网服务器 | 实时传输 | 配置入口 |
+| :--- | :--- | :---: | :--- | :--- |
+| **📶 局域网 Wi-Fi** | 手机与单台电脑在同一 Wi-Fi 下 | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 📱 手机 → 局域网 Wi-Fi 扫码 |
+| **🌐 Tailscale 组网** | 多台电脑/手机均安装 Tailscale（含主从汇总） | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 📱 手机 → Tailscale 扫码 |
+| **☁️ Alma Relay 远程中继** | 单台电脑在公司/家里内网，手机不装 Tailscale 远程收推送 | 免费 Cloudflare Workers | WSS (`/api/ws`, 45s 无唤醒 Ping) | 看板 → 📱 手机 → ☁️ 远程中继 |
+| **🖥️ 多机云端中心 Hub（推荐多地多机）** | **两台及以上电脑分布在不同地点、各自开关机**，一部手机同时监控并保留离线历史 | 自建 VPS / ECS / NAS（Docker） | HTTPS + SSE (`/api/stream`) | 看板 → 📱 手机 → 🖥️ 多机云端 |
+| **🍎 iPad / iPhone Bark** | iOS / iPadOS 锁屏通过苹果 APNs 秒收通知（无需开发者账号） | 免费 Bark 服务 | APNs 推送 | 看板 → 📱 手机 → 🍎 iPad Bark |
+
+---
+
+## 多机云端中心 Hub（Docker 部署 + 本机异步同步）
+
+如果你有多台电脑分布在不同地点（例如公司 Mac + 家里 Windows，彼此会各自合盖/关机），且希望通过**同一部手机**实时监控全部电脑并在电脑关机后仍可查阅历史，推荐使用 **Docker 云端中心 Hub + 本机异步 Upstream 转发**：
+
+```text
+公司电脑 (本机 Hub + 菜单栏) ──异步 HTTPS POST──┐
+                                                 ├──▶ 云端中心 Hub (ECS / NAS Docker) ◀── 手机 APK / Web / iPad
+家里电脑 (本机 Hub + 菜单栏) ──异步 HTTPS POST──┘
+```
+
+- **本机体验零损失**：每台电脑依然保留本机 Hub（菜单栏秒开、一键唤起本地窗口、断网完全不影响 AI 工具）；本机落库后自动以 `3000ms` 超时异步同步事件、已读与删除状态到中心 Hub。
+- **隔离与防环路**：本机执行「全部已读」时自动限定当前 `hostAlias`（绝不误清其他电脑未读）；转发请求携带 `X-TellMe-Upstream-Hop: 1` 彻底杜绝环路。
+
+### 1. 在云服务器（ECS / VPS / NAS）一键 Docker 部署
+
+```bash
+# 1) 复制环境变量模板并生成强随机 Token
+cp .env.example .env
+# 编辑 .env，将 TELLME_TOKEN 替换为 `openssl rand -hex 24` 生成的随机密钥
+# 若前置 Nginx / Caddy HTTPS 反代，建议将 TELLME_PUBLISH_BIND 设为 127.0.0.1
+
+# 2) 构建并后台启动（基于 node:22-alpine，零第三方 npm 依赖，数据持久化在 /data 卷）
+docker compose up -d --build
+
+# 3) 验证健康状态（未带 Token 访问 /api/sessions 将返回 401）
+curl -sf http://127.0.0.1:3789/api/health
+```
+
+若使用 Nginx 挂 HTTPS 域名反代，**务必为 `/api/stream` 关闭缓冲并延长超时**（避免 SSE 被缓冲或 60s 掐断）：
+
+```nginx
+location = /api/stream {
+    proxy_pass http://127.0.0.1:3789;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    chunked_transfer_encoding on;
+    proxy_read_timeout 3600s;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:3789;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+### 2. 在每台电脑的看板中可视化配置（无需手写配置文件）
+
+打开本机 TellMe 看板 → **「📱 手机」→「🖥️ 多机云端」**：
+1. 勾选 **「启用多机云端中心 Hub 异步同步」**；
+2. 填入 **本机显示名称**（用于手机端区分不同电脑，如 `公司-Mac`、`家里-Win`）；
+3. 填入 **云端中心 Hub 地址**（如 `https://tellme.example.com`）与云端 `.env` 中的 **`TELLME_TOKEN`**；
+4. 点击 **「🔍 测试连通」** 确认地址与鉴权通过后，点击 **「保存并启用」**；
+5. 下方会自动生成 **云端中心 Hub 专属手机对接二维码**（支持切换 **🤖 安卓 APK 扫码** 与 **🌐 Web / iPad 扫码**），直接拿手机扫码即可同时监控所有电脑（也可在「🤖 安卓 APK」/「🌐 Web / iPad」的 **「🖥️ 云端中心 Hub」** 通道扫码）。
+
+> 同样支持在 `~/.tellme/config.json` 中配置 `upstream: { enabled, url, token, timeoutMs }` 或使用环境变量 `TELLME_UPSTREAM_ENABLED` / `TELLME_UPSTREAM_URL` / `TELLME_UPSTREAM_TOKEN` / `TELLME_UPSTREAM_TIMEOUT_MS`。
+
+---
+
 ## macOS + Windows 通过 Tailscale 多机汇总
 
 将 Mac 设为统一 Hub，Windows 笔记本/台式机通过 Tailscale 内网 IP 或 MagicDNS 实时汇总到同一看板：
@@ -276,7 +362,7 @@ TellMe Hub (Mac/Win) ──出站 WSS /agent──▶ Alma Relay ◀──WSS /c
 启动 Hub 后，直接访问 `http://127.0.0.1:3789/`：
 
 - **4 种响应式布局**：宽屏副屏多列网格（`>= 960px`）、桌面窄边栏单列、手机竖屏触控大按钮，以及菜单栏超紧凑模式（`/?mode=menubar`）。
-- **离线双二维码切换**：点击顶栏「扫码」按钮，可一键切换 **📶 局域网 Wi-Fi** 与 **🌐 Tailscale (`100.x` / MagicDNS)** 离线 SVG 二维码；若启用了 `token`，二维码 URL 会自动携带 `?token=...` 方便手机一键免输入登录。
+- **4 通道离线二维码切换**：点击顶栏「扫码」或「📱 手机」面板，可一键切换 **📶 局域网 Wi-Fi**、**🌐 Tailscale (`100.x` / MagicDNS)**、**☁️ 远程中继** 与 **🖥️ 云端中心 Hub** 离线 SVG 二维码；若启用了 `token`，二维码会自动携带免密凭证（APK 模式下自动封装为 `tellme://pair?url=...&token=...` 一键配对）。
 - **提示音与震动**：内置 Web Audio API 合成双音调完成/待审批提示音（无需外部音频文件），移动端支持 `navigator.vibrate`。
 - **HTTP 与 HTTPS 安全上下文说明**：
   - 通过局域网 HTTP（`http://192.168.x.x:3789`）或 Tailscale HTTP（`http://100.x.y.z:3789`）打开时，现代浏览器会限制非安全上下文下的 `Service Worker` 与 `Screen Wake Lock`（屏幕常亮）；前端已做完整能力检测，**不会报错**，实时 SSE 推送、状态渲染与提示音功能均可正常使用。
