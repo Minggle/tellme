@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { getDbPath, loadConfig } from './config.mjs';
+import { getConfigPath, getDbPath, loadConfig, saveConfig } from './config.mjs';
 import { dispatchRemoteNotification } from './notifier-hook.mjs';
 import { focusToolWindow, getNetworkInfo, sendNativeNotification } from './platform.mjs';
 import {
@@ -192,6 +193,7 @@ export function createTellMeServer(options = {}) {
   }
 
   const config = loadConfig(configOverrides);
+  const resolvedConfigPath = getConfigPath(configOverrides.configPath, configOverrides.dataDir);
   if (options.port === 0 || options.listenPort === 0) {
     config.listenPort = 0;
   }
@@ -639,8 +641,21 @@ export function createTellMeServer(options = {}) {
           return;
         }
 
-        const defaults = { host: getEffectiveHostAlias(), hostOs: config.os };
-        const normalizedList = rawEvents.map((item) => normalizeEvent(item, defaults));
+        const effectiveHost = getEffectiveHostAlias();
+        const defaultOsHostname = os.hostname();
+        const isLocalOrigin = isLoopbackRequest(req) && !isUpstreamForwardedRequest(req);
+        const defaults = { host: effectiveHost, hostOs: config.os };
+        const normalizedList = rawEvents.map((item) => {
+          const patched =
+            isLocalOrigin &&
+            item &&
+            typeof item === 'object' &&
+            effectiveHost &&
+            (!item.host || item.host === defaultOsHostname || item.host === config.hostAlias)
+              ? { ...item, host: effectiveHost }
+              : item;
+          return normalizeEvent(patched, defaults);
+        });
         const results = normalizedList.map((ev) => store.ingestEvent(ev, defaults));
 
         const fromUpstream = isUpstreamForwardedRequest(req);
@@ -942,6 +957,11 @@ export function createTellMeServer(options = {}) {
           const cleanAlias = body.hostAlias.trim().slice(0, 64);
           store.setState('host_alias', cleanAlias);
           upstreamForwarder.setHostAlias(cleanAlias);
+          try {
+            saveConfig({ hostAlias: cleanAlias }, resolvedConfigPath);
+          } catch {
+            // Non-fatal if config file is read-only
+          }
         }
         const nextUpstream = { enabled, url, token, timeoutMs };
         store.setState('upstream_config', nextUpstream);

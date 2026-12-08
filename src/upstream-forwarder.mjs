@@ -142,7 +142,7 @@ export function createUpstreamForwarder(options = {}) {
     const s = result.session;
     const payload = {
       tool: s.tool,
-      host: s.host || hostAlias,
+      host: hostAlias || s.host || 'local',
       hostOs: s.hostOs || 'unknown',
       sessionId: s.rawSessionId,
       event: s.lastEventType || s.status,
