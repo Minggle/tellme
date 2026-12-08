@@ -1469,7 +1469,7 @@ function renderPairPanelContent() {
   if (els.pairApkDownload) {
     els.pairApkDownload.classList.toggle('hidden', !isApk);
     if (isApk && els.pairApkDlQr && !els.pairApkDlQr.dataset.rendered) {
-      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.6.apk';
+      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.7.apk';
       try {
         els.pairApkDlQr.innerHTML = generateQrSvg(apkDownloadUrl, {
           ariaLabel: `扫码下载 TellMe 安卓 APK ${apkDownloadUrl}`,

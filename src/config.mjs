@@ -51,6 +51,7 @@ export function getDefaultConfig() {
     os: process.platform,
     muted: false,
     nativeNotifications: true,
+    remoteStaleRunningMs: 30 * 60 * 1000,
     watchers: {
       codexSqlite: true,
       codexSqlitePath: path.join(os.homedir(), '.codex', 'state_5.sqlite'),
@@ -168,6 +169,13 @@ function readEnvOverrides(env = process.env) {
 
   const nativeNotify = parseBoolEnv(env.TELLME_NATIVE_NOTIFY);
   if (nativeNotify !== undefined) overrides.nativeNotifications = nativeNotify;
+
+  if (env.TELLME_REMOTE_STALE_RUNNING_MS !== undefined) {
+    const parsedStaleMs = Number(env.TELLME_REMOTE_STALE_RUNNING_MS);
+    if (Number.isFinite(parsedStaleMs) && parsedStaleMs >= 60_000) {
+      overrides.remoteStaleRunningMs = Math.round(parsedStaleMs);
+    }
+  }
 
   if (env.TELLME_CODEX_DB) watchers.codexSqlitePath = env.TELLME_CODEX_DB;
   if (env.TELLME_USERNOTED_DB) watchers.macosNotifyDbPath = env.TELLME_USERNOTED_DB;

@@ -1438,7 +1438,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         {
             return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
-        return "0.0.6";
+        return "0.0.7";
     }
 
     private static string GetAppBuildTimeString()

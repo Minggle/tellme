@@ -430,6 +430,23 @@ export function createTellMeServer(options = {}) {
             ...buildSnapshot(),
           });
         }
+      } else if (reason === 'stale_reconcile' && Array.isArray(payload?.sessions)) {
+        const localHost = getEffectiveHostAlias();
+        let changed = false;
+        for (const s of payload.sessions) {
+          if (!s || typeof s !== 'object') continue;
+          if (s.host && s.host !== localHost) {
+            if (applyRemoteSession(s, { silent: true })) {
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          broadcast('state_change', {
+            reason: 'upstream_stale_reconcile',
+            ...buildSnapshot(),
+          });
+        }
       }
     },
   });
@@ -1577,6 +1594,17 @@ export function createTellMeServer(options = {}) {
     return 0;
   }
 
+  const remoteStaleRunningMs =
+    Number.isFinite(Number(options.remoteStaleRunningMs)) && Number(options.remoteStaleRunningMs) > 0
+      ? Number(options.remoteStaleRunningMs)
+      : Number.isFinite(Number(config.remoteStaleRunningMs)) && Number(config.remoteStaleRunningMs) > 0
+        ? Number(config.remoteStaleRunningMs)
+        : 30 * 60 * 1000;
+  const runningKeepaliveMs =
+    Number.isFinite(Number(options.runningKeepaliveMs)) && Number(options.runningKeepaliveMs) > 0
+      ? Number(options.runningKeepaliveMs)
+      : 5 * 60 * 1000;
+
   function reconcileStaleRunningSessions() {
     try {
       const sessions = store.listSessions({ view: 'flat' });
@@ -1584,7 +1612,37 @@ export function createTellMeServer(options = {}) {
       let changed = 0;
       const localHost = getEffectiveHostAlias();
       for (const s of sessions) {
-        if (s.host !== localHost) continue;
+        if (s.host !== localHost) {
+          // Reconcile orphaned remote running sessions (e.g. source host powered off or remote herdr host unreachable).
+          // Use updatedAt + 1 so an older upstream snapshot cannot resurrect it, while any genuine fresher update from
+          // an online host still wins; never forward remote-host stale_reconcile back upstream.
+          if (s.status === 'running') {
+            const updatedAt = Number(s.updatedAt) || 0;
+            const idleSinceUpdate = now - updatedAt;
+            if (idleSinceUpdate > remoteStaleRunningMs) {
+              const res = store.ingestEvent(
+                {
+                  tool: s.tool,
+                  host: s.host,
+                  hostOs: s.hostOs,
+                  sessionId: s.rawSessionId,
+                  event: 'stale_reconcile',
+                  status: 'idle',
+                  title: s.title,
+                  summary: s.summary,
+                  cwd: s.cwd,
+                  transcriptPath: s.transcriptPath,
+                  timestamp: updatedAt > 0 ? updatedAt + 1 : now,
+                },
+                { host: s.host, hostOs: s.hostOs },
+              );
+              if (res?.changed) {
+                changed += 1;
+              }
+            }
+          }
+          continue;
+        }
 
         // Auto-mark unread completed/error Antigravity sessions as read once viewed in the tool
         if (
@@ -1717,6 +1775,25 @@ export function createTellMeServer(options = {}) {
               );
               if (res) upstreamForwarder.forwardSessionResult(res);
               changed += 1;
+            } else if (idleSinceUpdate >= runningKeepaliveMs) {
+              // Refresh updatedAt and forward a lightweight keepalive so the cloud hub knows this long-running task is still alive
+              const res = store.ingestEvent(
+                {
+                  tool: s.tool,
+                  host: s.host,
+                  hostOs: s.hostOs,
+                  sessionId: s.rawSessionId,
+                  event: 'running_heartbeat',
+                  status: 'running',
+                  title: s.title,
+                  summary: s.summary,
+                  cwd: s.cwd,
+                  transcriptPath: s.transcriptPath,
+                  timestamp: now,
+                },
+                { host: s.host, hostOs: s.hostOs },
+              );
+              if (res) upstreamForwarder.forwardSessionResult(res);
             }
             continue;
           }

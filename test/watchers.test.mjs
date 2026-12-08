@@ -711,6 +711,71 @@ describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc
     assert.equal(watcher.getStatus().status, 'missing');
     store.close();
   });
+
+  it('emits periodic running keepalive heartbeats for long-running herdr panes without resetting startedAt', async () => {
+    const store = createStore(':memory:');
+    const events = [];
+    const mockExec = async (_bin, args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') return { stdout: JSON.stringify({ result: { agents: [] } }) };
+      if (cmd === 'machine list --json') {
+        return {
+          stdout: JSON.stringify([{ id: 'm-srv', label: 'test-server', os: 'linux', enabled: true }]),
+        };
+      }
+      if (cmd === '--machine m-srv agent list') {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                {
+                  pane_id: 'w1:p1',
+                  kind: 'kimi-code',
+                  name: 'long-task',
+                  cwd: '/srv/app',
+                  state: 'working',
+                  state_change_seq: 1,
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { stdout: '{}' };
+    };
+
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: 'herdr',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      runningKeepaliveMs: 40,
+      execFileAsync: mockExec,
+      onEvent: (res) => events.push(res),
+    });
+
+    const r1 = await watcher.pollOnce();
+    assert.equal(r1.ingested, 1);
+    const s1 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s1.status, 'running');
+    assert.equal(s1.lastEventType, 'herdr_working');
+
+    // Immediate second poll should be skipped (before keepalive interval)
+    const r2 = await watcher.pollOnce();
+    assert.equal(r2.ingested, 0);
+
+    // After runningKeepaliveMs, watcher emits herdr_heartbeat preserving startedAt while refreshing updatedAt
+    await new Promise((r) => setTimeout(r, 60));
+    const r3 = await watcher.pollOnce();
+    assert.equal(r3.ingested, 1);
+    const s3 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s3.status, 'running');
+    assert.equal(s3.lastEventType, 'herdr_heartbeat');
+    assert.equal(s3.startedAt, s1.startedAt);
+    assert.ok(s3.updatedAt > s1.updatedAt);
+
+    store.close();
+  });
 });
 
 describe('notifier-hook: remote notifier placeholders and custom registration', () => {

@@ -147,6 +147,7 @@ export function createHerdrWatcher(options = {}) {
     herdrBin = resolveHerdrBinary(options.herdrBin || config?.watchers?.herdrBin),
     pollMs = Number(options.pollMs || config?.watchers?.herdrPollMs) || 4000,
     timeoutMs = Number(options.timeoutMs) || 6000,
+    runningKeepaliveMs = Number(options.runningKeepaliveMs) || 5 * 60 * 1000,
     localHost = options.host || config?.hostAlias || os.hostname(),
     localHostOs = options.hostOs || config?.os || process.platform,
     includeLocalHooked = Boolean(options.includeLocalHooked),
@@ -257,6 +258,11 @@ export function createHerdrWatcher(options = {}) {
         summary = panePrompt || fallbackSummary;
       }
 
+      const needsKeepalive =
+        unchanged &&
+        mappedState.status === 'running' &&
+        now - (Number(prev?.lastReportedAt) || 0) >= runningKeepaliveMs;
+
       nextTracked.set(rawSessionId, {
         host: hostName,
         hostOs: hostOsName,
@@ -268,10 +274,11 @@ export function createHerdrWatcher(options = {}) {
         status: mappedState.status,
         stateSeq,
         summary,
+        lastReportedAt: !unchanged || needsKeepalive ? now : prev?.lastReportedAt || now,
       });
 
-      // Avoid emitting duplicate idle/running events if nothing changed
-      if (unchanged) {
+      // Avoid emitting duplicate idle/running events if nothing changed (except periodic keepalive while running)
+      if (unchanged && !needsKeepalive) {
         continue;
       }
 
@@ -281,7 +288,7 @@ export function createHerdrWatcher(options = {}) {
           host: hostName,
           hostOs: hostOsName,
           sessionId: rawSessionId,
-          event: mappedState.event,
+          event: needsKeepalive ? 'herdr_heartbeat' : mappedState.event,
           status: mappedState.status,
           title,
           summary,

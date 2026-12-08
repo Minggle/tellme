@@ -1434,7 +1434,7 @@ private final class AboutWindowController: NSObject {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.0.6"
+        return "0.0.7"
     }
 
     private var buildTimeString: String {

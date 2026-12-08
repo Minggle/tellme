@@ -933,4 +933,117 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(updated.status, 'waiting_input');
     assert.equal(updated.summary, '等待确认：选择部署环境？');
   });
+
+  it('reconciles orphaned remote host running sessions after remoteStaleRunningMs without forwarding upstream', async () => {
+    const dataDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const forwarded = [];
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+      remoteStaleRunningMs: 30 * 60 * 1000,
+      config: {
+        upstream: {
+          enabled: true,
+          url: 'https://cloud.example.com',
+          token: 'cloud-tok',
+          pullEnabled: false,
+        },
+      },
+      upstreamFetchImpl: async (url, init) => {
+        forwarded.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    const staleTs = now - 2 * 60 * 60 * 1000; // 2 hours ago (powered-off PC)
+    const freshTs = now - 5 * 60 * 1000; // 5 minutes ago (still alive)
+
+    const winRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      sessionId: 'win-dead-conv',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【SecDevOps】Table Sorting',
+      timestamp: staleTs,
+    });
+    const linuxRes = hub.store.ingestEvent({
+      tool: 'kimi_code',
+      host: 'test-server',
+      hostOs: 'linux',
+      sessionId: 'herdr:m-test:wJ:p1',
+      event: 'herdr_working',
+      status: 'running',
+      title: '【sec_dev_ops】complex-kimi',
+      timestamp: staleTs,
+    });
+    const aliveRes = hub.store.ingestEvent({
+      tool: 'claude',
+      host: 'Build-Box',
+      hostOs: 'linux',
+      sessionId: 'alive-remote-session',
+      event: 'PreToolUse',
+      status: 'running',
+      title: 'Active Build',
+      timestamp: freshTs,
+    });
+
+    hub.reconcileStaleRunningSessions();
+
+    const winAfter = hub.store.getSession(winRes.session.id);
+    const linuxAfter = hub.store.getSession(linuxRes.session.id);
+    const aliveAfter = hub.store.getSession(aliveRes.session.id);
+
+    assert.equal(winAfter.status, 'idle');
+    assert.equal(winAfter.lastEventType, 'stale_reconcile');
+    assert.equal(winAfter.updatedAt, staleTs + 1);
+
+    assert.equal(linuxAfter.status, 'idle');
+    assert.equal(linuxAfter.lastEventType, 'stale_reconcile');
+    assert.equal(linuxAfter.updatedAt, staleTs + 1);
+
+    // Recent remote session must remain running
+    assert.equal(aliveAfter.status, 'running');
+
+    // Remote-host stale_reconcile must NOT be forwarded upstream
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(forwarded.length, 0);
+
+    // An older snapshot (staleTs) must NOT resurrect the reconciled session
+    const oldReplay = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      sessionId: 'win-dead-conv',
+      event: 'PreInvocation',
+      status: 'running',
+      timestamp: staleTs,
+    });
+    assert.equal(oldReplay.staleIgnored, true);
+    assert.equal(hub.store.getSession(winRes.session.id).status, 'idle');
+
+    // A genuinely fresher event (> staleTs + 1) must still restore running
+    const freshUpdate = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      sessionId: 'win-dead-conv',
+      event: 'PreInvocation',
+      status: 'running',
+      timestamp: freshTs,
+    });
+    assert.equal(freshUpdate.staleIgnored, undefined);
+    assert.equal(hub.store.getSession(winRes.session.id).status, 'running');
+  });
 });

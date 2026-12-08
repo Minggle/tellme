@@ -655,3 +655,82 @@ test('local herdr watcher forwards remote SSH machine sessions to cloud hub with
     fs.rmSync(localDir, { recursive: true, force: true });
   }
 });
+
+test('cloud hub stale_reconcile propagates to downstream hubs pulling via SSE', async () => {
+  const cloudDir = makeTempDir('tellme-cloud-stale-');
+  const macDir = makeTempDir('tellme-mac-stale-');
+  const sharedToken = 'stale-sync-token';
+
+  const cloudHub = createTellMeServer({
+    dataDir: cloudDir,
+    host: '127.0.0.1',
+    port: 0,
+    hostAlias: 'Cloud-Hub',
+    token: sharedToken,
+    allowLoopbackWithoutToken: false,
+    startWatchers: false,
+    nativeNotifications: false,
+    remoteStaleRunningMs: 30 * 60 * 1000,
+  });
+
+  const { url: cloudUrl } = await cloudHub.start();
+
+  // Seed an orphaned running session from a powered-off Windows machine on Cloud Hub
+  const staleTs = Date.now() - 2 * 60 * 60 * 1000;
+  const seeded = cloudHub.store.ingestEvent({
+    tool: 'antigravity',
+    host: 'Minggle-Work',
+    hostOs: 'win32',
+    sessionId: 'orphaned-win-1',
+    event: 'PreInvocation',
+    status: 'running',
+    title: '【SecDevOps】Table Sorting',
+    timestamp: staleTs,
+  });
+
+  const macHub = createTellMeServer({
+    dataDir: macDir,
+    host: '127.0.0.1',
+    port: 0,
+    hostAlias: 'Mac-Mini',
+    startWatchers: false,
+    nativeNotifications: false,
+    remoteStaleRunningMs: 24 * 60 * 60 * 1000, // Keep Mac's own timeout huge so only Cloud SSE drives it
+    config: {
+      upstream: {
+        enabled: true,
+        url: cloudUrl,
+        token: sharedToken,
+        pullEnabled: true,
+      },
+    },
+  });
+
+  await macHub.start();
+
+  try {
+    // Wait until Mac Hub pulls the initial running session from Cloud Hub
+    const initialOnMac = await waitFor(() => {
+      const s = macHub.store.getSession(seeded.session.id);
+      return s && s.status === 'running' ? s : null;
+    }, 4000);
+    assert.equal(initialOnMac.status, 'running');
+
+    // Trigger stale reconciliation on Cloud Hub
+    cloudHub.reconcileStaleRunningSessions();
+    assert.equal(cloudHub.store.getSession(seeded.session.id).status, 'idle');
+
+    // Mac Hub should receive the stale_reconcile SSE broadcast and flip to idle in real time
+    const updatedOnMac = await waitFor(() => {
+      const s = macHub.store.getSession(seeded.session.id);
+      return s && s.status === 'idle' ? s : null;
+    }, 4000);
+    assert.equal(updatedOnMac.status, 'idle');
+    assert.equal(updatedOnMac.lastEventType, 'stale_reconcile');
+  } finally {
+    await macHub.stop();
+    await cloudHub.stop();
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+    fs.rmSync(macDir, { recursive: true, force: true });
+  }
+});
