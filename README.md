@@ -17,8 +17,8 @@
 | :--- | :--- | :--- |
 | **macOS** (13+) | `TellMe-macOS.dmg` | 打开 DMG 将 `TellMe.app` 拖入「应用程序」并双击启动（内置 Hub、菜单栏小组件与工具适配器） |
 | **Windows** (10/11) | `TellMe-Setup.exe` | 运行安装向导一键完成安装（内置 Hub、系统托盘、工具适配器与开机自启）；若仅连远程 Hub 可直接用免安装 `TellMe.exe` |
-| **Android** | `TellMe-Android.apk` | 安装后打开桌面端看板 **「📱 手机」**，扫码一键配对并后台保活接收推送 |
-| **iPhone / iPad** | 无需安装包 | 扫码用 Safari 打开 Web/PWA 看板，或在桌面端 **「📱 手机 → 🍎 iPad Bark」** 填入 Bark Device Key 接收锁屏推送 |
+| **Android** | `TellMe-Android.apk` | 安装后打开桌面端看板 **「手机」**，扫码一键配对并后台保活接收推送 |
+| **iPhone / iPad** | 无需安装包 | 扫码用 Safari 打开 Web/PWA 看板，或在桌面端 **「手机 → iPad Bark」** 填入 Bark Device Key 接收锁屏推送 |
 
 ### macOS 首次启动说明
 - 菜单栏出现 TellMe 状态圆点即启动成功：悬停 `0.2s` 弹出紧凑看板，左键钉住弹窗，右键可打开完整 Web 看板、设置开机自启、静音或退出。
@@ -54,15 +54,15 @@
 
 TellMe 将不同 AI 工具的生命周期归一化为统一 **5 级优先级状态**，同时支持「**按工具分组（默认）**」与「**全局优先级列表**」视图及主机筛选：
 
-| 优先级 | 状态标识 | 视觉圆点 | 颜色 | 含义与触发行为 |
-| :---: | :--- | :---: | :--- | :--- |
-| **P1** | `waiting_input` | 🟡 | `#F59E0B` | **等待审批 / 确认**：需要人工干预（如工具权限审批、提问阻塞），置顶提醒 |
-| **P2** | `completed` + `unread` | 🟢 | `#10B981` | **已完成 · 未读**：任务/回合结束且尚未查看，触发系统通知与提示音 |
-| **P3** | `error` + `unread` | 🔴 | `#EF4444` | **异常 · 未读**：工具执行出错或中断，尚未查看 |
-| **P4** | `running` | 🔵 | `#3B82F6` | **进行中**：AI 正在思考、执行工具或生成输出（实时显示已耗时） |
-| **P5** | `completed`/`error` + `read` 或 `idle` | ⚪ | `#64748B` | **已读 / 空闲**：已点击确认或尚未开始新任务的会话 |
+| 优先级 | 状态标识 | 状态颜色 | 含义与触发行为 |
+| :---: | :--- | :--- | :--- |
+| **P1** | `waiting_input` | 琥珀黄 (`#F59E0B`) | **等待审批 / 确认**：需要人工干预（如工具权限审批、提问阻塞），置顶提醒 |
+| **P2** | `completed` + `unread` | 翠绿 (`#10B981`) | **已完成 · 未读**：任务/回合结束且尚未查看，触发系统通知与提示音 |
+| **P3** | `error` + `unread` | 红色 (`#EF4444`) | **异常 · 未读**：工具执行出错或中断，尚未查看 |
+| **P4** | `running` | 蓝色 (`#3B82F6`) | **进行中**：AI 正在思考、执行工具或生成输出（实时显示已耗时） |
+| **P5** | `completed`/`error` + `read` 或 `idle` | 灰色 (`#64748B`) | **已读 / 空闲**：已点击确认或尚未开始新任务的会话 |
 
-- 点击单条会话可**标为已读**（保留最近活跃时间顺序，状态色回落为 ⚪），在桌面端同时支持一键**唤起对应工具窗口**（`/api/sessions/:id/focus`）。
+- 点击单条会话可**标为已读**（保留最近活跃时间顺序，状态色回落为灰色），在桌面端同时支持一键**唤起对应工具窗口**（`/api/sessions/:id/focus`）。
 - 同一组内按 `优先级 -> 最近活跃时间倒序 -> id` 排列；分组视图中按组内最高优先级（`minPriority`）与最新活跃时间排序。
 
 ---
@@ -82,15 +82,15 @@ TellMe 将不同 AI 工具的生命周期归一化为统一 **5 级优先级状�
 
 ## 多端与多机接入方案总览
 
-TellMe 原生支持按不同网络环境与设备数量灵活组合 5 种接入方式，全部可在看板 **「📱 手机」** 面板中可视化配置并生成对应离线二维码：
+TellMe 原生支持按不同网络环境与设备数量灵活组合 5 种接入方式，全部可在看板 **「手机」** 面板中可视化配置并生成对应离线二维码：
 
 | 接入通道 / 方案 | 适用场景 | 是否需要公网服务器 | 实时传输 | 配置入口 |
 | :--- | :--- | :---: | :--- | :--- |
-| **📶 局域网 Wi-Fi** | 手机与单台电脑在同一 Wi-Fi 下 | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 📱 手机 → 局域网 Wi-Fi 扫码 |
-| **🌐 Tailscale 组网** | 多台电脑/手机均安装 Tailscale（含主从汇总） | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 📱 手机 → Tailscale 扫码 |
-| **☁️ Alma Relay 远程中继** | 单台电脑在公司/家里内网，手机不装 Tailscale 远程收推送 | 免费 Cloudflare Workers | WSS (`/api/ws`, 45s 无唤醒 Ping) | 看板 → 📱 手机 → ☁️ 远程中继 |
-| **🖥️ 多机云端中心 Hub（推荐多地多机）** | **两台及以上电脑分布在不同地点、各自开关机**，一部手机同时监控并保留离线历史 | 自建 VPS / ECS / NAS（Docker） | HTTPS + SSE (`/api/stream`) | 看板 → 📱 手机 → 🖥️ 多机云端 |
-| **🍎 iPad / iPhone Bark** | iOS / iPadOS 锁屏通过苹果 APNs 秒收通知（无需开发者账号） | 免费 Bark 服务 | APNs 推送 | 看板 → 📱 手机 → 🍎 iPad Bark |
+| **局域网 Wi-Fi** | 手机与单台电脑在同一 Wi-Fi 下 | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 手机 → 局域网 Wi-Fi 扫码 |
+| **Tailscale 组网** | 多台电脑/手机均安装 Tailscale（含主从汇总） | 不需要 | HTTP + SSE (`/api/stream`) | 看板 → 手机 → Tailscale 扫码 |
+| **Alma Relay 远程中继** | 单台电脑在公司/家里内网，手机不装 Tailscale 远程收推送 | 免费 Cloudflare Workers | WSS (`/api/ws`, 45s 无唤醒 Ping) | 看板 → 手机 → 远程中继 |
+| **多机云端中心 Hub（推荐多地多机）** | **两台及以上电脑分布在不同地点、各自开关机**，一部手机同时监控并保留离线历史 | 自建 VPS / ECS / NAS（Docker） | HTTPS + SSE (`/api/stream`) | 看板 → 手机 → 多机云端 |
+| **iPad / iPhone Bark** | iOS / iPadOS 锁屏通过苹果 APNs 秒收通知（无需开发者账号） | 免费 Bark 服务 | APNs 推送 | 看板 → 手机 → iPad Bark |
 
 ---
 
@@ -149,12 +149,12 @@ location / {
 
 ### 2. 在每台电脑的看板中可视化配置（无需手写配置文件）
 
-打开本机 TellMe 看板 → **「📱 手机」→「🖥️ 多机云端」**：
+打开本机 TellMe 看板 → **「手机」→「多机云端」**：
 1. 勾选 **「启用多机云端中心 Hub 异步同步」**；
 2. 填入 **本机显示名称**（用于手机端区分不同电脑，如 `公司-Mac`、`家里-Win`）；
 3. 填入 **云端中心 Hub 地址**（如 `https://tellme.example.com`）与云端 `.env` 中的 **`TELLME_TOKEN`**；
-4. 点击 **「🔍 测试连通」** 确认地址与鉴权通过后，点击 **「保存并启用」**；
-5. 下方会自动生成 **云端中心 Hub 专属手机对接二维码**（支持切换 **🤖 安卓 APK 扫码** 与 **🌐 Web / iPad 扫码**），直接拿手机扫码即可同时监控所有电脑（也可在「🤖 安卓 APK」/「🌐 Web / iPad」的 **「🖥️ 云端中心 Hub」** 通道扫码）。
+4. 点击 **「测试连通」** 确认地址与鉴权通过后，点击 **「保存并启用」**；
+5. 下方会自动生成 **云端中心 Hub 专属手机对接二维码**（支持切换 **安卓 APK 扫码** 与 **Web / iPad 扫码**），直接拿手机扫码即可同时监控所有电脑（也可在「安卓 APK」/「Web / iPad」的 **「云端中心 Hub」** 通道扫码）。
 
 > 同样支持在 `~/.tellme/config.json` 中配置 `upstream: { enabled, url, token, timeoutMs }` 或使用环境变量 `TELLME_UPSTREAM_ENABLED` / `TELLME_UPSTREAM_URL` / `TELLME_UPSTREAM_TOKEN` / `TELLME_UPSTREAM_TIMEOUT_MS`。
 
@@ -212,11 +212,11 @@ TellMe Hub (Mac/Win) ──出站 WSS /agent──▶ Alma Relay ◀──WSS /c
 
 ### 1. 在看板中一键配置（推荐）
 
-打开 TellMe 看板 → **「📱 手机」→「☁️ 远程中继」**：
+打开 TellMe 看板 → **「手机」→「远程中继」**：
 1. 勾选 **「启用 Alma Relay 远程中继隧道」**；
 2. 填入你的中继地址（例如 `https://alma-relay.example.com`）；
 3. 若中继启用了 `RELAY_REGISTRATION_KEY`，将其填入密钥框；
-4. 连接码留空点击 **「保存并连接」**，Hub 会自动生成 256 位随机连接码并建立连接，状态变为 **🟢 已连接** 后，切回 **「🤖 安卓 APK」** 或 **「🌐 Web / iPad」** 下的 **「☁️ 远程中继」** 通道扫码即可配对。
+4. 连接码留空点击 **「保存并连接」**，Hub 会自动生成 256 位随机连接码并建立连接，状态变为 **已连接** 后，切回 **「安卓 APK」** 或 **「Web / iPad」** 下的 **「远程中继」** 通道扫码即可配对。
 
 ### 2. 也支持配置文件或环境变量
 
@@ -242,7 +242,7 @@ TellMe Hub (Mac/Win) ──出站 WSS /agent──▶ Alma Relay ◀──WSS /c
 启动 Hub 后，直接访问 `http://127.0.0.1:3789/`：
 
 - **4 种响应式布局**：宽屏副屏多列网格（`>= 960px`）、桌面窄边栏单列、手机竖屏触控大按钮，以及菜单栏超紧凑模式（`/?mode=menubar`）。
-- **4 通道离线二维码切换**：点击顶栏「扫码」或「📱 手机」面板，可一键切换 **📶 局域网 Wi-Fi**、**🌐 Tailscale (`100.x` / MagicDNS)**、**☁️ 远程中继** 与 **🖥️ 云端中心 Hub** 离线 SVG 二维码；若启用了 `token`，二维码会自动携带免密凭证（APK 模式下自动封装为 `tellme://pair?url=...&token=...` 一键配对）。
+- **4 通道离线二维码切换**：点击顶栏「扫码」或「手机」面板，可一键切换 **局域网 Wi-Fi**、**Tailscale (`100.x` / MagicDNS)**、**远程中继** 与 **云端中心 Hub** 离线 SVG 二维码；若启用了 `token`，二维码会自动携带免密凭证（APK 模式下自动封装为 `tellme://pair?url=...&token=...` 一键配对）。
 - **提示音与震动**：内置 Web Audio API 合成双音调完成/待审批提示音（无需外部音频文件），移动端支持 `navigator.vibrate`。
 - **HTTP 与 HTTPS 安全上下文说明**：
   - 通过局域网 HTTP（`http://192.168.x.x:3789`）或 Tailscale HTTP（`http://100.x.y.z:3789`）打开时，现代浏览器会限制非安全上下文下的 `Service Worker` 与 `Screen Wake Lock`（屏幕常亮）；前端已做完整能力检测，**不会报错**，实时 SSE 推送、状态渲染与提示音功能均可正常使用。
@@ -252,7 +252,7 @@ TellMe Hub (Mac/Win) ──出站 WSS /agent──▶ Alma Relay ◀──WSS /c
 
 ## 远程推送扩展口与移动端客户端
 
-- **远程推送钩子 (`src/notifier-hook.mjs`)**：内置 `ntfy`、`bark`、`webhook` 通道与 `registerNotifier(name, handler)` 扩展口。iPhone / iPad 可直接在看板 **「📱 手机」→「🍎 iPad Bark」** 填入 Bark Device Key，实现锁屏 APNs 秒达通知。
+- **远程推送钩子 (`src/notifier-hook.mjs`)**：内置 `ntfy`、`bark`、`webhook` 通道与 `registerNotifier(name, handler)` 扩展口。iPhone / iPad 可直接在看板 **「手机」→「iPad Bark」** 填入 Bark Device Key，实现锁屏 APNs 秒达通知。
 - **Android 原生客户端 (`android/`)**：支持局域网 / Tailscale（SSE）与 Alma Relay 公网中继（OkHttp WSS + 45s 边缘无唤醒 Ping）两种后台保活推送模式，支持扫码一键配对与自动开机恢复，详见 [android/README.md](./android/README.md)。
 
 ---
