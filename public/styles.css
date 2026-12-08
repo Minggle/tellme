@@ -946,9 +946,9 @@ input:focus-visible {
 }
 
 .qr-subtab.active {
-  background: rgba(59, 130, 246, 0.18);
+  background: rgba(59, 130, 246, 0.14);
   border-color: var(--state-running);
-  color: #DBEAFE;
+  color: #1D4ED8;
 }
 
 .qr-body {
