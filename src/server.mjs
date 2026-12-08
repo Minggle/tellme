@@ -1229,19 +1229,28 @@ export function createTellMeServer(options = {}) {
     return { stat, tail };
   }
 
-  function parseLastTranscriptEntry(tail) {
-    if (!tail) return null;
+  function parseTranscriptEntries(tail) {
+    if (!tail) return [];
+    const entries = [];
     const lines = tail.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]?.trim();
+    for (const rawLine of lines) {
+      const line = rawLine?.trim();
       if (!line || !line.startsWith('{')) continue;
       try {
-        return JSON.parse(line);
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') {
+          entries.push(parsed);
+        }
       } catch {
         // ignore truncated/malformed line
       }
     }
-    return null;
+    return entries;
+  }
+
+  function parseLastTranscriptEntry(tail) {
+    const entries = parseTranscriptEntries(tail);
+    return entries.length > 0 ? entries[entries.length - 1] : null;
   }
 
   function isCanceledTranscriptEntry(entry) {
@@ -1379,28 +1388,146 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  const INSTANT_APPROVAL_TOOLS = new Set(['ask_question', 'ask_custom_permission']);
+  const NON_APPROVAL_TOOLS = new Set(['update_focus', 'update_steps']);
+  const LIKELY_APPROVAL_TOOLS = new Set([
+    'ask_question',
+    'ask_custom_permission',
+    'call_mcp_tool',
+    'run_command',
+    'write_file',
+    'edit_file',
+    'read_file',
+  ]);
+
+  function unquoteTranscriptArg(val) {
+    if (val === undefined || val === null) return '';
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (typeof parsed === 'string') return parsed.trim();
+        } catch {
+          return trimmed.slice(1, -1).trim();
+        }
+      }
+      return trimmed;
+    }
+    return String(val).trim();
+  }
+
+  function formatToolApprovalDetail(tc) {
+    const toolName = String(tc?.name || 'tool').trim() || 'tool';
+    const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+    let detail = '';
+
+    if (toolName === 'call_mcp_tool' || (args.ServerName && args.ToolName)) {
+      const serverName = unquoteTranscriptArg(args.ServerName);
+      const mcpToolName = unquoteTranscriptArg(args.ToolName);
+      detail = [serverName, mcpToolName].filter(Boolean).join('/');
+    } else if (toolName === 'ask_custom_permission') {
+      detail = unquoteTranscriptArg(args.Grant);
+    } else if (toolName === 'ask_question') {
+      const rawQuestions = args.questions;
+      if (Array.isArray(rawQuestions) && rawQuestions[0]?.question) {
+        detail = unquoteTranscriptArg(rawQuestions[0].question);
+      } else if (typeof rawQuestions === 'string') {
+        try {
+          const parsed = JSON.parse(rawQuestions);
+          if (Array.isArray(parsed) && parsed[0]?.question) {
+            detail = String(parsed[0].question).trim();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      const rawSummary = args.toolSummary || args.CommandLine || args.Path || '';
+      detail = unquoteTranscriptArg(rawSummary);
+    }
+
+    detail = detail.replace(/\s+/g, ' ').trim();
+    if (detail.length > 64) detail = `${detail.slice(0, 63)}…`;
+    return {
+      toolName,
+      summary: detail ? `等待确认：${detail}` : `等待确认：${toolName}`,
+    };
+  }
+
+  function pickPendingToolCall(toolCalls, completedCount) {
+    if (!Array.isArray(toolCalls) || toolCalls.length === 0) return null;
+    if (toolCalls.length === 1) return toolCalls[0];
+
+    const remaining = toolCalls.slice(Math.min(completedCount, toolCalls.length - 1));
+    const searchPools = [remaining, toolCalls];
+
+    for (const pool of searchPools) {
+      const instant = pool.find((tc) => INSTANT_APPROVAL_TOOLS.has(String(tc?.name || '')));
+      if (instant) return instant;
+    }
+    for (const pool of searchPools) {
+      const likely = pool.find((tc) => LIKELY_APPROVAL_TOOLS.has(String(tc?.name || '')));
+      if (likely) return likely;
+    }
+    for (const pool of searchPools) {
+      const nonInternal = pool.find((tc) => !NON_APPROVAL_TOOLS.has(String(tc?.name || '')));
+      if (nonInternal) return nonInternal;
+    }
+    return remaining[0] || toolCalls[toolCalls.length - 1];
+  }
+
   function detectPendingToolApproval(filePath, now) {
     try {
-      const { stat, tail } = readTranscriptTail(filePath, 32768);
+      const { stat, tail } = readTranscriptTail(filePath, 262144);
       const quietMs = now - stat.mtimeMs;
-      if (quietMs < 15_000 || quietMs > 30 * 60 * 1000) return null;
-      const last = parseLastTranscriptEntry(tail);
+      if (quietMs < 3_000 || quietMs > 30 * 60 * 1000) return null;
+      const entries = parseTranscriptEntries(tail);
+      if (entries.length === 0) return null;
+
+      const last = entries[entries.length - 1];
       if (!last || isCanceledTranscriptEntry(last)) return null;
-      if (last?.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls) && last.tool_calls.length > 0) {
-        const tc = last.tool_calls[last.tool_calls.length - 1];
-        const toolName = String(tc?.name || 'tool');
-        let detail = '';
-        if (tc?.args && typeof tc.args === 'object') {
-          const rawSummary = tc.args.toolSummary || tc.args.CommandLine || tc.args.Path || '';
-          detail = String(rawSummary).replace(/^"|"$/g, '').replace(/\s+/g, ' ').trim();
-          if (detail.length > 64) detail = `${detail.slice(0, 63)}…`;
+      if (last.type === 'USER_INPUT' || isCompletedPlannerResponse(last)) return null;
+
+      // Scan backwards to the latest PLANNER_RESPONSE in the current turn.
+      // When multiple tool calls run in parallel (e.g. update_focus + call_mcp_tool, or two read_file calls),
+      // fast tools finish and append GENERIC entries while the gated tool stays blocked on the approval dialog.
+      let plannerIdx = -1;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        if (isCanceledTranscriptEntry(entry) || entry.type === 'USER_INPUT') {
+          return null;
         }
-        return {
-          toolName,
-          summary: detail ? `等待确认：${detail}` : `等待确认：${toolName}`,
-        };
+        if (entry.type === 'PLANNER_RESPONSE') {
+          plannerIdx = i;
+          break;
+        }
       }
-      return null;
+      if (plannerIdx < 0) return null;
+
+      const planner = entries[plannerIdx];
+      if (!Array.isArray(planner.tool_calls) || planner.tool_calls.length === 0) {
+        return null;
+      }
+
+      let completedToolResults = 0;
+      for (let i = plannerIdx + 1; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (entry.type === 'SYSTEM_MESSAGE') continue;
+        completedToolResults += 1;
+      }
+
+      if (completedToolResults >= planner.tool_calls.length) {
+        return null;
+      }
+
+      const tc = pickPendingToolCall(planner.tool_calls, completedToolResults);
+      if (!tc) return null;
+
+      const minQuietMs = INSTANT_APPROVAL_TOOLS.has(String(tc.name || '')) ? 3_000 : 15_000;
+      if (quietMs < minQuietMs) return null;
+
+      return formatToolApprovalDetail(tc);
     } catch {
       return null;
     }
@@ -1477,7 +1604,7 @@ export function createTellMeServer(options = {}) {
           continue;
         }
 
-        if (s.status !== 'running' && s.status !== 'idle') continue;
+        if (s.status !== 'running' && s.status !== 'idle' && s.status !== 'waiting_input') continue;
         const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
 
         if (s.transcriptPath && typeof s.transcriptPath === 'string') {
@@ -1488,7 +1615,7 @@ export function createTellMeServer(options = {}) {
           if (fs.existsSync(targetPath)) {
             // 0) Immediately reconcile manually canceled Antigravity/agy sessions (no Stop hook fires on cancel)
             if (
-              s.status === 'running' &&
+              (s.status === 'running' || s.status === 'waiting_input') &&
               (s.tool === 'antigravity' || s.tool === 'agy') &&
               detectTranscriptCanceled(targetPath, s, now)
             ) {
@@ -1514,7 +1641,10 @@ export function createTellMeServer(options = {}) {
             }
 
             // 1) Detect pending Antigravity tool permission / ask_question approval
-            if (s.tool === 'antigravity' || s.tool === 'agy') {
+            if (
+              (s.status === 'running' || s.status === 'idle') &&
+              (s.tool === 'antigravity' || s.tool === 'agy')
+            ) {
               const pendingApproval = detectPendingToolApproval(targetPath, now);
               if (pendingApproval) {
                 const res = store.ingestEvent(

@@ -737,4 +737,200 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       'Auto-read update must be forwarded to upstream cloud hub',
     );
   });
+
+  it('detects pending approval during parallel tool calls even after earlier sibling tools write GENERIC entries (and prevents 90s idle stale_reconcile)', async () => {
+    const dataDir = makeTempDir();
+    const transcriptPath = path.join(dataDir, 'transcript.jsonl');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    // Simulate: PLANNER_RESPONSE calls 2 tools (read_file hooks.md + read_file hooks.json),
+    // first finishes and writes GENERIC, second blocks on permission dialog for 120s (> 90s stale threshold).
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 14,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'read_file', args: { Path: '"/path/to/hooks.md"' } },
+            { name: 'read_file', args: { Path: '"/Users/minggle/.gemini/config/hooks.json"' } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 15,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Showing lines 1-442 of 442\n# Lifecycle Hooks',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const pastSec = (now - 120_000) / 1000;
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-parallel-read-approval',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Parallel Approval',
+      transcriptPath,
+      timestamp: now - 125_000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    const updated = hub.store.getSession(resIngest.session.id);
+    assert.equal(updated.status, 'waiting_input');
+    assert.equal(updated.lastEventType, 'antigravity_approval_detected');
+    assert.equal(updated.summary, '等待确认：/Users/minggle/.gemini/config/hooks.json');
+  });
+
+  it('detects MCP tool approval (memory/create_entities) after sibling update_focus finishes and ignores when all tools finish', async () => {
+    const dataDir = makeTempDir();
+    const transcriptPath = path.join(dataDir, 'transcript.jsonl');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    const plannerLine = JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [
+        { name: 'update_focus', args: { focus: '"Saving memory entities"' } },
+        {
+          name: 'call_mcp_tool',
+          args: { ServerName: '"memory"', ToolName: '"create_entities"' },
+        },
+      ],
+    });
+    const focusResultLine = JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'OK',
+    });
+
+    // 1) Only update_focus finished, call_mcp_tool is still pending approval -> waiting_input
+    fs.writeFileSync(transcriptPath, `${plannerLine}\n${focusResultLine}\n`, 'utf8');
+    const pastSec = (now - 20_000) / 1000;
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-parallel-mcp-approval',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】MCP Approval',
+      transcriptPath,
+      timestamp: now - 25_000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    const waiting = hub.store.getSession(resIngest.session.id);
+    assert.equal(waiting.status, 'waiting_input');
+    assert.equal(waiting.summary, '等待确认：memory/create_entities');
+
+    // 2) Once all tool calls have matching GENERIC results, do not misclassify as waiting_input
+    const mcpResultLine = JSON.stringify({
+      step_index: 3,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: '{"entities":[]}',
+    });
+    fs.writeFileSync(
+      transcriptPath,
+      `${plannerLine}\n${focusResultLine}\n${mcpResultLine}\n`,
+      'utf8',
+    );
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-parallel-mcp-approval',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】MCP Approval',
+      transcriptPath,
+      timestamp: Date.now() + 1000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    const stillRunning = hub.store.getSession(resIngest.session.id);
+    assert.equal(stillRunning.status, 'running');
+  });
+
+  it('detects ask_question promptly after 3s quiet time without waiting 15s', async () => {
+    const dataDir = makeTempDir();
+    const transcriptPath = path.join(dataDir, 'transcript.jsonl');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: {
+              questions: JSON.stringify([{ question: '选择部署环境？', options: ['Staging', 'Prod'] }]),
+            },
+          },
+        ],
+      })}\n`,
+      'utf8',
+    );
+    const pastSec = (now - 5_000) / 1000;
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-ask-question-fast',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Ask Question',
+      transcriptPath,
+      timestamp: now - 6_000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    const updated = hub.store.getSession(resIngest.session.id);
+    assert.equal(updated.status, 'waiting_input');
+    assert.equal(updated.summary, '等待确认：选择部署环境？');
+  });
 });
