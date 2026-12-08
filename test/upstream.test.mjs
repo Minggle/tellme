@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createTellMeServer } from '../src/server.mjs';
-import { normalizeUpstreamUrl } from '../src/upstream-forwarder.mjs';
+import { createUpstreamForwarder, normalizeUpstreamUrl } from '../src/upstream-forwarder.mjs';
 
 function makeTempDir(prefix = 'tellme-upstream-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -482,4 +482,65 @@ test('bidirectional upstream SSE pull syncs peer computer progress and mobile re
     fs.rmSync(macDir, { recursive: true, force: true });
     fs.rmSync(winDir, { recursive: true, force: true });
   }
+});
+
+test('upstream forwarder serializes requests FIFO and coalesces pending session events', async () => {
+  const delivered = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+
+  const forwarder = createUpstreamForwarder({
+    hostAlias: 'Mac-Mini',
+    fetchImpl: async (url, init) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      const body = init?.body ? JSON.parse(init.body) : null;
+      // Simulate first request being slower than subsequent ones
+      const delayMs = delivered.length === 0 ? 60 : 5;
+      await new Promise((r) => setTimeout(r, delayMs));
+      delivered.push({ url, method: init.method, body });
+      inFlight -= 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  forwarder.configure({
+    enabled: true,
+    url: 'https://cloud.example.com',
+    token: 'tok',
+    timeoutMs: 2000,
+    pullEnabled: false,
+  });
+
+  const baseSession = {
+    tool: 'antigravity',
+    host: 'Mac-Mini',
+    hostOs: 'darwin',
+    rawSessionId: 'sess-serial-1',
+    title: 'Serial Test',
+    summary: 'step',
+    cwd: '/tmp',
+    transcriptPath: '',
+    meta: {},
+  };
+
+  // Fire PreInvocation first so it is in-flight, then fire PostInvocation and Stop rapidly
+  forwarder.forwardSessionResult({
+    session: { ...baseSession, status: 'running', lastEventType: 'PreInvocation', updatedAt: 1000 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  forwarder.forwardSessionResult({
+    session: { ...baseSession, status: 'running', lastEventType: 'PostInvocation', updatedAt: 1020 },
+  });
+  forwarder.forwardSessionResult({
+    session: { ...baseSession, status: 'completed', lastEventType: 'Stop', updatedAt: 1052 },
+  });
+
+  const done = await waitFor(() => delivered.length >= 2 && delivered[delivered.length - 1]?.body?.status === 'completed', 2000);
+  assert.ok(done, 'Final Stop event should be delivered');
+  assert.equal(maxConcurrent, 1, 'Requests must be strictly serialized');
+  assert.equal(delivered[delivered.length - 1].body.event, 'Stop');
+  assert.equal(delivered[delivered.length - 1].body.status, 'completed');
+  // PreInvocation was in-flight; PostInvocation was coalesced into Stop
+  assert.equal(delivered.length, 2);
 });

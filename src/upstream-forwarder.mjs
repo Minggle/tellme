@@ -1,6 +1,7 @@
 const DEFAULT_TIMEOUT_MS = 3000;
 const MIN_TIMEOUT_MS = 500;
 const MAX_TIMEOUT_MS = 15000;
+const MAX_SEND_QUEUE = 200;
 
 export const UPSTREAM_HOP_HEADER = 'x-tellme-upstream-hop';
 export const UPSTREAM_FROM_HEADER = 'x-tellme-forwarded-from';
@@ -56,6 +57,10 @@ export function createUpstreamForwarder(options = {}) {
   let lastError = null;
   let sentCount = 0;
   let failedCount = 0;
+
+  // Ordered FIFO send queue to prevent out-of-order HTTP delivery (e.g. PostInvocation overtaking Stop)
+  const sendQueue = [];
+  let sendDraining = false;
 
   // Downstream SSE pull state
   let pullRunning = false;
@@ -151,19 +156,64 @@ export function createUpstreamForwarder(options = {}) {
     }
   }
 
-  function fireAndForget(method, endpointPath, body) {
+  async function drainSendQueue() {
+    if (sendDraining) return;
+    sendDraining = true;
+    try {
+      while (sendQueue.length > 0) {
+        if (!isActive()) {
+          sendQueue.length = 0;
+          break;
+        }
+        const item = sendQueue.shift();
+        await sendRequest(item.method, item.endpointPath, item.body);
+      }
+    } finally {
+      sendDraining = false;
+      if (sendQueue.length > 0 && isActive()) {
+        void drainSendQueue();
+      }
+    }
+  }
+
+  function fireAndForget(method, endpointPath, body, coalesceKey = '') {
     if (!isActive()) return;
-    Promise.resolve()
-      .then(() => sendRequest(method, endpointPath, body))
-      .catch(() => {});
+    if (coalesceKey && endpointPath === '/api/events') {
+      // Coalesce pending events for the same session only if no non-event barrier follows it
+      for (let i = sendQueue.length - 1; i >= 0; i -= 1) {
+        const queued = sendQueue[i];
+        if (queued.endpointPath !== '/api/events') {
+          break;
+        }
+        if (queued.coalesceKey === coalesceKey) {
+          queued.body = body;
+          if (!sendDraining) {
+            Promise.resolve()
+              .then(() => drainSendQueue())
+              .catch(() => {});
+          }
+          return;
+        }
+      }
+    }
+    if (sendQueue.length >= MAX_SEND_QUEUE) {
+      sendQueue.shift();
+    }
+    sendQueue.push({ method, endpointPath, body, coalesceKey });
+    if (!sendDraining) {
+      Promise.resolve()
+        .then(() => drainSendQueue())
+        .catch(() => {});
+    }
   }
 
   function forwardSessionResult(result) {
     if (!isActive() || !result?.session) return;
     const s = result.session;
+    const host = hostAlias || s.host || 'local';
     const payload = {
       tool: s.tool,
-      host: hostAlias || s.host || 'local',
+      host,
       hostOs: s.hostOs || 'unknown',
       sessionId: s.rawSessionId,
       event: s.lastEventType || s.status,
@@ -175,7 +225,8 @@ export function createUpstreamForwarder(options = {}) {
       timestamp: s.updatedAt || Date.now(),
       meta: s.meta && typeof s.meta === 'object' ? s.meta : {},
     };
-    fireAndForget('POST', '/api/events', payload);
+    const coalesceKey = `${host}\0${s.tool}\0${s.rawSessionId}`;
+    fireAndForget('POST', '/api/events', payload, coalesceKey);
   }
 
   function forwardMarkRead(sessionId) {

@@ -188,6 +188,39 @@ export class TellMeStore {
     try {
       const existing = this._stmtGetSessionById.get(event.id);
       const previousStatus = existing ? existing.status : null;
+      const existingUpdatedAt = existing ? Number(existing.updated_at) || 0 : 0;
+
+      // Guard against out-of-order stale events (e.g. delayed PostInvocation arriving after Stop)
+      if (existing && !event.metadataOnly && ts < existingUpdatedAt) {
+        const staleTitle = resolveTitle({
+          eventTitle: event.title,
+          existingTitle: existing.title,
+          cwd: nonEmpty(event.cwd) || existing.cwd || '',
+          tool: event.tool,
+        });
+        const payloadJson = JSON.stringify(event.rawPayload ?? {});
+        this._stmtInsertEvent.run(
+          event.id,
+          event.host,
+          event.tool,
+          nonEmpty(event.eventType) || existing.last_event_type || '',
+          event.status,
+          staleTitle,
+          nonEmpty(event.summary) || existing.summary || '',
+          payloadJson,
+          ts,
+        );
+        this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+        this.db.exec('COMMIT');
+
+        return {
+          session: rowToSession(existing),
+          previousStatus,
+          changed: false,
+          shouldNotify: false,
+          staleIgnored: true,
+        };
+      }
 
       const nextHostOs =
         nonEmpty(event.hostOs) && event.hostOs !== 'unknown'

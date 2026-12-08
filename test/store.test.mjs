@@ -288,4 +288,59 @@ describe('store: native node:sqlite persistence and lifecycle', () => {
       reopened.close();
     }
   });
+
+  it('ignores stale out-of-order events older than session updatedAt', () => {
+    const dbPath = makeTempDbPath();
+    const store = createStore(dbPath);
+    try {
+      const stopRes = store.ingestEvent({
+        tool: 'antigravity',
+        host: 'Mac-Mini',
+        sessionId: 'conv-ooo-1',
+        event: 'Stop',
+        status: 'completed',
+        title: 'Task Done',
+        summary: 'finished',
+        timestamp: 1796697027456,
+      });
+      assert.equal(stopRes.session.status, 'completed');
+      assert.equal(stopRes.session.unread, true);
+      assert.equal(stopRes.session.lastEventType, 'Stop');
+
+      // Delayed PostInvocation from 52ms earlier arrives out of order
+      const staleRes = store.ingestEvent({
+        tool: 'antigravity',
+        host: 'Mac-Mini',
+        sessionId: 'conv-ooo-1',
+        event: 'PostInvocation',
+        status: 'running',
+        title: 'Task Done',
+        summary: 'still running',
+        timestamp: 1796697027404,
+      });
+      assert.equal(staleRes.staleIgnored, true);
+      assert.equal(staleRes.changed, false);
+      assert.equal(staleRes.shouldNotify, false);
+      assert.equal(staleRes.session.status, 'completed');
+      assert.equal(staleRes.session.unread, true);
+      assert.equal(staleRes.session.lastEventType, 'Stop');
+      assert.equal(staleRes.session.updatedAt, 1796697027456);
+
+      // A newer turn starting later must still transition back to running
+      const nextTurn = store.ingestEvent({
+        tool: 'antigravity',
+        host: 'Mac-Mini',
+        sessionId: 'conv-ooo-1',
+        event: 'PreInvocation',
+        status: 'running',
+        summary: 'new turn',
+        timestamp: 1796697030000,
+      });
+      assert.equal(nextTurn.session.status, 'running');
+      assert.equal(nextTurn.session.unread, false);
+      assert.equal(nextTurn.session.lastEventType, 'PreInvocation');
+    } finally {
+      store.close();
+    }
+  });
 });
