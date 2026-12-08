@@ -29,18 +29,46 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Restore persistent debug keystore
+      - name: Restore and verify persistent debug keystore
         env:
           ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          if [ -n "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
-            mkdir -p "$HOME/.android"
-            printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          if [ -z "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
+            echo "::error::ANDROID_DEBUG_KEYSTORE_B64 secret is missing! Refusing to build with an ephemeral random debug keystore."
+            exit 1
           fi
+          KS_PATH="${{ runner.temp }}/tellme-debug.keystore"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+          mkdir -p "$HOME/.android"
+          cp "$KS_PATH" "$HOME/.android/debug.keystore"
+          EXPECTED_SHA256="$(keytool -list -v -keystore "$KS_PATH" -storepass android -alias androiddebugkey | awk '/SHA256:/ {gsub(":", "", $2); print tolower($2); exit}')"
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::Failed to verify ANDROID_DEBUG_KEYSTORE_B64 with alias=androiddebugkey / storepass=android"
+            exit 1
+          fi
+          echo "TELLME_DEBUG_KEYSTORE=$KS_PATH" >> "$GITHUB_ENV"
+          echo "EXPECTED_APK_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
+          echo "Verified persistent keystore SHA-256: $EXPECTED_SHA256"
 
       - name: Build Debug APK
         working-directory: android
         run: gradle assembleDebug --no-daemon
+
+      - name: Verify APK signature matches persistent keystore
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME"
+            exit 1
+          fi
+          ACTUAL_SHA256="$("$APKSIGNER" verify --print-certs "$APK_PATH" | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          echo "Expected SHA-256: $EXPECTED_APK_SHA256"
+          echo "Actual   SHA-256: $ACTUAL_SHA256"
+          if [ -z "$ACTUAL_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_APK_SHA256" ]; then
+            echo "::error::APK signature mismatch! Refusing to publish conflicting signature."
+            exit 1
+          fi
 
       - name: Copy APK to artifact directory
         run: |

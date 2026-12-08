@@ -25,7 +25,27 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val envKeystore = System.getenv("TELLME_DEBUG_KEYSTORE")?.trim().orEmpty()
+            val candidate = if (envKeystore.isNotEmpty()) {
+                file(envKeystore)
+            } else {
+                file("${System.getProperty("user.home")}/.android/debug.keystore")
+            }
+            if (candidate.exists()) {
+                storeFile = candidate
+                storePassword = System.getenv("TELLME_KEYSTORE_PASSWORD") ?: "android"
+                keyAlias = System.getenv("TELLME_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword = System.getenv("TELLME_KEY_PASSWORD") ?: "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

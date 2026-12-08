@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -220,9 +221,65 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
             addJavascriptInterface(TellMeJsBridge(), "TellMeAndroid")
-            webChromeClient = WebChromeClient()
+            setDownloadListener { downloadUrl, _, _, _, _ ->
+                if (!downloadUrl.isNullOrBlank()) {
+                    openExternalUrl(downloadUrl)
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val href = view?.hitTestResult?.extra?.trim().orEmpty()
+                    if (href.isNotEmpty()) {
+                        handleExternalOrAboutUrl(href)
+                        return false
+                    }
+                    val tempWebView = WebView(this@MainActivity).apply {
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                v: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val target = request?.url?.toString()?.trim().orEmpty()
+                                if (target.isNotEmpty()) {
+                                    handleExternalOrAboutUrl(target)
+                                }
+                                v?.destroy()
+                                return true
+                            }
+                        }
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport
+                    transport?.webView = tempWebView
+                    resultMsg?.sendToTarget()
+                    return true
+                }
+            }
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val urlStr = uri.toString()
+                    if (uri.scheme == "tellme" && uri.host == "pair") {
+                        handleScannedQrText(urlStr)
+                        return true
+                    }
+                    if (isExternalNavigationUrl(uri)) {
+                        handleExternalOrAboutUrl(urlStr)
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     statusLabel.text = "TellMe · ${getHubHostDisplay()}"
                     if (!webUiReady || hasWebError || !prefs.isConfigured()) {
@@ -775,20 +832,48 @@ class MainActivity : AppCompatActivity() {
         var latestTag = ""
         var apkDownloadUrl = ""
         var releaseHtmlUrl = "$REPO_URL/releases/latest"
+        var isDestroyed = false
 
         val scroll = ScrollView(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(8))
+            setPadding(dp(20), dp(16), dp(20), dp(10))
         }
         scroll.addView(container)
 
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
         val titleView = TextView(this).apply {
-            text = "TellMe  v$currentVersion"
-            textSize = 18f
+            text = "TellMe"
+            textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#1D1D1F"))
         }
+
+        val versionPill = TextView(this).apply {
+            text = "v$currentVersion"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0369A1"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E0F2FE"))
+                setStroke(dp(1), Color.parseColor("#BAE6FD"))
+                cornerRadius = dp(99).toFloat()
+            }
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+
+        headerRow.addView(titleView)
+        headerRow.addView(versionPill)
 
         val subView = TextView(this).apply {
             text = "跨平台多 AI 工具会话进度监控与通知聚合中心"
@@ -797,35 +882,80 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(12))
         }
 
-        val verView = TextView(this).apply {
-            text = "当前版本：v$currentVersion (Build $currentCode)"
-            textSize = 13f
-            setTextColor(Color.parseColor("#1D1D1F"))
-            setPadding(0, dp(2), 0, dp(2))
+        val infoCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F5F5F7"))
+                setStroke(dp(1), Color.parseColor("#E5E5EA"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
         }
 
-        val dateView = TextView(this).apply {
-            text = "构建时间：$buildDate"
-            textSize = 13f
-            setTextColor(Color.parseColor("#1D1D1F"))
-            setPadding(0, dp(2), 0, dp(2))
+        fun makeInfoRow(label: String, value: String, isLink: Boolean = false, onClick: (() -> Unit)? = null): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(3), 0, dp(3))
+                val kView = TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#6E6E73"))
+                    layoutParams = LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+                val vView = TextView(this@MainActivity).apply {
+                    text = value
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor(if (isLink) "#007AFF" else "#1D1D1F"))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    if (onClick != null) {
+                        setOnClickListener { onClick() }
+                    }
+                }
+                addView(kView)
+                addView(vView)
+            }
         }
 
-        val repoView = TextView(this).apply {
-            text = "GitHub 地址：$repoUrl"
-            textSize = 13f
-            setTextColor(Color.parseColor("#007AFF"))
-            setPadding(0, dp(4), 0, dp(12))
-            setOnClickListener {
-                openExternalUrl(repoUrl)
+        infoCard.addView(makeInfoRow("当前版本", "v$currentVersion (Build $currentCode)"))
+        infoCard.addView(makeInfoRow("构建时间", buildDate))
+        infoCard.addView(makeInfoRow("GitHub", "github.com/Minggle/tellme", isLink = true) {
+            openExternalUrl(repoUrl)
+        })
+
+        val updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#E5E5EA"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
             }
         }
 
         val statusView = TextView(this).apply {
-            text = "点击「检查更新」获取 GitHub 最新版本信息。"
+            text = "正在自动检查 GitHub 最新版本…"
             textSize = 12.5f
             setTextColor(Color.parseColor("#6E6E73"))
-            setPadding(0, dp(4), 0, dp(8))
+        }
+
+        val releaseNotesView = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(Color.parseColor("#48484A"))
+            setPadding(0, dp(6), 0, 0)
+            visibility = View.GONE
         }
 
         val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -836,26 +966,43 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(10)
+                topMargin = dp(8)
+            }
+        }
+
+        updateCard.addView(statusView)
+        updateCard.addView(releaseNotesView)
+        updateCard.addView(progressBar)
+
+        fun makeActionBtn(label: String, bgHex: String, fgHex: String): Button {
+            return Button(this).apply {
+                text = label
+                textSize = 12.5f
+                isAllCaps = false
+                minHeight = 0
+                minimumHeight = 0
+                stateListAnimator = null
+                setTextColor(Color.parseColor(fgHex))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = dp(10).toFloat()
+                }
+                setPadding(dp(12), dp(8), dp(12), dp(8))
             }
         }
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(4))
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        val btnCheck = Button(this).apply {
-            text = "检查更新"
-            textSize = 12.5f
-            isAllCaps = false
-        }
-
-        val btnInstall = Button(this).apply {
-            text = "下载并安装"
-            textSize = 12.5f
-            isAllCaps = false
+        val btnInstall = makeActionBtn("下载并安装", "#007AFF", "#FFFFFF").apply {
             isEnabled = false
+            alpha = 0.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val btnCheck = makeActionBtn("重新检查", "#F2F2F7", "#1D1D1F").apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -864,22 +1011,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnRow.addView(btnCheck)
-        btnRow.addView(btnInstall)
+        val btnBrowser = makeActionBtn("浏览器打开", "#F2F2F7", "#007AFF").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
 
-        container.addView(titleView)
+        btnRow.addView(btnInstall)
+        btnRow.addView(btnCheck)
+        btnRow.addView(btnBrowser)
+
+        container.addView(headerRow)
         container.addView(subView)
-        container.addView(verView)
-        container.addView(dateView)
-        container.addView(repoView)
-        container.addView(statusView)
-        container.addView(progressBar)
+        container.addView(infoCard)
+        container.addView(updateCard)
         container.addView(btnRow)
 
-        btnCheck.setOnClickListener {
+        fun setInstallBtnState(enabled: Boolean, label: String? = null) {
+            if (label != null) btnInstall.text = label
+            btnInstall.isEnabled = enabled
+            btnInstall.alpha = if (enabled) 1f else 0.5f
+        }
+
+        fun runUpdateCheck() {
             btnCheck.isEnabled = false
-            btnInstall.isEnabled = false
+            setInstallBtnState(false)
             progressBar.visibility = View.GONE
+            releaseNotesView.visibility = View.GONE
             statusView.setTextColor(Color.parseColor("#6E6E73"))
             statusView.text = "正在连接 GitHub 检查最新版本…"
 
@@ -900,6 +1061,13 @@ class MainActivity : AppCompatActivity() {
                     val tag = obj.optString("tag_name", "").trim()
                     val htmlUrl = obj.optString("html_url", "").trim().ifEmpty { "$REPO_URL/releases/latest" }
                     val publishedText = formatIsoDate(obj.optString("published_at", ""))
+                    val rawNotes = obj.optString("body", "").trim()
+                    val conciseNotes = rawNotes
+                        .lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.startsWith("## ") }
+                        .take(5)
+                        .joinToString("\n")
 
                     var foundApk = ""
                     var fallbackApk = ""
@@ -922,41 +1090,48 @@ class MainActivity : AppCompatActivity() {
                     val resolvedApk = foundApk.ifEmpty { fallbackApk }
 
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         latestTag = tag
                         releaseHtmlUrl = htmlUrl
                         apkDownloadUrl = resolvedApk
                         btnCheck.isEnabled = true
 
+                        if (conciseNotes.isNotEmpty()) {
+                            releaseNotesView.text = conciseNotes
+                            releaseNotesView.visibility = View.VISIBLE
+                        }
+
                         if (tag.isEmpty()) {
                             statusView.setTextColor(Color.parseColor("#D97706"))
-                            statusView.text = "未获取到有效版本号，可点击上方 GitHub 地址查看。"
-                            btnInstall.text = "打开发布页"
-                            btnInstall.isEnabled = true
+                            statusView.text = "未获取到有效版本号，可点击「浏览器打开」查看。"
+                            setInstallBtnState(true, "打开发布页")
                         } else if (compareSemVer(tag, currentVersion) > 0) {
                             statusView.setTextColor(Color.parseColor("#1F8B4C"))
                             statusView.text = if (resolvedApk.isNotEmpty()) {
-                                "发现新版本 $tag（发布于 $publishedText），点击「下载并安装」更新。"
+                                "发现新版本 $tag（$publishedText）"
                             } else {
-                                "发现新版本 $tag（发布于 $publishedText），当前发布页暂无 APK 附件，可点击打开查看。"
+                                "发现新版本 $tag（$publishedText），APK 正在构建中，可稍后重试。"
                             }
-                            btnInstall.text = if (resolvedApk.isNotEmpty()) "下载并安装 ($tag)" else "打开发布页"
-                            btnInstall.isEnabled = true
+                            setInstallBtnState(true, if (resolvedApk.isNotEmpty()) "下载并安装 $tag" else "打开发布页")
                         } else {
                             statusView.setTextColor(Color.parseColor("#007AFF"))
-                            statusView.text = "当前已是最新版本（$tag · 发布于 $publishedText）。"
-                            btnInstall.text = if (resolvedApk.isNotEmpty()) "重新安装" else "打开发布页"
-                            btnInstall.isEnabled = true
+                            statusView.text = "当前已是最新版本（$tag · $publishedText）"
+                            setInstallBtnState(true, if (resolvedApk.isNotEmpty()) "重新下载安装" else "打开发布页")
                         }
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         btnCheck.isEnabled = true
                         statusView.setTextColor(Color.parseColor("#DC2626"))
-                        statusView.text = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
+                        statusView.text = "检查更新失败：${e.message ?: e.javaClass.simpleName}（可点击「浏览器打开」）"
                     }
                 }
             }.start()
         }
+
+        btnCheck.setOnClickListener { runUpdateCheck() }
+        btnBrowser.setOnClickListener { openExternalUrl(releaseHtmlUrl) }
 
         btnInstall.setOnClickListener {
             val dlUrl = apkDownloadUrl
@@ -966,7 +1141,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             btnCheck.isEnabled = false
-            btnInstall.isEnabled = false
+            setInstallBtnState(false, "下载中…")
             progressBar.visibility = View.VISIBLE
             progressBar.isIndeterminate = true
             statusView.setTextColor(Color.parseColor("#007AFF"))
@@ -1001,10 +1176,13 @@ class MainActivity : AppCompatActivity() {
                                     val pct = ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100)
                                     if (pct != lastPct) {
                                         lastPct = pct
+                                        val doneMb = String.format(Locale.US, "%.1f", downloaded / 1048576.0)
+                                        val totalMb = String.format(Locale.US, "%.1f", totalBytes / 1048576.0)
                                         runOnUiThread {
+                                            if (isDestroyed) return@runOnUiThread
                                             progressBar.isIndeterminate = false
                                             progressBar.progress = pct
-                                            statusView.text = "正在下载更新包… $pct%"
+                                            statusView.text = "正在下载更新包… $pct% ($doneMb / $totalMb MB)"
                                         }
                                     }
                                 }
@@ -1014,31 +1192,38 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         progressBar.isIndeterminate = false
                         progressBar.progress = 100
                         statusView.setTextColor(Color.parseColor("#1F8B4C"))
                         statusView.text = "下载完成，正在拉起系统安装界面…"
                         btnCheck.isEnabled = true
-                        btnInstall.isEnabled = true
+                        setInstallBtnState(true, "重新安装")
                         installDownloadedApk(apkFile)
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
                         progressBar.visibility = View.GONE
                         btnCheck.isEnabled = true
-                        btnInstall.isEnabled = true
+                        setInstallBtnState(true, "重试下载")
                         statusView.setTextColor(Color.parseColor("#DC2626"))
-                        statusView.text = "下载更新失败：${e.message ?: e.javaClass.simpleName}"
+                        statusView.text = "下载更新失败：${e.message ?: e.javaClass.simpleName}（可点「浏览器打开」手动下载）"
                     }
                 }
             }.start()
         }
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("关于 TellMe")
             .setView(scroll)
             .setNegativeButton("关闭", null)
-            .show()
+            .create()
+        dialog.setOnDismissListener { isDestroyed = true }
+        dialog.show()
+
+        // Automatically check for updates when the About dialog opens
+        runUpdateCheck()
     }
 
     private fun installDownloadedApk(apkFile: File) {
@@ -1071,6 +1256,36 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Toast.makeText(this, "无法启动安装器：${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun isExternalNavigationUrl(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+        if (scheme != "http" && scheme != "https") return true
+        val targetHost = uri.host?.lowercase(Locale.US).orEmpty()
+        val pathLower = uri.path?.lowercase(Locale.US).orEmpty()
+        if (
+            targetHost == "github.com" ||
+            targetHost.endsWith(".github.com") ||
+            targetHost.endsWith(".githubusercontent.com") ||
+            pathLower.endsWith(".apk")
+        ) {
+            return true
+        }
+        val configuredHost = try {
+            Uri.parse(prefs.hubUrl).host?.lowercase(Locale.US).orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return configuredHost.isNotEmpty() && targetHost.isNotEmpty() && targetHost != configuredHost
+    }
+
+    private fun handleExternalOrAboutUrl(url: String) {
+        val lower = url.lowercase(Locale.US)
+        if (lower.startsWith("$REPO_URL/releases".lowercase(Locale.US)) && !lower.endsWith(".apk")) {
+            showAboutDialog()
+            return
+        }
+        openExternalUrl(url)
     }
 
     private fun openExternalUrl(url: String) {
