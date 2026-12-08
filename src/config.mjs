@@ -82,6 +82,7 @@ export function getDefaultConfig() {
       url: '',
       token: '',
       timeoutMs: 3000,
+      pullEnabled: true,
     },
   };
 }
@@ -203,6 +204,8 @@ function readEnvOverrides(env = process.env) {
   const upstream = {};
   const upstreamEnabled = parseBoolEnv(env.TELLME_UPSTREAM_ENABLED);
   if (upstreamEnabled !== undefined) upstream.enabled = upstreamEnabled;
+  const upstreamPullEnabled = parseBoolEnv(env.TELLME_UPSTREAM_PULL_ENABLED);
+  if (upstreamPullEnabled !== undefined) upstream.pullEnabled = upstreamPullEnabled;
   if (env.TELLME_UPSTREAM_URL !== undefined) upstream.url = env.TELLME_UPSTREAM_URL;
   if (env.TELLME_UPSTREAM_TOKEN !== undefined) upstream.token = env.TELLME_UPSTREAM_TOKEN;
   if (env.TELLME_UPSTREAM_TIMEOUT_MS !== undefined) {

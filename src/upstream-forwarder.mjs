@@ -38,12 +38,16 @@ export function isUpstreamForwardedRequest(req) {
 export function createUpstreamForwarder(options = {}) {
   let hostAlias = String(options.hostAlias || 'tellme-hub');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const onRemoteSnapshot = typeof options.onRemoteSnapshot === 'function' ? options.onRemoteSnapshot : null;
+  const onRemoteSession = typeof options.onRemoteSession === 'function' ? options.onRemoteSession : null;
+  const onRemoteStateChange = typeof options.onRemoteStateChange === 'function' ? options.onRemoteStateChange : null;
 
   let currentConfig = {
     enabled: false,
     url: '',
     token: '',
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    pullEnabled: true,
   };
 
   let lastAttemptAt = null;
@@ -53,12 +57,24 @@ export function createUpstreamForwarder(options = {}) {
   let sentCount = 0;
   let failedCount = 0;
 
+  // Downstream SSE pull state
+  let pullRunning = false;
+  let pullConnected = false;
+  let pullState = 'stopped';
+  let pullLastError = null;
+  let pullReceivedCount = 0;
+  let pullAbortController = null;
+  let pullReconnectTimer = null;
+  let pullBackoffMs = 2000;
+  let pullSeq = 0;
+
   function configure(next = {}) {
     currentConfig = {
       enabled: Boolean(next?.enabled),
       url: normalizeUpstreamUrl(next?.url || ''),
       token: String(next?.token || '').trim(),
       timeoutMs: normalizeTimeoutMs(next?.timeoutMs),
+      pullEnabled: next?.pullEnabled !== false,
     };
   }
 
@@ -79,6 +95,11 @@ export function createUpstreamForwarder(options = {}) {
       url: currentConfig.url,
       hasToken: Boolean(currentConfig.token),
       timeoutMs: currentConfig.timeoutMs,
+      pullEnabled: currentConfig.pullEnabled,
+      pullConnected,
+      pullState,
+      pullLastError,
+      pullReceivedCount,
       lastAttemptAt,
       lastSuccessAt,
       lastErrorAt,
@@ -275,11 +296,169 @@ export function createUpstreamForwarder(options = {}) {
     }
   }
 
+  function dispatchSseFrame(eventName, rawData) {
+    if (!rawData) return;
+    let payload;
+    try {
+      payload = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    pullReceivedCount += 1;
+    if (eventName === 'snapshot') {
+      onRemoteSnapshot?.(payload, hostAlias);
+    } else if (eventName === 'session_upsert') {
+      if (payload.session) {
+        onRemoteSession?.(payload.session, hostAlias);
+      }
+    } else if (eventName === 'state_change') {
+      onRemoteStateChange?.(payload, hostAlias);
+    }
+  }
+
+  function schedulePullReconnect(seq) {
+    if (!pullRunning || seq !== pullSeq) return;
+    if (pullReconnectTimer) {
+      clearTimeout(pullReconnectTimer);
+      pullReconnectTimer = null;
+    }
+    pullState = 'reconnecting';
+    const delay = pullBackoffMs;
+    pullBackoffMs = Math.min(30000, Math.round(pullBackoffMs * 1.6));
+    pullReconnectTimer = setTimeout(() => {
+      pullReconnectTimer = null;
+      if (pullRunning && seq === pullSeq) {
+        void runPullLoop(seq);
+      }
+    }, delay);
+    pullReconnectTimer.unref?.();
+  }
+
+  async function runPullLoop(seq) {
+    if (!pullRunning || seq !== pullSeq) return;
+    if (!isActive() || !currentConfig.pullEnabled) {
+      pullConnected = false;
+      pullState = 'disabled';
+      return;
+    }
+
+    const controller = new AbortController();
+    pullAbortController = controller;
+    pullState = pullConnected ? 'connected' : 'connecting';
+
+    const headers = {
+      Accept: 'text/event-stream',
+      [UPSTREAM_HOP_HEADER]: '1',
+      [UPSTREAM_FROM_HEADER]: hostAlias,
+    };
+    if (currentConfig.token) {
+      headers.Authorization = `Bearer ${currentConfig.token}`;
+    }
+
+    try {
+      const res = await fetchImpl(`${currentConfig.url}/api/stream?client=sync`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (!pullRunning || seq !== pullSeq) return;
+      if (!res || !res.ok || !res.body) {
+        pullConnected = false;
+        pullLastError = `HTTP ${res?.status || 'error'}`;
+        schedulePullReconnect(seq);
+        return;
+      }
+
+      pullConnected = true;
+      pullState = 'connected';
+      pullLastError = null;
+      pullBackoffMs = 2000;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (pullRunning && seq === pullSeq) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          let eventName = 'message';
+          const dataLines = [];
+          for (const rawLine of block.split(/\r?\n/)) {
+            if (!rawLine || rawLine.startsWith(':')) continue;
+            if (rawLine.startsWith('event:')) {
+              eventName = rawLine.slice(6).trim();
+            } else if (rawLine.startsWith('data:')) {
+              dataLines.push(rawLine.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            dispatchSseFrame(eventName, dataLines.join('\n'));
+          }
+        }
+      }
+
+      if (pullRunning && seq === pullSeq) {
+        pullConnected = false;
+        schedulePullReconnect(seq);
+      }
+    } catch (err) {
+      if (!pullRunning || seq !== pullSeq) return;
+      pullConnected = false;
+      pullLastError = err?.name === 'AbortError' ? null : err?.message || 'stream_error';
+      schedulePullReconnect(seq);
+    } finally {
+      if (pullAbortController === controller) {
+        pullAbortController = null;
+      }
+    }
+  }
+
+  function stopPull() {
+    pullSeq += 1;
+    pullRunning = false;
+    pullConnected = false;
+    pullState = 'stopped';
+    if (pullReconnectTimer) {
+      clearTimeout(pullReconnectTimer);
+      pullReconnectTimer = null;
+    }
+    if (pullAbortController) {
+      try {
+        pullAbortController.abort();
+      } catch {
+        // ignore
+      }
+      pullAbortController = null;
+    }
+  }
+
+  function startPull() {
+    stopPull();
+    if (!isActive() || !currentConfig.pullEnabled) {
+      pullState = 'disabled';
+      return;
+    }
+    pullRunning = true;
+    pullBackoffMs = 2000;
+    const seq = ++pullSeq;
+    void runPullLoop(seq);
+  }
+
   return {
     configure,
     setHostAlias,
     isActive,
     getStatus,
+    startPull,
+    stopPull,
     forwardSessionResult,
     forwardMarkRead,
     forwardMarkAllRead,

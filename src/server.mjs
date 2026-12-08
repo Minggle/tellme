@@ -309,12 +309,129 @@ export function createTellMeServer(options = {}) {
       url: normalizeUpstreamUrl(source.url || ''),
       token: String(source.token || '').trim(),
       timeoutMs: normalizeTimeoutMs(source.timeoutMs),
+      pullEnabled: source.pullEnabled !== false,
     };
+  }
+
+  function applyRemoteSession(remoteSession, { silent = false } = {}) {
+    if (!remoteSession || typeof remoteSession !== 'object') return false;
+    const localHost = getEffectiveHostAlias();
+    const remoteHost = String(remoteSession.host || '').trim();
+    if (!remoteHost || remoteHost === localHost) return false;
+    if (!remoteSession.tool || !remoteSession.rawSessionId) return false;
+
+    try {
+      const res = store.ingestEvent(
+        {
+          tool: remoteSession.tool,
+          host: remoteHost,
+          hostOs: remoteSession.hostOs || 'unknown',
+          sessionId: remoteSession.rawSessionId,
+          event: remoteSession.lastEventType || remoteSession.status || 'sync',
+          status: remoteSession.status || 'idle',
+          title: remoteSession.title || '',
+          summary: remoteSession.summary || '',
+          cwd: remoteSession.cwd || '',
+          transcriptPath: remoteSession.transcriptPath || '',
+          timestamp: Number(remoteSession.updatedAt) || Date.now(),
+          meta: remoteSession.meta && typeof remoteSession.meta === 'object' ? remoteSession.meta : {},
+        },
+        { host: remoteHost, hostOs: remoteSession.hostOs || 'unknown' },
+      );
+      if (!res?.session) return false;
+
+      if (remoteSession.unread === false && res.session.unread) {
+        const updated = store.markRead(res.session.id);
+        if (updated) {
+          res.session = updated;
+          res.shouldNotify = false;
+        }
+      }
+
+      if (!silent) {
+        handleIngestedResult(res, { fromUpstream: true });
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   const upstreamForwarder = createUpstreamForwarder({
     hostAlias: getEffectiveHostAlias(),
     fetchImpl: options.upstreamFetchImpl,
+    onRemoteSnapshot: (snapshot) => {
+      const sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
+      const localHost = getEffectiveHostAlias();
+      let changed = false;
+      for (const s of sessions) {
+        if (!s || typeof s !== 'object') continue;
+        if (s.host && s.host !== localHost) {
+          if (applyRemoteSession(s, { silent: true })) {
+            changed = true;
+          }
+        } else if (s.id && s.unread === false) {
+          const existing = store.getSession(s.id);
+          if (existing && existing.unread) {
+            store.markRead(s.id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        broadcast('state_change', { reason: 'upstream_sync', ...buildSnapshot() });
+      }
+    },
+    onRemoteSession: (remoteSession) => {
+      applyRemoteSession(remoteSession, { silent: false });
+    },
+    onRemoteStateChange: (payload) => {
+      const reason = String(payload?.reason || '');
+      if ((reason === 'mark_read' || reason === 'focus') && payload?.sessionId) {
+        const existing = store.getSession(payload.sessionId);
+        if (existing && existing.unread) {
+          store.markRead(payload.sessionId);
+          broadcast('state_change', {
+            reason: 'upstream_mark_read',
+            sessionId: payload.sessionId,
+            ...buildSnapshot(),
+          });
+        }
+      } else if (reason === 'read_all') {
+        const updated = store.markAllRead({ host: payload?.host || undefined });
+        if (updated > 0) {
+          broadcast('state_change', {
+            reason: 'upstream_read_all',
+            updated,
+            ...(payload?.host ? { host: payload.host } : {}),
+            ...buildSnapshot(),
+          });
+        }
+      } else if (reason === 'tool_read_all' && payload?.tool) {
+        const updated = store.markAllRead({
+          tool: payload.tool,
+          host: payload?.host || undefined,
+        });
+        if (updated > 0) {
+          broadcast('state_change', {
+            reason: 'upstream_tool_read_all',
+            updated,
+            tool: payload.tool,
+            ...(payload?.host ? { host: payload.host } : {}),
+            ...buildSnapshot(),
+          });
+        }
+      } else if (reason === 'delete' && payload?.sessionId) {
+        const deleted = store.deleteSession(payload.sessionId);
+        if (deleted) {
+          broadcast('state_change', {
+            reason: 'upstream_delete',
+            sessionId: payload.sessionId,
+            ...buildSnapshot(),
+          });
+        }
+      }
+    },
   });
   upstreamForwarder.configure(getEffectiveUpstreamConfig());
 
@@ -402,7 +519,7 @@ export function createTellMeServer(options = {}) {
     };
     broadcast('session_upsert', payload);
     notifyForResult(result);
-    if (!meta.fromUpstream) {
+    if (!meta.fromUpstream && result.session?.host === getEffectiveHostAlias()) {
       upstreamForwarder.forwardSessionResult(result);
     }
   }
@@ -953,6 +1070,8 @@ export function createTellMeServer(options = {}) {
         }
         const timeoutMs =
           body?.timeoutMs !== undefined ? normalizeTimeoutMs(body.timeoutMs) : prev.timeoutMs;
+        const pullEnabled =
+          typeof body?.pullEnabled === 'boolean' ? body.pullEnabled : prev.pullEnabled;
         if (typeof body?.hostAlias === 'string' && body.hostAlias.trim()) {
           const cleanAlias = body.hostAlias.trim().slice(0, 64);
           store.setState('host_alias', cleanAlias);
@@ -963,9 +1082,16 @@ export function createTellMeServer(options = {}) {
             // Non-fatal if config file is read-only
           }
         }
-        const nextUpstream = { enabled, url, token, timeoutMs };
+        const nextUpstream = { enabled, url, token, timeoutMs, pullEnabled };
         store.setState('upstream_config', nextUpstream);
         upstreamForwarder.configure(nextUpstream);
+        if (server.listening && options.startUpstreamPull !== false) {
+          if (nextUpstream.enabled && nextUpstream.pullEnabled) {
+            upstreamForwarder.startPull();
+          } else {
+            upstreamForwarder.stopPull();
+          }
+        }
         sendJson(res, 200, {
           ok: true,
           hostAlias: getEffectiveHostAlias(),
@@ -1188,7 +1314,9 @@ export function createTellMeServer(options = {}) {
       const sessions = store.listSessions({ view: 'flat' });
       const now = Date.now();
       let changed = 0;
+      const localHost = getEffectiveHostAlias();
       for (const s of sessions) {
+        if (s.host !== localHost) continue;
         if (s.status !== 'running' && s.status !== 'idle') continue;
         const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
 
@@ -1350,6 +1478,13 @@ export function createTellMeServer(options = {}) {
       }
     }
 
+    if (options.startUpstreamPull !== false) {
+      const effectiveUpstream = getEffectiveUpstreamConfig();
+      if (effectiveUpstream.enabled && effectiveUpstream.url && effectiveUpstream.pullEnabled) {
+        upstreamForwarder.startPull();
+      }
+    }
+
     return {
       port: actualPort,
       host: config.listenHost,
@@ -1358,6 +1493,7 @@ export function createTellMeServer(options = {}) {
   }
 
   async function stop() {
+    upstreamForwarder.stopPull();
     relayClient.stop();
     if (reconcileTimer) {
       clearInterval(reconcileTimer);

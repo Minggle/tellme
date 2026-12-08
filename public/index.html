@@ -224,6 +224,10 @@
               <input type="checkbox" id="upstream-enabled-input">
               <span>启用多机云端中心 Hub 异步同步</span>
             </label>
+            <label class="bark-check-row">
+              <input type="checkbox" id="upstream-pull-input" checked>
+              <span>双向同步：同时在本机显示其他电脑进度并同步手机已读状态</span>
+            </label>
             <input type="text" id="upstream-host-input" class="bark-input" placeholder="本机显示名称（用于区分电脑，如 公司-Mac / 家里-Win）" autocomplete="off" spellcheck="false">
             <input type="text" id="upstream-url-input" class="bark-input" placeholder="云端中心 Hub 地址，例如 https://tellme.example.com" autocomplete="off" spellcheck="false">
             <input type="password" id="upstream-token-input" class="bark-input" placeholder="中心 Hub 访问 Token（TELLME_TOKEN）" autocomplete="off" spellcheck="false">

@@ -229,6 +229,7 @@ test('upstream loop prevention blocks re-forwarding events with X-TellMe-Upstrea
     hostAlias: 'Cloud-Hub',
     startWatchers: false,
     startRelay: false,
+    startUpstreamPull: false,
     nativeNotifications: false,
     config: {
       upstream: {
@@ -353,5 +354,132 @@ test('upstream API hot-reloads config, masks token, and tests connection', async
     await cloudHub.stop();
     fs.rmSync(cloudDir, { recursive: true, force: true });
     fs.rmSync(localDir, { recursive: true, force: true });
+  }
+});
+
+test('bidirectional upstream SSE pull syncs peer computer progress and mobile read/delete back to desktop hubs', async () => {
+  const cloudDir = makeTempDir('tellme-bidir-cloud-');
+  const macDir = makeTempDir('tellme-bidir-mac-');
+  const winDir = makeTempDir('tellme-bidir-win-');
+  const token = 'bidir-secret-token-456';
+
+  const cloudHub = createTellMeServer({
+    dataDir: cloudDir,
+    port: 0,
+    host: '127.0.0.1',
+    token,
+    allowLoopbackWithoutToken: false,
+    hostAlias: 'TellMe-Cloud',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+  });
+  const { url: cloudUrl } = await cloudHub.start();
+
+  const macHub = createTellMeServer({
+    dataDir: macDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Mac-Mini',
+    os: 'darwin',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+    config: {
+      upstream: { enabled: true, pullEnabled: true, url: cloudUrl, token, timeoutMs: 2000 },
+    },
+  });
+  const winHub = createTellMeServer({
+    dataDir: winDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Win-PC',
+    os: 'win32',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+    config: {
+      upstream: { enabled: true, pullEnabled: true, url: cloudUrl, token, timeoutMs: 2000 },
+    },
+  });
+
+  const { url: macUrl } = await macHub.start();
+  const { url: winUrl } = await winHub.start();
+
+  try {
+    // Wait for both desktop hubs' downstream SSE pull to connect
+    const bothConnected = await waitFor(() => {
+      return macHub.getUpstreamStatus().pullConnected && winHub.getUpstreamStatus().pullConnected;
+    }, 3000);
+    assert.ok(bothConnected, 'Both Mac and Win hubs should connect downstream SSE to Cloud Hub');
+
+    // 1. Windows finishes a task -> Mac local hub should automatically receive it via Cloud SSE
+    const winPost = await fetch(`${winUrl}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'codex',
+        sessionId: 'win-task-1',
+        event: 'turn_completed',
+        status: 'completed',
+        title: 'Windows Build',
+        summary: 'EXE ready',
+      }),
+    });
+    assert.equal(winPost.status, 200);
+    const winSid = (await winPost.json()).sessions[0].id;
+
+    const macSawWin = await waitFor(async () => {
+      const res = await fetch(`${macUrl}/api/sessions`);
+      const data = await res.json();
+      return data.sessions.find((s) => s.id === winSid && s.host === 'Win-PC');
+    }, 3000);
+    assert.ok(macSawWin, 'Mac local hub should automatically see Windows task progress');
+    assert.equal(macSawWin.unread, true);
+
+    // 2. Mac creates a task -> Windows local hub should automatically receive it
+    const macPost = await fetch(`${macUrl}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'claude',
+        sessionId: 'mac-task-1',
+        event: 'Stop',
+        status: 'completed',
+        title: 'Mac Refactor',
+      }),
+    });
+    assert.equal(macPost.status, 200);
+    const macSid = (await macPost.json()).sessions[0].id;
+
+    const winSawMac = await waitFor(async () => {
+      const res = await fetch(`${winUrl}/api/sessions`);
+      const data = await res.json();
+      return data.sessions.find((s) => s.id === macSid && s.host === 'Mac-Mini');
+    }, 3000);
+    assert.ok(winSawMac, 'Windows local hub should automatically see Mac task progress');
+
+    // 3. Mobile marks Mac task as read on Cloud Hub -> Mac local hub should clear unread badge
+    const mobileRead = await fetch(`${cloudUrl}/api/sessions/${encodeURIComponent(macSid)}/read`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(mobileRead.status, 200);
+
+    const macCleared = await waitFor(async () => {
+      const res = await fetch(`${macUrl}/api/sessions`);
+      const data = await res.json();
+      const s = data.sessions.find((item) => item.id === macSid);
+      return s && s.unread === false;
+    }, 3000);
+    assert.ok(macCleared, 'Mobile mark-read on Cloud Hub should flow back to Mac local hub');
+  } finally {
+    await macHub.stop();
+    await winHub.stop();
+    await cloudHub.stop();
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+    fs.rmSync(macDir, { recursive: true, force: true });
+    fs.rmSync(winDir, { recursive: true, force: true });
   }
 });

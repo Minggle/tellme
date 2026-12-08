@@ -651,8 +651,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
             }
         };
 
-        // Tray context menu
-        var menu = new ContextMenuStrip();
+        // Tray context menu (clean text-only style, no icon gutter)
+        var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
         menu.Items.Add("打开紧凑面板", null, (_, _) => ShowPopup());
         _miFloat = new ToolStripMenuItem("显示桌面悬浮条") { Checked = true };
         _miFloat.Click += (_, _) =>

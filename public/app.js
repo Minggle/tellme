@@ -327,6 +327,7 @@ const els = {
   relayStatusText: document.getElementById('relay-status-text'),
   pairUpstreamSection: document.getElementById('pair-upstream-section'),
   upstreamEnabledInput: document.getElementById('upstream-enabled-input'),
+  upstreamPullInput: document.getElementById('upstream-pull-input'),
   upstreamHostInput: document.getElementById('upstream-host-input'),
   upstreamUrlInput: document.getElementById('upstream-url-input'),
   upstreamTokenInput: document.getElementById('upstream-token-input'),
@@ -1606,8 +1607,12 @@ function formatUpstreamStatus(upstream, hostAlias) {
     return '状态：未启用（填写本机显示名称、中心 Hub 地址与 Token 并勾选启用后保存）';
   }
   const parts = [`状态：🟢 已启用（本机名称：${hostAlias || '未设置'}）`];
+  if (upstream.pullEnabled) {
+    const pullBadge = upstream.pullConnected ? '🟢 已连接' : upstream.pullState === 'connecting' || upstream.pullState === 'reconnecting' ? '🟡 连接中' : '⚪ 未连接';
+    parts.push(`双向拉取：${pullBadge}`);
+  }
   if (upstream.sentCount > 0 || upstream.failedCount > 0) {
-    parts.push(`已同步 ${upstream.sentCount} 次${upstream.failedCount ? ` / 失败 ${upstream.failedCount} 次` : ''}`);
+    parts.push(`已上报 ${upstream.sentCount} 次${upstream.failedCount ? ` / 失败 ${upstream.failedCount} 次` : ''}`);
   }
   if (upstream.lastError) {
     parts.push(`最近错误：${upstream.lastError}`);
@@ -1650,6 +1655,9 @@ async function loadUpstreamSettings() {
     const upstream = data?.upstream || {};
     const hostAlias = data?.hostAlias || info?.host || '';
     els.upstreamEnabledInput.checked = Boolean(upstream.enabled);
+    if (els.upstreamPullInput) {
+      els.upstreamPullInput.checked = upstream.pullEnabled !== false;
+    }
     if (els.upstreamHostInput && !els.upstreamHostInput.matches(':focus')) {
       els.upstreamHostInput.value = hostAlias;
     }
@@ -1672,11 +1680,12 @@ async function loadUpstreamSettings() {
 
 async function saveUpstreamSettings() {
   const enabled = Boolean(els.upstreamEnabledInput?.checked);
+  const pullEnabled = els.upstreamPullInput ? Boolean(els.upstreamPullInput.checked) : true;
   const hostAlias = String(els.upstreamHostInput?.value || '').trim();
   const url = String(els.upstreamUrlInput?.value || '').trim();
   const token = String(els.upstreamTokenInput?.value || '').trim();
   try {
-    const body = { enabled, url };
+    const body = { enabled, pullEnabled, url };
     if (hostAlias) body.hostAlias = hostAlias;
     if (token) body.token = token;
     const data = await apiFetch('/api/upstream', {
@@ -1691,6 +1700,11 @@ async function saveUpstreamSettings() {
     els.upstreamStatusText.textContent = formatUpstreamStatus(data?.upstream, data?.hostAlias);
     renderUpstreamQrBlock();
     showToast('多机云端同步配置已保存', 'success', 2200);
+    if (enabled && pullEnabled) {
+      window.setTimeout(() => {
+        if (state.qrTarget === 'upstream') loadUpstreamSettings();
+      }, 1500);
+    }
   } catch (err) {
     els.upstreamStatusText.textContent = `保存失败：${err.message}`;
   }

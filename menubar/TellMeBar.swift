@@ -683,7 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         menu.addItem(openWebItem)
 
         let pairItem = NSMenuItem(
-            title: "📱 手机扫码对接",
+            title: "手机扫码对接",
             action: #selector(menuOpenPairTab),
             keyEquivalent: ""
         )
@@ -691,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         menu.addItem(pairItem)
 
         let testNotifyItem = NSMenuItem(
-            title: "🔔 发送测试通知",
+            title: "发送测试通知",
             action: #selector(menuSendTestNotification),
             keyEquivalent: ""
         )
@@ -700,7 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
         if bundledInstallerScriptPath() != nil {
             let installAdaptersItem = NSMenuItem(
-                title: "🔌 安装/修复 AI 工具适配器",
+                title: "安装/修复 AI 工具适配器",
                 action: #selector(menuInstallAdapters),
                 keyEquivalent: ""
             )
@@ -708,7 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             menu.addItem(installAdaptersItem)
 
             let launchAtLoginItem = NSMenuItem(
-                title: "🚀 开机自动启动",
+                title: "开机自动启动",
                 action: #selector(menuToggleLaunchAtLogin),
                 keyEquivalent: ""
             )
@@ -728,7 +728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         menu.addItem(.separator())
 
         let aboutItem = NSMenuItem(
-            title: "ℹ️ 关于 TellMe / 检查更新",
+            title: "关于 TellMe / 检查更新",
             action: #selector(menuOpenAbout),
             keyEquivalent: ""
         )
