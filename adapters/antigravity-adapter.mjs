@@ -295,9 +295,29 @@ export function hasPendingBackgroundTask(transcriptPath) {
       fs.closeSync(fd);
     }
 
+    const lines = tail.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const trimmed = lines[i]?.trim();
+      if (!trimmed || !trimmed.startsWith('{')) continue;
+      try {
+        const lastEntry = JSON.parse(trimmed);
+        if (
+          String(lastEntry?.status || '').trim().toUpperCase() === 'CANCELED' ||
+          (lastEntry?.type === 'GENERIC' &&
+            typeof lastEntry.content === 'string' &&
+            /\bStep was canceled\b/i.test(lastEntry.content))
+        ) {
+          return false;
+        }
+      } catch {
+        // ignore truncated JSON line
+      }
+      break;
+    }
+
     const activeTasks = new Set();
     const childConvIds = new Set();
-    for (const line of tail.split(/\r?\n/)) {
+    for (const line of lines) {
       if (!line) continue;
       if (line.includes('All your background tasks have been stopped')) {
         activeTasks.clear();
@@ -325,11 +345,13 @@ export function hasPendingBackgroundTask(transcriptPath) {
 
     // Check if any spawned Swarm worker / subagent transcript was active within the last 120s
     if (childConvIds.size > 0) {
-      const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\][^/\\]+[/\\]/i);
+      const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
       if (brainMatch) {
         const brainRoot = brainMatch[1];
+        const selfConvId = String(brainMatch[2] || '').toLowerCase();
         const now = Date.now();
         for (const cid of childConvIds) {
+          if (cid.toLowerCase() === selfConvId) continue;
           const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
           try {
             if (fs.existsSync(childLog)) {

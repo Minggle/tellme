@@ -484,4 +484,123 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       assert.deepEqual(await res.json(), { ok: false, error: 'invalid_uri' });
     }
   });
+
+  it('immediately reconciles manually canceled Antigravity sessions to idle and forwards to upstream', async () => {
+    const dataDir = makeTempDir();
+    const transcriptDir = path.join(dataDir, 'brain', '11111111-2222-3333-4444-555555555555', '.system_generated', 'logs');
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
+
+    const forwarded = [];
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+      config: {
+        upstream: {
+          enabled: true,
+          url: 'https://cloud.example.com',
+          token: 'cloud-tok',
+          pullEnabled: false,
+        },
+      },
+      upstreamFetchImpl: async (url, init) => {
+        forwarded.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    const { url } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    // Write a transcript with a previous background task AND a final CANCELED step
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv/task-1' }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'CANCELED', content: 'Step was canceled' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Ingest a running PreInvocation event from 5 seconds ago
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: '11111111-2222-3333-4444-555555555555',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Manual Stop Test',
+      summary: 'running command',
+      transcriptPath,
+      timestamp: now - 5000,
+    });
+    assert.equal(resIngest.session.status, 'running');
+
+    // Run reconciler immediately (well before the 90s stale timeout)
+    hub.reconcileStaleRunningSessions();
+
+    const updated = hub.store.getSession(resIngest.session.id);
+    assert.equal(updated.status, 'idle');
+    assert.equal(updated.lastEventType, 'session_canceled');
+    assert.equal(updated.unread, false);
+
+    // Wait briefly for FIFO upstream forwarder to deliver
+    for (let i = 0; i < 20 && forwarded.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(forwarded.length >= 1, 'Canceled reconcile must be forwarded to upstream cloud hub');
+    assert.equal(forwarded[forwarded.length - 1].body.status, 'idle');
+    assert.equal(forwarded[forwarded.length - 1].body.event, 'session_canceled');
+  });
+
+  it('does not misclassify a canceled PLANNER_RESPONSE tool call as waiting_input', async () => {
+    const dataDir = makeTempDir();
+    const transcriptPath = path.join(dataDir, 'transcript.jsonl');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELED',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: 'Deploy server' } }],
+      })}\n`,
+      'utf8',
+    );
+    // Backdate mtime by 20s so detectPendingToolApproval's 15s window would trigger if not guarded
+    const pastSec = (now - 20_000) / 1000;
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-cancel-toolcall',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Canceled Tool Call',
+      transcriptPath,
+      timestamp: now - 25_000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    const updated = hub.store.getSession(resIngest.session.id);
+    assert.equal(updated.status, 'idle');
+    assert.equal(updated.lastEventType, 'session_canceled');
+  });
 });

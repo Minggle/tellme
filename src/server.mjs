@@ -1210,19 +1210,74 @@ export function createTellMeServer(options = {}) {
     }
   });
 
+  function readTranscriptTail(filePath, maxBytes = 32768) {
+    const stat = fs.statSync(filePath);
+    const readSize = Math.min(stat.size, maxBytes);
+    if (readSize <= 0) return { stat, tail: '' };
+    const fd = fs.openSync(filePath, 'r');
+    let tail = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+      tail = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { stat, tail };
+  }
+
+  function parseLastTranscriptEntry(tail) {
+    if (!tail) return null;
+    const lines = tail.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line || !line.startsWith('{')) continue;
+      try {
+        return JSON.parse(line);
+      } catch {
+        // ignore truncated/malformed line
+      }
+    }
+    return null;
+  }
+
+  function isCanceledTranscriptEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (String(entry.status || '').trim().toUpperCase() === 'CANCELED') {
+      return true;
+    }
+    if (
+      entry.type === 'GENERIC' &&
+      typeof entry.content === 'string' &&
+      /\bStep was canceled\b/i.test(entry.content)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function detectTranscriptCanceled(filePath, session, now) {
+    try {
+      const { stat, tail } = readTranscriptTail(filePath, 32768);
+      const last = parseLastTranscriptEntry(tail);
+      if (!isCanceledTranscriptEntry(last)) return false;
+      // Avoid racing against a brand-new turn whose USER_INPUT hasn't been flushed yet
+      const idleSinceUpdate = now - (Number(session?.updatedAt) || 0);
+      if (idleSinceUpdate < 2000) return false;
+      const startedAt = Number(session?.startedAt) || 0;
+      if (startedAt > 0 && stat.mtimeMs + 2000 < startedAt) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function transcriptHasPendingBackgroundTask(filePath) {
     try {
-      const stat = fs.statSync(filePath);
-      const readSize = Math.min(stat.size, 131072);
-      if (readSize <= 0) return false;
-      const fd = fs.openSync(filePath, 'r');
-      let tail = '';
-      try {
-        const buf = Buffer.alloc(readSize);
-        fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-        tail = buf.toString('utf8');
-      } finally {
-        fs.closeSync(fd);
+      const { tail } = readTranscriptTail(filePath, 131072);
+      if (!tail) return false;
+      if (isCanceledTranscriptEntry(parseLastTranscriptEntry(tail))) {
+        return false;
       }
       const activeTasks = new Set();
       const childConvIds = new Set();
@@ -1248,11 +1303,13 @@ export function createTellMeServer(options = {}) {
       if (activeTasks.size > 0) return true;
 
       if (childConvIds.size > 0) {
-        const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\][^/\\]+[/\\]/i);
+        const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
         if (brainMatch) {
           const brainRoot = brainMatch[1];
+          const selfConvId = String(brainMatch[2] || '').toLowerCase();
           const now = Date.now();
           for (const cid of childConvIds) {
+            if (cid.toLowerCase() === selfConvId) continue;
             const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
             try {
               if (fs.existsSync(childLog) && now - fs.statSync(childLog).mtimeMs < 120_000) {
@@ -1272,23 +1329,11 @@ export function createTellMeServer(options = {}) {
 
   function detectPendingToolApproval(filePath, now) {
     try {
-      const stat = fs.statSync(filePath);
+      const { stat, tail } = readTranscriptTail(filePath, 32768);
       const quietMs = now - stat.mtimeMs;
       if (quietMs < 15_000 || quietMs > 30 * 60 * 1000) return null;
-      const readSize = Math.min(stat.size, 32768);
-      if (readSize <= 0) return null;
-      const fd = fs.openSync(filePath, 'r');
-      let tail = '';
-      try {
-        const buf = Buffer.alloc(readSize);
-        fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-        tail = buf.toString('utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      const lines = tail.split(/\r?\n/).filter((l) => l && l.trim().startsWith('{'));
-      if (lines.length === 0) return null;
-      const last = JSON.parse(lines[lines.length - 1]);
+      const last = parseLastTranscriptEntry(tail);
+      if (!last || isCanceledTranscriptEntry(last)) return null;
       if (last?.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls) && last.tool_calls.length > 0) {
         const tc = last.tool_calls[last.tool_calls.length - 1];
         const toolName = String(tc?.name || 'tool');
@@ -1326,6 +1371,33 @@ export function createTellMeServer(options = {}) {
             : s.transcriptPath;
           const targetPath = fs.existsSync(compactPath) ? compactPath : s.transcriptPath;
           if (fs.existsSync(targetPath)) {
+            // 0) Immediately reconcile manually canceled Antigravity/agy sessions (no Stop hook fires on cancel)
+            if (
+              s.status === 'running' &&
+              (s.tool === 'antigravity' || s.tool === 'agy') &&
+              detectTranscriptCanceled(targetPath, s, now)
+            ) {
+              const res = store.ingestEvent(
+                {
+                  tool: s.tool,
+                  host: s.host,
+                  hostOs: s.hostOs,
+                  sessionId: s.rawSessionId,
+                  event: 'session_canceled',
+                  status: 'idle',
+                  title: s.title,
+                  summary: s.summary,
+                  cwd: s.cwd,
+                  transcriptPath: s.transcriptPath,
+                  timestamp: now,
+                },
+                { host: s.host, hostOs: s.hostOs },
+              );
+              if (res) upstreamForwarder.forwardSessionResult(res);
+              changed += 1;
+              continue;
+            }
+
             // 1) Detect pending Antigravity tool permission / ask_question approval
             if (s.tool === 'antigravity' || s.tool === 'agy') {
               const pendingApproval = detectPendingToolApproval(targetPath, now);
@@ -1433,9 +1505,13 @@ export function createTellMeServer(options = {}) {
       macosWatcher.start();
       herdrWatcher.start();
       if (!reconcileTimer) {
+        const reconcileIntervalMs =
+          Number.isFinite(Number(options.reconcileIntervalMs)) && Number(options.reconcileIntervalMs) >= 100
+            ? Number(options.reconcileIntervalMs)
+            : 3000;
         reconcileTimer = setInterval(() => {
           reconcileStaleRunningSessions();
-        }, 6000);
+        }, reconcileIntervalMs);
         reconcileTimer.unref?.();
       }
     }
@@ -1541,6 +1617,7 @@ export function createTellMeServer(options = {}) {
     getRelayStatus: () => relayClient.getStatus(),
     getUpstreamStatus: () => upstreamForwarder.getStatus(),
     broadcast,
+    reconcileStaleRunningSessions,
     start,
     stop,
     close: stop,

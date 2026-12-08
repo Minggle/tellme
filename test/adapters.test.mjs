@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   detectAntigravityTool,
+  hasPendingBackgroundTask,
   mapAntigravityHook,
   resolveAntigravityEvent,
 } from '../adapters/antigravity-adapter.mjs';
@@ -336,6 +337,33 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
     assert.equal(resOptIn.code, 0);
     assert.equal(resOptIn.stdout, '{}\n');
     assert.equal(hub.requests.length, 1);
+  });
+
+  it('hasPendingBackgroundTask returns false when transcript ends with CANCELED or only references self conversationId', () => {
+    const dir = makeTempDir('tellme-bg-test-');
+    const selfId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const logsDir = path.join(dir, 'brain', selfId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+
+    // Case 1: Transcript mentions its own conversationId -> must NOT treat itself as an active child subagent
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${selfId}"}` })}\n`,
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    // Case 2: Transcript had a background task, then user manually canceled the session
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: self/task-1' }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'CANCELED', content: 'Step was canceled' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
 });
 
