@@ -1433,105 +1433,198 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         string? setupDownloadUrl = null;
         string? releasePageUrl = RepoUrl + "/releases/latest";
 
+        var contentWidth = S(460);
+        var statusInnerWidth = contentWidth - S(24);
+
+        using var baseFont = new Font("Microsoft YaHei UI", 9.5f);
+        using var titleFont = new Font("Microsoft YaHei UI", 14.5f, FontStyle.Bold);
         using var dlg = new Form
         {
             Text = "关于 TellMe",
-            Size = new Size(460, 320),
+            AutoScaleMode = AutoScaleMode.None,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             TopMost = true,
             BackColor = Color.White,
-            Font = new Font("Microsoft YaHei UI", 9.5f),
+            Font = baseFont,
         };
         try { dlg.Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? Application.ExecutablePath); } catch { }
+
+        var root = new TableLayoutPanel
+        {
+            Location = Point.Empty,
+            ColumnCount = 1,
+            RowCount = 6,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(S(24), S(20), S(24), S(20)),
+            Margin = new Padding(0),
+            BackColor = Color.White,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, contentWidth));
 
         var lblTitle = new Label
         {
             Text = $"TellMe  v{currentVersion}",
-            Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold),
+            Font = titleFont,
             ForeColor = Color.FromArgb(29, 29, 31),
-            Location = new Point(20, 18),
             AutoSize = true,
+            Margin = new Padding(0, 0, 0, S(4)),
         };
         var lblDesc = new Label
         {
             Text = "跨平台多 AI 工具会话进度监控与通知聚合中心",
             ForeColor = Color.FromArgb(99, 102, 106),
-            Location = new Point(20, 48),
             AutoSize = true,
+            MaximumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0, 0, 0, S(14)),
         };
 
-        var lblVersion = new Label
+        var divider = new Panel
         {
-            Text = $"当前版本：v{currentVersion}",
-            ForeColor = Color.FromArgb(29, 29, 31),
-            Location = new Point(20, 82),
-            AutoSize = true,
+            Height = 1,
+            Width = contentWidth,
+            BackColor = Color.FromArgb(229, 229, 234),
+            Margin = new Padding(0, 0, 0, S(14)),
         };
-        var lblUpdated = new Label
+
+        var infoTable = new TableLayoutPanel
         {
-            Text = $"更新时间：{buildTime}",
-            ForeColor = Color.FromArgb(29, 29, 31),
-            Location = new Point(20, 106),
+            ColumnCount = 2,
+            RowCount = 3,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0, 0, 0, S(14)),
+            Padding = new Padding(0),
+            BackColor = Color.White,
         };
-        var lblRepoPrefix = new Label
+        infoTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        infoTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+        Label MakeKeyLabel(string text) => new()
         {
-            Text = "GitHub 地址：",
-            ForeColor = Color.FromArgb(29, 29, 31),
-            Location = new Point(20, 130),
+            Text = text,
+            ForeColor = Color.FromArgb(99, 102, 106),
             AutoSize = true,
+            Margin = new Padding(0, S(3), S(8), S(3)),
+            Anchor = AnchorStyles.Left,
         };
+        Label MakeValLabel(string text) => new()
+        {
+            Text = text,
+            ForeColor = Color.FromArgb(29, 29, 31),
+            AutoSize = true,
+            Margin = new Padding(0, S(3), 0, S(3)),
+            Anchor = AnchorStyles.Left,
+        };
+
         var linkRepo = new LinkLabel
         {
             Text = RepoUrl,
-            Location = new Point(112, 130),
             AutoSize = true,
             LinkColor = Color.FromArgb(0, 122, 255),
+            ActiveLinkColor = Color.FromArgb(0, 98, 204),
+            Margin = new Padding(0, S(3), 0, S(3)),
+            Anchor = AnchorStyles.Left,
         };
         linkRepo.LinkClicked += (_, _) => OpenSafeHttpUrl(RepoUrl);
+
+        infoTable.Controls.Add(MakeKeyLabel("当前版本："), 0, 0);
+        infoTable.Controls.Add(MakeValLabel($"v{currentVersion}"), 1, 0);
+        infoTable.Controls.Add(MakeKeyLabel("更新时间："), 0, 1);
+        infoTable.Controls.Add(MakeValLabel(buildTime), 1, 1);
+        infoTable.Controls.Add(MakeKeyLabel("GitHub 地址："), 0, 2);
+        infoTable.Controls.Add(linkRepo, 1, 2);
+
+        var statusPanel = new TableLayoutPanel
+        {
+            ColumnCount = 1,
+            RowCount = 2,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, S(52)),
+            BackColor = Color.FromArgb(245, 245, 247),
+            Padding = new Padding(S(12), S(10), S(12), S(10)),
+            Margin = new Padding(0, 0, 0, S(16)),
+        };
+        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, statusInnerWidth));
 
         var lblStatus = new Label
         {
             Text = "点击「检查更新」获取 GitHub 最新版本信息。",
             ForeColor = Color.FromArgb(71, 85, 105),
-            Location = new Point(20, 166),
-            Size = new Size(406, 40),
+            AutoSize = true,
+            MaximumSize = new Size(statusInnerWidth, 0),
+            Margin = new Padding(0),
         };
 
         var progressBar = new ProgressBar
         {
-            Location = new Point(20, 210),
-            Size = new Size(404, 14),
+            Size = new Size(statusInnerWidth, S(14)),
             Style = ProgressBarStyle.Continuous,
             Visible = false,
+            Margin = new Padding(0, S(8), 0, 0),
         };
+        statusPanel.Controls.Add(lblStatus, 0, 0);
+        statusPanel.Controls.Add(progressBar, 0, 1);
+
+        var btnBar = new TableLayoutPanel
+        {
+            ColumnCount = 3,
+            RowCount = 1,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+            BackColor = Color.White,
+        };
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         var btnCheck = new Button
         {
             Text = "检查更新",
-            Location = new Point(20, 236),
-            Size = new Size(104, 32),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(S(100), S(34)),
+            Padding = new Padding(S(10), 0, S(10), 0),
             FlatStyle = FlatStyle.System,
+            Margin = new Padding(0),
         };
         var btnInstall = new Button
         {
             Text = "安装更新",
-            Location = new Point(132, 236),
-            Size = new Size(116, 32),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(S(108), S(34)),
+            Padding = new Padding(S(10), 0, S(10), 0),
             Enabled = false,
             FlatStyle = FlatStyle.System,
+            Margin = new Padding(S(10), 0, S(10), 0),
+            Anchor = AnchorStyles.Left,
         };
         var btnClose = new Button
         {
             Text = "关闭",
             DialogResult = DialogResult.Cancel,
-            Location = new Point(344, 236),
-            Size = new Size(80, 32),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(S(82), S(34)),
+            Padding = new Padding(S(10), 0, S(10), 0),
             FlatStyle = FlatStyle.System,
+            Margin = new Padding(0),
+            Anchor = AnchorStyles.Right,
         };
+        btnBar.Controls.Add(btnCheck, 0, 0);
+        btnBar.Controls.Add(btnInstall, 1, 0);
+        btnBar.Controls.Add(btnClose, 2, 0);
 
         btnCheck.Click += async (_, _) =>
         {
@@ -1674,11 +1767,13 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
         };
 
-        dlg.Controls.AddRange(new Control[]
-        {
-            lblTitle, lblDesc, lblVersion, lblUpdated, lblRepoPrefix, linkRepo,
-            lblStatus, progressBar, btnCheck, btnInstall, btnClose,
-        });
+        root.Controls.Add(lblTitle, 0, 0);
+        root.Controls.Add(lblDesc, 0, 1);
+        root.Controls.Add(divider, 0, 2);
+        root.Controls.Add(infoTable, 0, 3);
+        root.Controls.Add(statusPanel, 0, 4);
+        root.Controls.Add(btnBar, 0, 5);
+        dlg.Controls.Add(root);
         dlg.CancelButton = btnClose;
         dlg.ShowDialog();
     }
