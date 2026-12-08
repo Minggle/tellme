@@ -1788,20 +1788,12 @@ body.mode-apk .apk-keep-control {
 
   body.mode-apk #apk-refresh-btn,
   body.mode-apk #apk-scan-btn,
-  body.mode-apk #apk-settings-btn {
-    grid-column: span 2;
-    flex-direction: column;
-    gap: 1px;
-    padding: 3px 2px;
-    min-height: 34px;
-    font-size: 9.5px;
-    line-height: 1.1;
-  }
-
-  body.mode-apk #apk-refresh-btn .btn-ico,
-  body.mode-apk #apk-scan-btn .btn-ico,
-  body.mode-apk #apk-settings-btn .btn-ico {
-    font-size: 12px;
+  body.mode-apk #apk-settings-btn,
+  body.mode-apk #apk-about-btn {
+    grid-column: span 3;
+    padding: 4px 2px;
+    min-height: 27px;
+    font-size: 10px;
     line-height: 1.1;
   }
 
@@ -2027,23 +2019,20 @@ body.mode-apk .apk-keep-control {
 
   body.mode-apk .control-actions {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     width: 100%;
   }
 
-  body.mode-apk .control-actions .btn {
-    flex-direction: column;
-    gap: 1px;
-    padding: 4px 2px;
-    min-height: 36px;
-    min-width: 0;
-    font-size: 9.5px;
-    line-height: 1.1;
+  body.mode-apk #read-all-btn {
+    grid-column: span 2;
   }
 
-  body.mode-apk .control-actions .btn-ico {
-    font-size: 12px;
+  body.mode-apk .control-actions .btn {
+    padding: 5px 4px;
+    min-height: 28px;
+    min-width: 0;
+    font-size: 11px;
     line-height: 1.1;
   }
 

@@ -52,7 +52,7 @@
           <div class="segmented" role="group" aria-label="视图模式">
             <button type="button" class="seg-btn active" id="view-grouped-btn" data-view="grouped" title="按工具分组视图">按工具</button>
             <button type="button" class="seg-btn" id="view-flat-btn" data-view="flat" title="全局优先级列表视图">优先级</button>
-            <button type="button" class="seg-btn" id="view-pair-btn" data-view="pair" title="手机端 Web / APK 扫码对接">📱 手机</button>
+            <button type="button" class="seg-btn" id="view-pair-btn" data-view="pair" title="手机端 Web / APK 扫码对接">手机</button>
           </div>
 
           <div class="host-filter-wrap">
@@ -65,42 +65,39 @@
 
         <div class="control-group control-actions">
           <button type="button" class="btn btn-secondary" id="read-all-btn" title="全部标为已读">
-            <span class="btn-ico" aria-hidden="true">✓</span>
             <span class="btn-label">全部已读</span>
           </button>
 
           <button type="button" class="btn btn-secondary" id="mute-btn" aria-pressed="false" title="切换全局提示音静音">
-            <span class="btn-ico" id="mute-ico" aria-hidden="true">🔔</span>
             <span class="btn-label" id="mute-label">声音开</span>
           </button>
 
           <button type="button" class="btn btn-secondary desktop-only-control apk-keep-control" id="wakelock-btn" aria-pressed="false" title="防止屏幕息屏">
-            <span class="btn-ico" aria-hidden="true">☀️</span>
             <span class="btn-label" id="wakelock-label">常亮关</span>
           </button>
 
           <button type="button" class="btn btn-secondary apk-only-control" id="apk-refresh-btn" title="刷新看板">
-            <span class="btn-ico" aria-hidden="true">↻</span>
             <span class="btn-label">刷新</span>
           </button>
 
           <button type="button" class="btn btn-secondary apk-only-control" id="apk-scan-btn" title="扫码配对 Hub">
-            <span class="btn-ico" aria-hidden="true">📷</span>
             <span class="btn-label">扫码</span>
           </button>
 
           <button type="button" class="btn btn-secondary apk-only-control" id="apk-settings-btn" title="连接与保活设置">
-            <span class="btn-ico" aria-hidden="true">⚙️</span>
             <span class="btn-label">设置</span>
           </button>
 
+          <button type="button" class="btn btn-secondary apk-only-control" id="apk-about-btn" title="关于与检查更新">
+            <span class="btn-label">关于</span>
+          </button>
+
           <button type="button" class="btn btn-secondary desktop-only-control apk-hide-control" id="qr-btn" title="手机扫码连接（Wi-Fi / Tailscale）">
-            <span class="btn-ico" aria-hidden="true">📱</span>
             <span class="btn-label">扫码</span>
           </button>
 
-          <button type="button" class="btn btn-icon menubar-hide-control apk-hide-control" id="token-btn" title="设置访问 Token" aria-label="设置访问 Token">
-            🔑
+          <button type="button" class="btn btn-secondary menubar-hide-control apk-hide-control" id="token-btn" title="设置访问 Token" aria-label="设置访问 Token">
+            <span class="btn-label">Token</span>
           </button>
         </div>
       </div>
@@ -126,41 +123,41 @@
       <section id="pair-panel" class="pair-panel hidden" aria-label="手机端扫码对接">
         <div class="pair-card">
           <div class="pair-header">
-            <h2 class="pair-title">📱 手机端扫码对接</h2>
+            <h2 class="pair-title">手机端扫码对接</h2>
             <span class="pair-badge" id="pair-mode-badge">Web / PWA</span>
           </div>
 
           <div class="qr-tabs" role="tablist" aria-label="对接类型">
             <button type="button" class="qr-tab active" id="pair-target-web" role="tab" aria-selected="true" data-target="web">
-              🌐 Web / iPad
+              Web / iPad
             </button>
             <button type="button" class="qr-tab" id="pair-target-apk" role="tab" aria-selected="false" data-target="apk">
-              🤖 安卓 APK
+              安卓 APK
             </button>
             <button type="button" class="qr-tab" id="pair-target-relay" role="tab" aria-selected="false" data-target="relay">
-              ☁️ 远程中继
+              远程中继
             </button>
             <button type="button" class="qr-tab" id="pair-target-upstream" role="tab" aria-selected="false" data-target="upstream">
-              🖥️ 多机云端
+              多机云端
             </button>
             <button type="button" class="qr-tab" id="pair-target-bark" role="tab" aria-selected="false" data-target="bark">
-              🍎 iPad Bark
+              iPad Bark
             </button>
           </div>
 
           <div id="pair-qr-section">
             <div class="qr-tabs" role="tablist" aria-label="网络通道">
               <button type="button" class="qr-tab active" id="pair-tab-lan" role="tab" aria-selected="true" data-channel="lan">
-                📶 局域网 Wi-Fi
+                局域网 Wi-Fi
               </button>
               <button type="button" class="qr-tab" id="pair-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
-                🌐 Tailscale
+                Tailscale
               </button>
               <button type="button" class="qr-tab" id="pair-tab-relay" role="tab" aria-selected="false" data-channel="relay">
-                ☁️ 远程中继
+                远程中继
               </button>
               <button type="button" class="qr-tab" id="pair-tab-upstream" role="tab" aria-selected="false" data-channel="upstream">
-                🖥️ 云端中心 Hub
+                云端中心 Hub
               </button>
             </div>
 
@@ -177,7 +174,7 @@
               </div>
               <p class="qr-hint" id="pair-hint"></p>
               <div id="pair-apk-download" class="apk-download-block hidden">
-                <div class="apk-dl-title">📲 手机扫码直接下载安卓 APK</div>
+                <div class="apk-dl-title">手机扫码直接下载安卓 APK</div>
                 <div class="qr-box apk-dl-qr-box" id="pair-apk-dl-qr"></div>
                 <div class="apk-download-row">
                   <a
@@ -185,7 +182,7 @@
                     target="_blank"
                     rel="noopener noreferrer"
                     class="btn btn-primary btn-sm apk-dl-link"
-                  >⬇️ 下载安卓 APK（GitHub）</a>
+                  >下载安卓 APK（GitHub）</a>
                   <a
                     href="https://github.com/Minggle/tellme/releases/latest"
                     target="_blank"
@@ -199,7 +196,7 @@
 
           <div id="pair-relay-section" class="bark-form hidden">
             <p class="qr-hint">
-              通过自建 <b>Alma Relay</b>（Cloudflare Workers / Docker）建立加密出站隧道，手机无需 Tailscale 即可在公网接收 WebSocket 实时推送与锁屏通知。配置后切回「🤖 安卓 APK」或「🌐 Web / iPad」的「☁️ 远程中继」通道扫码即可一键配对。
+              通过自建 <b>Alma Relay</b>（Cloudflare Workers / Docker）建立加密出站隧道，手机无需 Tailscale 即可在公网接收 WebSocket 实时推送与锁屏通知。配置后切回「安卓 APK」或「Web / iPad」的「远程中继」通道扫码即可一键配对。
             </p>
             <label class="bark-check-row">
               <input type="checkbox" id="relay-enabled-input">
@@ -210,7 +207,7 @@
             <input type="text" id="relay-code-input" class="bark-input" placeholder="连接码（留空保存时自动生成 256 位随机码）" autocomplete="off" spellcheck="false">
             <div class="bark-actions">
               <button type="button" class="btn btn-primary btn-sm" id="relay-save-btn">保存并连接</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="relay-regen-btn">🔄 重置连接码</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="relay-regen-btn">重置连接码</button>
               <button type="button" class="btn btn-secondary btn-sm" id="relay-refresh-btn">刷新状态</button>
             </div>
             <p class="qr-hint" id="relay-status-text"></p>
@@ -233,15 +230,15 @@
             <input type="password" id="upstream-token-input" class="bark-input" placeholder="中心 Hub 访问 Token（TELLME_TOKEN）" autocomplete="off" spellcheck="false">
             <div class="bark-actions">
               <button type="button" class="btn btn-primary btn-sm" id="upstream-save-btn">保存并启用</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="upstream-test-btn">🔍 测试连通</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="upstream-test-btn">测试连通</button>
             </div>
             <p class="qr-hint" id="upstream-status-text"></p>
 
             <div id="upstream-qr-block" class="apk-download-block hidden">
-              <div class="apk-dl-title">📱 手机扫码直连云端中心 Hub（同时监控多台电脑）</div>
+              <div class="apk-dl-title">手机扫码直连云端中心 Hub（同时监控多台电脑）</div>
               <div class="qr-subtabs" id="upstream-qr-mode-tabs">
-                <button type="button" class="qr-subtab active" data-upstream-qr-mode="apk">🤖 安卓 APK 扫码</button>
-                <button type="button" class="qr-subtab" data-upstream-qr-mode="web">🌐 Web / iPad 扫码</button>
+                <button type="button" class="qr-subtab active" data-upstream-qr-mode="apk">安卓 APK 扫码</button>
+                <button type="button" class="qr-subtab" data-upstream-qr-mode="web">Web / iPad 扫码</button>
               </div>
               <div class="qr-box pair-qr-box" id="upstream-qr-svg"></div>
               <div class="qr-url-row">
@@ -262,7 +259,7 @@
             <input type="text" id="bark-url-input" class="bark-input" placeholder="https://api.day.app/你的Key 或直接填 Key">
             <div class="bark-actions">
               <button type="button" class="btn btn-primary btn-sm" id="bark-save-btn">保存配置</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="bark-test-btn">🔔 发送测试推送</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="bark-test-btn">发送测试推送</button>
             </div>
             <p class="qr-hint" id="bark-status-text"></p>
           </div>
@@ -273,19 +270,15 @@
     <!-- Mobile Portrait Sticky Bottom Action Bar (<480px, hidden in menubar mode) -->
     <nav class="mobile-dock" aria-label="快捷操作栏">
       <button type="button" class="dock-btn" id="dock-read-all-btn">
-        <span class="dock-ico">✓</span>
         <span class="dock-txt">全部已读</span>
       </button>
       <button type="button" class="dock-btn" id="dock-mute-btn" aria-pressed="false">
-        <span class="dock-ico" id="dock-mute-ico">🔔</span>
         <span class="dock-txt" id="dock-mute-txt">声音</span>
       </button>
       <button type="button" class="dock-btn" id="dock-wakelock-btn" aria-pressed="false">
-        <span class="dock-ico">☀️</span>
         <span class="dock-txt" id="dock-wakelock-txt">常亮</span>
       </button>
       <button type="button" class="dock-btn" id="dock-qr-btn">
-        <span class="dock-ico">📱</span>
         <span class="dock-txt">扫码</span>
       </button>
     </nav>
@@ -301,16 +294,16 @@
 
       <div class="qr-tabs" role="tablist" aria-label="网络通道切换">
         <button type="button" class="qr-tab active" id="qr-tab-lan" role="tab" aria-selected="true" data-channel="lan">
-          📶 局域网 Wi-Fi
+          局域网 Wi-Fi
         </button>
         <button type="button" class="qr-tab" id="qr-tab-tailscale" role="tab" aria-selected="false" data-channel="tailscale">
-          🌐 Tailscale
+          Tailscale
         </button>
         <button type="button" class="qr-tab" id="qr-tab-relay" role="tab" aria-selected="false" data-channel="relay">
-          ☁️ 远程中继
+          远程中继
         </button>
         <button type="button" class="qr-tab" id="qr-tab-upstream" role="tab" aria-selected="false" data-channel="upstream">
-          🖥️ 云端中心 Hub
+          云端中心 Hub
         </button>
       </div>
 

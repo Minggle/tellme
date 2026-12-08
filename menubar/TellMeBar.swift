@@ -542,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private func updateStatusDisplay() {
         guard let button = statusItem.button else { return }
         let baseTitle = counts.menuBarTitle
-        button.title = isMuted ? "\(baseTitle) 🔇" : baseTitle
+        button.title = isMuted ? "\(baseTitle) (静音)" : baseTitle
 
         let pinText = isPinned ? "已钉住" : "悬停模式"
         let connText = sseConnected ? "已连接" : "重连中"

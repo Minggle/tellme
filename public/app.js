@@ -365,6 +365,7 @@ const els = {
   apkRefreshBtn: document.getElementById('apk-refresh-btn'),
   apkScanBtn: document.getElementById('apk-scan-btn'),
   apkSettingsBtn: document.getElementById('apk-settings-btn'),
+  apkAboutBtn: document.getElementById('apk-about-btn'),
   qrBtn: document.getElementById('qr-btn'),
   tokenBtn: document.getElementById('token-btn'),
   dockReadAllBtn: document.getElementById('dock-read-all-btn'),
@@ -977,13 +978,13 @@ function renderControls() {
   const muted = Boolean(state.muted);
   els.muteBtn.setAttribute('aria-pressed', String(muted));
   els.muteBtn.classList.toggle('is-muted', muted);
-  els.muteIco.textContent = muted ? '🔇' : '🔔';
+  if (els.muteIco) els.muteIco.textContent = '';
   els.muteLabel.textContent = muted ? '已静音' : '声音开';
 
   if (els.dockMuteBtn) {
     els.dockMuteBtn.setAttribute('aria-pressed', String(muted));
     els.dockMuteBtn.classList.toggle('is-muted', muted);
-    els.dockMuteIco.textContent = muted ? '🔇' : '🔔';
+    if (els.dockMuteIco) els.dockMuteIco.textContent = '';
     els.dockMuteTxt.textContent = muted ? '已静音' : '声音';
   }
 
@@ -1362,7 +1363,7 @@ function getActiveQrUrl() {
     }
     return {
       url: '',
-      reason: '尚未启用 Alma Relay 远程中继，请先切换到「☁️ 远程中继」填写中继地址与密钥',
+      reason: '尚未启用 Alma Relay 远程中继，请先切换到「远程中继」填写中继地址与密钥',
     };
   }
 
@@ -1375,7 +1376,7 @@ function getActiveQrUrl() {
     }
     return {
       url: '',
-      reason: '尚未启用多机云端中心 Hub，请先切换到「🖥️ 多机云端」填写中心 Hub 地址与 Token',
+      reason: '尚未启用多机云端中心 Hub，请先切换到「多机云端」填写中心 Hub 地址与 Token',
     };
   }
 
@@ -1725,12 +1726,12 @@ async function testUpstreamSettings() {
     });
     if (res?.ok) {
       const hostName = res.health?.host || 'Cloud Hub';
-      els.upstreamStatusText.textContent = `✅ 连接并鉴权成功！（${hostName} · 延迟 ${res.latencyMs || 0}ms）`;
+      els.upstreamStatusText.textContent = `连接并鉴权成功！（${hostName} · 延迟 ${res.latencyMs || 0}ms）`;
     } else {
-      els.upstreamStatusText.textContent = `❌ 连接失败：${res?.error || '请检查地址和 Token'}`;
+      els.upstreamStatusText.textContent = `连接失败：${res?.error || '请检查地址和 Token'}`;
     }
   } catch (err) {
-    els.upstreamStatusText.textContent = `❌ 连接失败：${err.message}`;
+    els.upstreamStatusText.textContent = `连接失败：${err.message}`;
   } finally {
     els.upstreamTestBtn.disabled = false;
   }
@@ -1786,12 +1787,12 @@ async function sendBarkTest() {
       body: JSON.stringify({ url, dashboardUrl: dashUrl || '' }),
     });
     if (res?.ok) {
-      els.barkStatusText.textContent = '✅ 测试通知已发出，请查看您的 iPad / iPhone！';
+      els.barkStatusText.textContent = '测试通知已发出，请查看您的 iPad / iPhone！';
     } else {
-      els.barkStatusText.textContent = '❌ 推送失败，请检查 Bark 地址或 Key 是否正确。';
+      els.barkStatusText.textContent = '推送失败，请检查 Bark 地址或 Key 是否正确。';
     }
   } catch (err) {
-    els.barkStatusText.textContent = `❌ 推送失败：${err.message}`;
+    els.barkStatusText.textContent = `推送失败：${err.message}`;
   } finally {
     els.barkTestBtn.disabled = false;
   }
@@ -2110,6 +2111,16 @@ if (els.apkSettingsBtn) {
       window.TellMeAndroid.openSettings();
     } else {
       openTokenModal(false);
+    }
+  });
+}
+
+if (els.apkAboutBtn) {
+  els.apkAboutBtn.addEventListener('click', () => {
+    if (window.TellMeAndroid && typeof window.TellMeAndroid.openAbout === 'function') {
+      window.TellMeAndroid.openAbout();
+    } else {
+      window.open('https://github.com/Minggle/tellme/releases/latest', '_blank', 'noopener,noreferrer');
     }
   });
 }

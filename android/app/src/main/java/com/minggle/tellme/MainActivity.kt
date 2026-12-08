@@ -6,10 +6,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
@@ -28,6 +30,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -35,14 +38,24 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: TellMePrefs
@@ -54,6 +67,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lanDiscovery: LanDiscoveryHelper
     private var hasWebError: Boolean = false
     private var webUiReady: Boolean = false
+    private var pendingInstallApkFile: File? = null
+
+    private val updateHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private val unknownSourcesLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val apk = pendingInstallApkFile
+            if (apk != null && apk.exists()) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                    pendingInstallApkFile = null
+                    launchApkInstaller(apk)
+                } else {
+                    Toast.makeText(this, "未授予安装未知应用权限，请在授权后重试安装", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -158,11 +194,15 @@ class MainActivity : AppCompatActivity() {
         val btnSettings = makeTopPill("设置", "#E6F7EC", "#1F8B4C", 6).apply {
             setOnClickListener { showSettingsDialog() }
         }
+        val btnAbout = makeTopPill("关于", "#F2F2F7", "#1D1D1F", 6).apply {
+            setOnClickListener { showAboutDialog() }
+        }
 
         topBar.addView(statusLabel)
         topBar.addView(btnQr)
         topBar.addView(btnRefresh)
         topBar.addView(btnSettings)
+        topBar.addView(btnAbout)
 
         topBarDivider = View(this).apply {
             setBackgroundColor(Color.parseColor("#E5E5EA"))
@@ -512,6 +552,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun openAbout() {
+            runOnUiThread { showAboutDialog() }
+        }
+
+        @JavascriptInterface
         fun scanQr() {
             runOnUiThread { launchQrScanner() }
         }
@@ -556,7 +601,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val relaySectionTitle = TextView(this).apply {
-            text = "☁️ 或使用 Alma Relay 远程中继（填写后自动组合地址）"
+            text = "或使用 Alma Relay 远程中继（填写后自动组合地址）"
             textSize = 12f
             setTextColor(Color.parseColor("#6E6E73"))
             setPadding(0, dp(10), 0, dp(2))
@@ -569,7 +614,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val relayCodeInput = EditText(this).apply {
-            hint = "中继连接码（从桌面端「☁️ 远程中继」复制或扫码自动填入）"
+            hint = "中继连接码（从桌面端「远程中继」复制或扫码自动填入）"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setText(relayParts?.second.orEmpty())
         }
@@ -677,7 +722,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnScanQr = Button(this).apply {
-            text = "📷 扫码配对"
+            text = "扫码配对"
             textSize = 12f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#2563EB"))
@@ -708,6 +753,9 @@ class MainActivity : AppCompatActivity() {
                 syncBackgroundService()
                 loadDashboard()
             }
+            .setNeutralButton("关于 / 更新") { _, _ ->
+                showAboutDialog()
+            }
             .setNegativeButton("取消", null)
             .create()
 
@@ -718,5 +766,360 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun showAboutDialog() {
+        val currentVersion = BuildConfig.VERSION_NAME
+        val currentCode = BuildConfig.VERSION_CODE
+        val buildDate = BuildConfig.BUILD_DATE
+        val repoUrl = REPO_URL
+
+        var latestTag = ""
+        var apkDownloadUrl = ""
+        var releaseHtmlUrl = "$REPO_URL/releases/latest"
+
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+        }
+        scroll.addView(container)
+
+        val titleView = TextView(this).apply {
+            text = "TellMe  v$currentVersion"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1D1D1F"))
+        }
+
+        val subView = TextView(this).apply {
+            text = "跨平台多 AI 工具会话进度监控与通知聚合中心"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#6E6E73"))
+            setPadding(0, dp(4), 0, dp(12))
+        }
+
+        val verView = TextView(this).apply {
+            text = "当前版本：v$currentVersion (Build $currentCode)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#1D1D1F"))
+            setPadding(0, dp(2), 0, dp(2))
+        }
+
+        val dateView = TextView(this).apply {
+            text = "构建时间：$buildDate"
+            textSize = 13f
+            setTextColor(Color.parseColor("#1D1D1F"))
+            setPadding(0, dp(2), 0, dp(2))
+        }
+
+        val repoView = TextView(this).apply {
+            text = "GitHub 地址：$repoUrl"
+            textSize = 13f
+            setTextColor(Color.parseColor("#007AFF"))
+            setPadding(0, dp(4), 0, dp(12))
+            setOnClickListener {
+                openExternalUrl(repoUrl)
+            }
+        }
+
+        val statusView = TextView(this).apply {
+            text = "点击「检查更新」获取 GitHub 最新版本信息。"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#6E6E73"))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+
+        val btnCheck = Button(this).apply {
+            text = "检查更新"
+            textSize = 12.5f
+            isAllCaps = false
+        }
+
+        val btnInstall = Button(this).apply {
+            text = "下载并安装"
+            textSize = 12.5f
+            isAllCaps = false
+            isEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+
+        btnRow.addView(btnCheck)
+        btnRow.addView(btnInstall)
+
+        container.addView(titleView)
+        container.addView(subView)
+        container.addView(verView)
+        container.addView(dateView)
+        container.addView(repoView)
+        container.addView(statusView)
+        container.addView(progressBar)
+        container.addView(btnRow)
+
+        btnCheck.setOnClickListener {
+            btnCheck.isEnabled = false
+            btnInstall.isEnabled = false
+            progressBar.visibility = View.GONE
+            statusView.setTextColor(Color.parseColor("#6E6E73"))
+            statusView.text = "正在连接 GitHub 检查最新版本…"
+
+            Thread {
+                try {
+                    val req = Request.Builder()
+                        .url(LATEST_RELEASE_API)
+                        .header("User-Agent", "TellMe-Android/$currentVersion")
+                        .header("Accept", "application/vnd.github+json")
+                        .build()
+                    val bodyStr = updateHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("GitHub API 返回 HTTP ${resp.code}")
+                        }
+                        resp.body?.string().orEmpty()
+                    }
+                    val obj = JSONObject(bodyStr)
+                    val tag = obj.optString("tag_name", "").trim()
+                    val htmlUrl = obj.optString("html_url", "").trim().ifEmpty { "$REPO_URL/releases/latest" }
+                    val publishedText = formatIsoDate(obj.optString("published_at", ""))
+
+                    var foundApk = ""
+                    var fallbackApk = ""
+                    val assets = obj.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(i) ?: continue
+                            val name = asset.optString("name", "").lowercase(Locale.US)
+                            val dl = asset.optString("browser_download_url", "").trim()
+                            if (dl.isEmpty() || !name.endsWith(".apk")) continue
+                            if (name.startsWith("tellme-android")) {
+                                foundApk = dl
+                                break
+                            }
+                            if (fallbackApk.isEmpty()) {
+                                fallbackApk = dl
+                            }
+                        }
+                    }
+                    val resolvedApk = foundApk.ifEmpty { fallbackApk }
+
+                    runOnUiThread {
+                        latestTag = tag
+                        releaseHtmlUrl = htmlUrl
+                        apkDownloadUrl = resolvedApk
+                        btnCheck.isEnabled = true
+
+                        if (tag.isEmpty()) {
+                            statusView.setTextColor(Color.parseColor("#D97706"))
+                            statusView.text = "未获取到有效版本号，可点击上方 GitHub 地址查看。"
+                            btnInstall.text = "打开发布页"
+                            btnInstall.isEnabled = true
+                        } else if (compareSemVer(tag, currentVersion) > 0) {
+                            statusView.setTextColor(Color.parseColor("#1F8B4C"))
+                            statusView.text = if (resolvedApk.isNotEmpty()) {
+                                "发现新版本 $tag（发布于 $publishedText），点击「下载并安装」更新。"
+                            } else {
+                                "发现新版本 $tag（发布于 $publishedText），当前发布页暂无 APK 附件，可点击打开查看。"
+                            }
+                            btnInstall.text = if (resolvedApk.isNotEmpty()) "下载并安装 ($tag)" else "打开发布页"
+                            btnInstall.isEnabled = true
+                        } else {
+                            statusView.setTextColor(Color.parseColor("#007AFF"))
+                            statusView.text = "当前已是最新版本（$tag · 发布于 $publishedText）。"
+                            btnInstall.text = if (resolvedApk.isNotEmpty()) "重新安装" else "打开发布页"
+                            btnInstall.isEnabled = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        btnCheck.isEnabled = true
+                        statusView.setTextColor(Color.parseColor("#DC2626"))
+                        statusView.text = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
+                    }
+                }
+            }.start()
+        }
+
+        btnInstall.setOnClickListener {
+            val dlUrl = apkDownloadUrl
+            if (dlUrl.isEmpty()) {
+                openExternalUrl(releaseHtmlUrl)
+                return@setOnClickListener
+            }
+
+            btnCheck.isEnabled = false
+            btnInstall.isEnabled = false
+            progressBar.visibility = View.VISIBLE
+            progressBar.isIndeterminate = true
+            statusView.setTextColor(Color.parseColor("#007AFF"))
+            statusView.text = "正在下载 TellMe-Android${if (latestTag.isNotEmpty()) "-$latestTag" else ""}.apk…"
+
+            Thread {
+                try {
+                    val req = Request.Builder()
+                        .url(dlUrl)
+                        .header("User-Agent", "TellMe-Android/$currentVersion")
+                        .build()
+                    val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                    val apkFile = File(updatesDir, "TellMe-Android-latest.apk")
+
+                    updateHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("下载失败 (HTTP ${resp.code})")
+                        }
+                        val body = resp.body ?: throw IllegalStateException("响应内容为空")
+                        val totalBytes = body.contentLength()
+                        val input = body.byteStream()
+                        FileOutputStream(apkFile).use { output ->
+                            val buf = ByteArray(8192)
+                            var downloaded = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                if (totalBytes > 0) {
+                                    val pct = ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        runOnUiThread {
+                                            progressBar.isIndeterminate = false
+                                            progressBar.progress = pct
+                                            statusView.text = "正在下载更新包… $pct%"
+                                        }
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    runOnUiThread {
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = 100
+                        statusView.setTextColor(Color.parseColor("#1F8B4C"))
+                        statusView.text = "下载完成，正在拉起系统安装界面…"
+                        btnCheck.isEnabled = true
+                        btnInstall.isEnabled = true
+                        installDownloadedApk(apkFile)
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        progressBar.visibility = View.GONE
+                        btnCheck.isEnabled = true
+                        btnInstall.isEnabled = true
+                        statusView.setTextColor(Color.parseColor("#DC2626"))
+                        statusView.text = "下载更新失败：${e.message ?: e.javaClass.simpleName}"
+                    }
+                }
+            }.start()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("关于 TellMe")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun installDownloadedApk(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = apkFile
+            Toast.makeText(this, "请先允许 TellMe 安装未知应用，授权后将自动继续安装", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            unknownSourcesLauncher.launch(intent)
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "无法启动安装器：${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openExternalUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            Toast.makeText(this, "无法打开链接：$url", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun compareSemVer(a: String, b: String): Int {
+        fun parse(raw: String): IntArray {
+            var s = raw.trim()
+            if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1)
+            val dash = s.indexOf('-')
+            if (dash >= 0) s = s.substring(0, dash)
+            val parts = s.split('.').map { it.toIntOrNull() ?: 0 }
+            return intArrayOf(
+                parts.getOrElse(0) { 0 },
+                parts.getOrElse(1) { 0 },
+                parts.getOrElse(2) { 0 }
+            )
+        }
+        val pa = parse(a)
+        val pb = parse(b)
+        for (i in 0 until 3) {
+            if (pa[i] != pb[i]) return if (pa[i] < pb[i]) -1 else 1
+        }
+        return 0
+    }
+
+    private fun formatIsoDate(raw: String): String {
+        if (raw.isBlank()) return "未知时间"
+        return try {
+            val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val date = parser.parse(raw.trim()) ?: return raw
+            val out = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+            out.format(date)
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val REPO_URL = "https://github.com/Minggle/tellme"
+        private const val LATEST_RELEASE_API = "https://api.github.com/repos/Minggle/tellme/releases/latest"
+    }
 }

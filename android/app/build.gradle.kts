@@ -1,7 +1,12 @@
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val buildDateStr: String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 
 android {
     namespace = "com.minggle.tellme"
@@ -13,6 +18,11 @@ android {
         targetSdk = 35
         versionCode = 4
         versionName = "0.0.4"
+        buildConfigField("String", "BUILD_DATE", "\"$buildDateStr\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {
