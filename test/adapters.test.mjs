@@ -364,6 +364,113 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
       'utf8',
     );
     assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    // Case 3: Background task text inside PLANNER_RESPONSE, read_file, or run_command output must NOT trigger false positive
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: "Tool is running as a background task with task id: fake/task-1'",
+          tool_calls: [{ name: 'edit_file', args: { Replacement: 'Tool is running as a background task with task id: fake/task-2' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-08T11:00:00+08:00\nShowing lines 1-20 of 20\n1: Tool is running as a background task with task id: fake/task-3',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-08T11:00:01+08:00\nCommand exited with code 0.\n\nCommand output:\nTool is running as a background task with task id: fake/task-4',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'All done!',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    // Case 4: Real background task started in GENERIC header -> true until finished in SYSTEM_MESSAGE
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Created At: 2026-12-08T11:00:00+08:00\nTool is running as a background task with task id: ${selfId}/task-9\nTask Description: build`,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 2,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `Task id "${selfId}/task-9" finished with result: ok`,
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    // Case 5: Spawned subagent that just finished (mtime < 120s, ends with DONE PLANNER_RESPONSE) -> false;
+    //         Spawned subagent still executing tools -> true
+    const childId = '11111111-2222-3333-4444-555555555555';
+    const childLogsDir = path.join(dir, 'brain', childId, '.system_generated', 'logs');
+    fs.mkdirSync(childLogsDir, { recursive: true });
+    const childTranscript = path.join(childLogsDir, 'transcript.jsonl');
+
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Created At: 2026-12-08T11:00:00+08:00\nCreated the following subagent:\n{\n  "conversationId": "${childId}"\n}`,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Child still running (has tool_calls) -> true
+    fs.writeFileSync(
+      childTranscript,
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: {} }],
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    // Child finished final response (no tool_calls) -> false even though mtime is fresh
+    fs.appendFileSync(
+      childTranscript,
+      `${JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Subagent finished report.',
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
 });
 

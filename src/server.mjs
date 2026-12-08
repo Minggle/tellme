@@ -1272,6 +1272,35 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  function isCompletedPlannerResponse(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.type !== 'PLANNER_RESPONSE') return false;
+    if (String(entry.status || '').trim().toUpperCase() !== 'DONE') return false;
+    return !Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0;
+  }
+
+  function extractGenericSystemHeader(content) {
+    if (!content || typeof content !== 'string') return '';
+    if (/(?:^|\n)Showing lines \d+-\d+ of \d+/.test(content)) return '';
+    const cutIdx = content.search(/\r?\n(?:Command output|Log output):/);
+    return cutIdx >= 0 ? content.slice(0, cutIdx) : content;
+  }
+
+  function isChildTranscriptActive(childLog, now) {
+    try {
+      if (!fs.existsSync(childLog)) return false;
+      const { stat, tail } = readTranscriptTail(childLog, 32768);
+      if (now - stat.mtimeMs >= 120_000) return false;
+      const last = parseLastTranscriptEntry(tail);
+      if (isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function transcriptHasPendingBackgroundTask(filePath) {
     try {
       const { tail } = readTranscriptTail(filePath, 131072);
@@ -1282,22 +1311,46 @@ export function createTellMeServer(options = {}) {
       const activeTasks = new Set();
       const childConvIds = new Set();
       for (const line of tail.split(/\r?\n/)) {
-        if (!line) continue;
-        if (line.includes('All your background tasks have been stopped')) {
-          activeTasks.clear();
+        const trimmed = line?.trim();
+        if (!trimmed || !trimmed.startsWith('{')) continue;
+        let entry;
+        try {
+          entry = JSON.parse(trimmed);
+        } catch {
           continue;
         }
-        for (const m of line.matchAll(/Tool is running as a background task with task id:\s*([^\s"\\]+)/g)) {
-          if (m[1]) activeTasks.add(m[1]);
+        if (!entry || typeof entry.content !== 'string') continue;
+
+        if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
+          if (entry.content.includes('All your background tasks have been stopped')) {
+            activeTasks.clear();
+            continue;
+          }
+          for (const m of entry.content.matchAll(
+            /Task id "([^"]+)" (?:finished|was canceled|canceled|failed|stopped|killed)/g,
+          )) {
+            if (m[1]) activeTasks.delete(m[1]);
+          }
         }
-        for (const m of line.matchAll(/Task id \\?"([^"\\]+)\\?" (?:finished|was canceled|failed)/g)) {
-          if (m[1]) activeTasks.delete(m[1]);
-        }
-        for (const m of line.matchAll(/\\?"status\\?"\s*:\s*\\?"added\\?"[^}]*\\?"conversation_id\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi)) {
-          if (m[1]) childConvIds.add(m[1]);
-        }
-        for (const m of line.matchAll(/\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi)) {
-          if (m[1]) childConvIds.add(m[1]);
+
+        if (entry.type === 'GENERIC') {
+          const header = extractGenericSystemHeader(entry.content);
+          if (!header) continue;
+          for (const m of header.matchAll(
+            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)/g,
+          )) {
+            if (m[1]) activeTasks.add(m[1]);
+          }
+          for (const m of header.matchAll(
+            /"status"\s*:\s*"added"[^}]*"conversation_id"\s*:\s*"([0-9a-f-]{36})"/gi,
+          )) {
+            if (m[1]) childConvIds.add(m[1]);
+          }
+          for (const m of header.matchAll(
+            /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/gi,
+          )) {
+            if (m[1]) childConvIds.add(m[1]);
+          }
         }
       }
       if (activeTasks.size > 0) return true;
@@ -1311,12 +1364,8 @@ export function createTellMeServer(options = {}) {
           for (const cid of childConvIds) {
             if (cid.toLowerCase() === selfConvId) continue;
             const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-            try {
-              if (fs.existsSync(childLog) && now - fs.statSync(childLog).mtimeMs < 120_000) {
-                return true;
-              }
-            } catch {
-              // ignore
+            if (isChildTranscriptActive(childLog, now)) {
+              return true;
             }
           }
         }
@@ -1354,6 +1403,50 @@ export function createTellMeServer(options = {}) {
     }
   }
 
+  function readAntigravityLastUserViewMs(sessionId, transcriptPath = '') {
+    if (!sessionId || typeof sessionId !== 'string') return 0;
+    const candidates = [];
+    if (transcriptPath && typeof transcriptPath === 'string') {
+      const rootMatch = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
+      if (rootMatch) {
+        candidates.push(path.join(rootMatch[1], 'annotations', `${sessionId}.pbtxt`));
+      }
+      const brainMatch = transcriptPath.match(/^(.*)[/\\]brain[/\\]/i);
+      if (brainMatch) {
+        candidates.push(path.join(brainMatch[1], 'annotations', `${sessionId}.pbtxt`));
+      }
+    }
+    const home = os.homedir();
+    if (home) {
+      candidates.push(path.join(home, '.gemini', 'antigravity', 'annotations', `${sessionId}.pbtxt`));
+      candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'annotations', `${sessionId}.pbtxt`));
+      candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'annotations', `${sessionId}.pbtxt`));
+    }
+
+    const seen = new Set();
+    for (const filePath of candidates) {
+      if (seen.has(filePath)) continue;
+      seen.add(filePath);
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const text = fs.readFileSync(filePath, 'utf8');
+        const block = text.match(/\blast_user_view_time\s*:\s*\{([^}]*)\}/);
+        if (!block) continue;
+        const secMatch = block[1].match(/\bseconds\s*:\s*(\d+)/);
+        if (!secMatch) continue;
+        const seconds = Number(secMatch[1]);
+        const nanosMatch = block[1].match(/\bnanos\s*:\s*(\d+)/);
+        const nanos = nanosMatch ? Number(nanosMatch[1]) : 0;
+        if (Number.isFinite(seconds) && seconds > 0) {
+          return seconds * 1000 + Math.floor((Number.isFinite(nanos) ? nanos : 0) / 1e6);
+        }
+      } catch {
+        // ignore unreadable annotation file
+      }
+    }
+    return 0;
+  }
+
   function reconcileStaleRunningSessions() {
     try {
       const sessions = store.listSessions({ view: 'flat' });
@@ -1362,6 +1455,25 @@ export function createTellMeServer(options = {}) {
       const localHost = getEffectiveHostAlias();
       for (const s of sessions) {
         if (s.host !== localHost) continue;
+
+        // Auto-mark unread completed/error Antigravity sessions as read once viewed in the tool
+        if (
+          s.unread &&
+          (s.status === 'completed' || s.status === 'error') &&
+          (s.tool === 'antigravity' || s.tool === 'agy')
+        ) {
+          const lastViewMs = readAntigravityLastUserViewMs(s.rawSessionId, s.transcriptPath);
+          const refMs = Number(s.completedAt) || Number(s.updatedAt) || 0;
+          if (refMs > 0 && lastViewMs > refMs) {
+            const updated = store.markRead(s.id);
+            if (updated) {
+              upstreamForwarder.forwardMarkRead(updated.id);
+              changed += 1;
+            }
+          }
+          continue;
+        }
+
         if (s.status !== 'running' && s.status !== 'idle') continue;
         const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
 
@@ -1430,7 +1542,7 @@ export function createTellMeServer(options = {}) {
             // 2) Reconcile stale running sessions (while protecting active background tasks & Swarm workers)
             let isStale = false;
             try {
-              const stat = fs.statSync(targetPath);
+              const { stat, tail } = readTranscriptTail(targetPath, 32768);
               const quietMs = now - stat.mtimeMs;
               const hasBg = transcriptHasPendingBackgroundTask(targetPath);
               if (hasBg) {
@@ -1439,6 +1551,16 @@ export function createTellMeServer(options = {}) {
                 }
               } else if (quietMs > 90_000 && idleSinceUpdate > 90_000) {
                 isStale = true;
+              } else if (
+                (s.tool === 'antigravity' || s.tool === 'agy') &&
+                quietMs >= 15_000 &&
+                idleSinceUpdate >= 15_000
+              ) {
+                const startedAt = Number(s.startedAt) || 0;
+                const notFromPreviousTurn = !(startedAt > 0 && stat.mtimeMs + 2000 < startedAt);
+                if (notFromPreviousTurn && isCompletedPlannerResponse(parseLastTranscriptEntry(tail))) {
+                  isStale = true;
+                }
               }
             } catch {
               // ignore stat failure

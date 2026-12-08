@@ -274,6 +274,76 @@ export function readLastTurnSummary(transcriptPath) {
   }
 }
 
+function parseLastTranscriptEntry(tail) {
+  if (!tail) return null;
+  const lines = tail.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]?.trim();
+    if (!trimmed || !trimmed.startsWith('{')) continue;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      // ignore truncated JSON line
+    }
+  }
+  return null;
+}
+
+function isCanceledTranscriptEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (String(entry.status || '').trim().toUpperCase() === 'CANCELED') {
+    return true;
+  }
+  if (
+    entry.type === 'GENERIC' &&
+    typeof entry.content === 'string' &&
+    /\bStep was canceled\b/i.test(entry.content)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCompletedPlannerResponse(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.type !== 'PLANNER_RESPONSE') return false;
+  if (String(entry.status || '').trim().toUpperCase() !== 'DONE') return false;
+  return !Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0;
+}
+
+function extractGenericSystemHeader(content) {
+  if (!content || typeof content !== 'string') return '';
+  if (/(?:^|\n)Showing lines \d+-\d+ of \d+/.test(content)) return '';
+  const cutIdx = content.search(/\r?\n(?:Command output|Log output):/);
+  return cutIdx >= 0 ? content.slice(0, cutIdx) : content;
+}
+
+function isChildTranscriptActive(childLog, now) {
+  try {
+    if (!fs.existsSync(childLog)) return false;
+    const cStat = fs.statSync(childLog);
+    if (now - cStat.mtimeMs >= 120_000) return false;
+    const readSize = Math.min(cStat.size, 32768);
+    if (readSize <= 0) return true;
+    const fd = fs.openSync(childLog, 'r');
+    let tail = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, cStat.size - readSize);
+      tail = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const last = parseLastTranscriptEntry(tail);
+    if (isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function hasPendingBackgroundTask(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return false;
   const target = transcriptPath.endsWith('transcript_full.jsonl')
@@ -295,55 +365,63 @@ export function hasPendingBackgroundTask(transcriptPath) {
       fs.closeSync(fd);
     }
 
-    const lines = tail.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const trimmed = lines[i]?.trim();
-      if (!trimmed || !trimmed.startsWith('{')) continue;
-      try {
-        const lastEntry = JSON.parse(trimmed);
-        if (
-          String(lastEntry?.status || '').trim().toUpperCase() === 'CANCELED' ||
-          (lastEntry?.type === 'GENERIC' &&
-            typeof lastEntry.content === 'string' &&
-            /\bStep was canceled\b/i.test(lastEntry.content))
-        ) {
-          return false;
-        }
-      } catch {
-        // ignore truncated JSON line
-      }
-      break;
+    if (isCanceledTranscriptEntry(parseLastTranscriptEntry(tail))) {
+      return false;
     }
 
+    const lines = tail.split(/\r?\n/);
     const activeTasks = new Set();
     const childConvIds = new Set();
     for (const line of lines) {
-      if (!line) continue;
-      if (line.includes('All your background tasks have been stopped')) {
-        activeTasks.clear();
+      const trimmed = line?.trim();
+      if (!trimmed || !trimmed.startsWith('{')) continue;
+      let entry;
+      try {
+        entry = JSON.parse(trimmed);
+      } catch {
         continue;
       }
-      const startedMatches = line.matchAll(/Tool is running as a background task with task id:\s*([^\s"\\]+)/g);
-      for (const m of startedMatches) {
-        if (m[1]) activeTasks.add(m[1]);
+      if (!entry || typeof entry.content !== 'string') continue;
+
+      if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
+        if (entry.content.includes('All your background tasks have been stopped')) {
+          activeTasks.clear();
+          continue;
+        }
+        const doneMatches = entry.content.matchAll(
+          /Task id "([^"]+)" (?:finished|was canceled|canceled|failed|stopped|killed)/g,
+        );
+        for (const m of doneMatches) {
+          if (m[1]) activeTasks.delete(m[1]);
+        }
       }
-      const doneMatches = line.matchAll(/Task id \\?"([^"\\]+)\\?" (?:finished|was canceled|failed)/g);
-      for (const m of doneMatches) {
-        if (m[1]) activeTasks.delete(m[1]);
-      }
-      // Track Swarm workers & subagents spawned in this conversation
-      const swarmMatches = line.matchAll(/\\?"status\\?"\s*:\s*\\?"added\\?"[^}]*\\?"conversation_id\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi);
-      for (const m of swarmMatches) {
-        if (m[1]) childConvIds.add(m[1]);
-      }
-      const subagentMatches = line.matchAll(/\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f-]{36})\\?"/gi);
-      for (const m of subagentMatches) {
-        if (m[1]) childConvIds.add(m[1]);
+
+      if (entry.type === 'GENERIC') {
+        const header = extractGenericSystemHeader(entry.content);
+        if (!header) continue;
+        const startedMatches = header.matchAll(
+          /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)/g,
+        );
+        for (const m of startedMatches) {
+          if (m[1]) activeTasks.add(m[1]);
+        }
+        const swarmMatches = header.matchAll(
+          /"status"\s*:\s*"added"[^}]*"conversation_id"\s*:\s*"([0-9a-f-]{36})"/gi,
+        );
+        for (const m of swarmMatches) {
+          if (m[1]) childConvIds.add(m[1]);
+        }
+        const subagentMatches = header.matchAll(
+          /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/gi,
+        );
+        for (const m of subagentMatches) {
+          if (m[1]) childConvIds.add(m[1]);
+        }
       }
     }
     if (activeTasks.size > 0) return true;
 
-    // Check if any spawned Swarm worker / subagent transcript was active within the last 120s
+    // Check if any spawned Swarm worker / subagent transcript is still actively running
     if (childConvIds.size > 0) {
       const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
       if (brainMatch) {
@@ -353,15 +431,8 @@ export function hasPendingBackgroundTask(transcriptPath) {
         for (const cid of childConvIds) {
           if (cid.toLowerCase() === selfConvId) continue;
           const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-          try {
-            if (fs.existsSync(childLog)) {
-              const cStat = fs.statSync(childLog);
-              if (now - cStat.mtimeMs < 120_000) {
-                return true;
-              }
-            }
-          } catch {
-            // ignore unreadable child log
+          if (isChildTranscriptActive(childLog, now)) {
+            return true;
           }
         }
       }

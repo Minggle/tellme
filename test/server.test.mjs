@@ -603,4 +603,138 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(updated.status, 'idle');
     assert.equal(updated.lastEventType, 'session_canceled');
   });
+
+  it('reconciles completed PLANNER_RESPONSE sessions even if earlier PLANNER_RESPONSE mentioned background task text', async () => {
+    const dataDir = makeTempDir();
+    const transcriptPath = path.join(dataDir, 'transcript.jsonl');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: "Test snippet: 'Tool is running as a background task with task id: conv/task-1'",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'GitHub 打包已经全部完成。',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    // Backdate mtime by 20s (well below 90s generic stale threshold, above 15s completed-response reconcile threshold)
+    const pastSec = (now - 20_000) / 1000;
+    fs.utimesSync(transcriptPath, pastSec, pastSec);
+
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-completed-missed-stop',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Completed But Missed Stop',
+      transcriptPath,
+      timestamp: now - 25_000,
+    });
+    assert.equal(resIngest.session.status, 'running');
+
+    hub.reconcileStaleRunningSessions();
+    const updated = hub.store.getSession(resIngest.session.id);
+    assert.equal(updated.status, 'idle');
+    assert.equal(updated.lastEventType, 'stale_reconcile');
+  });
+
+  it('auto-marks unread completed Antigravity sessions as read when annotation last_user_view_time is newer than completedAt', async () => {
+    const dataDir = makeTempDir();
+    const convId = '22222222-3333-4444-5555-666666666666';
+    const transcriptDir = path.join(dataDir, 'brain', convId, '.system_generated', 'logs');
+    const annotationsDir = path.join(dataDir, 'annotations');
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    fs.mkdirSync(annotationsDir, { recursive: true });
+    const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
+    const annotationPath = path.join(annotationsDir, `${convId}.pbtxt`);
+    fs.writeFileSync(transcriptPath, '{}\n', 'utf8');
+
+    const forwarded = [];
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+      config: {
+        upstream: {
+          enabled: true,
+          url: 'https://cloud.example.com',
+          token: 'cloud-tok',
+          pullEnabled: false,
+        },
+      },
+      upstreamFetchImpl: async (url, init) => {
+        forwarded.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const completedAt = 1796699000000;
+    const resIngest = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: convId,
+      event: 'Stop',
+      status: 'completed',
+      title: '【tellme】Auto Read Test',
+      transcriptPath,
+      timestamp: completedAt,
+    });
+    assert.equal(resIngest.session.status, 'completed');
+    assert.equal(resIngest.session.unread, true);
+
+    // 1) Viewed BEFORE completion -> must stay unread
+    fs.writeFileSync(
+      annotationPath,
+      `title:"Auto Read Test"  last_user_view_time:{seconds:${Math.floor((completedAt - 5000) / 1000)}  nanos:0}\n`,
+      'utf8',
+    );
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(resIngest.session.id).unread, true);
+
+    // 2) Viewed AFTER completion -> must auto-mark read and forward to upstream
+    fs.writeFileSync(
+      annotationPath,
+      `title:"Auto Read Test"  last_user_view_time:{seconds:${Math.floor((completedAt + 3000) / 1000)}  nanos:500000000}\n`,
+      'utf8',
+    );
+    hub.reconcileStaleRunningSessions();
+    const after = hub.store.getSession(resIngest.session.id);
+    assert.equal(after.status, 'completed');
+    assert.equal(after.unread, false);
+
+    for (let i = 0; i < 20 && !forwarded.some((f) => f.url.endsWith('/read')); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(
+      forwarded.some((f) => f.url.endsWith('/read')),
+      'Auto-read update must be forwarded to upstream cloud hub',
+    );
+  });
 });
