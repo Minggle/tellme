@@ -519,7 +519,10 @@ export function createTellMeServer(options = {}) {
     };
     broadcast('session_upsert', payload);
     notifyForResult(result);
-    if (!meta.fromUpstream && result.session?.host === getEffectiveHostAlias()) {
+    if (
+      !meta.fromUpstream &&
+      (meta.fromLocalWatcher || result.session?.host === getEffectiveHostAlias())
+    ) {
       upstreamForwarder.forwardSessionResult(result);
     }
   }
@@ -541,7 +544,7 @@ export function createTellMeServer(options = {}) {
     dbPath: options.codexDbPath || config.watchers?.codexSqlitePath,
     host: config.hostAlias,
     hostOs: config.os,
-    onEvent: handleIngestedResult,
+    onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
 
   const macosWatcher = createMacosNotifyWatcher({
@@ -559,7 +562,7 @@ export function createTellMeServer(options = {}) {
     dbPath: options.macosNotifyDbPath || config.watchers?.macosNotifyDbPath,
     host: config.hostAlias,
     hostOs: config.os,
-    onEvent: handleIngestedResult,
+    onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
 
   const herdrWatcher = createHerdrWatcher({
@@ -577,7 +580,7 @@ export function createTellMeServer(options = {}) {
     host: config.hostAlias,
     hostOs: config.os,
     execFileAsync: options.herdrExecFileAsync,
-    onEvent: handleIngestedResult,
+    onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
 
   function isAuthorized(req, urlObj) {

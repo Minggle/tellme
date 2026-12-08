@@ -210,7 +210,7 @@ export function createUpstreamForwarder(options = {}) {
   function forwardSessionResult(result) {
     if (!isActive() || !result?.session) return;
     const s = result.session;
-    const host = hostAlias || s.host || 'local';
+    const host = s.host || hostAlias || 'local';
     const payload = {
       tool: s.tool,
       host,

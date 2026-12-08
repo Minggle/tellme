@@ -262,6 +262,7 @@ export function createHerdrWatcher(options = {}) {
         hostOs: hostOsName,
         tool,
         rawSessionId,
+        paneId,
         title,
         cwd,
         status: mappedState.status,
@@ -318,6 +319,11 @@ export function createHerdrWatcher(options = {}) {
             title: prev.title,
             cwd: prev.cwd,
             timestamp: now,
+            meta: {
+              source: 'herdr',
+              machine: isRemote ? targetKey : 'local',
+              paneId: prev.paneId || '',
+            },
           },
           { host: prev.host, hostOs: prev.hostOs },
         );

@@ -544,3 +544,114 @@ test('upstream forwarder serializes requests FIFO and coalesces pending session 
   // PreInvocation was in-flight; PostInvocation was coalesced into Stop
   assert.equal(delivered.length, 2);
 });
+
+test('local herdr watcher forwards remote SSH machine sessions to cloud hub with original remote host', async () => {
+  const cloudDir = makeTempDir('tellme-herdr-cloud-');
+  const localDir = makeTempDir('tellme-herdr-local-');
+  const sharedToken = 'herdr-upstream-token';
+
+  const cloudHub = createTellMeServer({
+    dataDir: cloudDir,
+    port: 0,
+    host: '127.0.0.1',
+    token: sharedToken,
+    allowLoopbackWithoutToken: false,
+    hostAlias: 'TellMe-Cloud',
+    startWatchers: false,
+    startRelay: false,
+    startUpstreamPull: false,
+    nativeNotifications: false,
+  });
+
+  const { port: cloudPort } = await cloudHub.start();
+  const cloudUrl = `http://127.0.0.1:${cloudPort}`;
+
+  const mockHerdrExec = async (_bin, args) => {
+    const cmd = args.join(' ');
+    if (cmd === 'agent list') {
+      return { stdout: JSON.stringify({ result: { agents: [] } }) };
+    }
+    if (cmd === 'machine list --json') {
+      return {
+        stdout: JSON.stringify([
+          { id: 'm-test', label: 'test-server', os: 'linux', enabled: true },
+        ]),
+      };
+    }
+    if (cmd === '--machine m-test agent list') {
+      return {
+        stdout: JSON.stringify({
+          result: {
+            agents: [
+              {
+                agent: 'kimi',
+                agent_status: 'working',
+                cwd: '/home/python/sec_dev_ops',
+                name: 'complex-kimi',
+                pane_id: 'wJ:p1',
+                state_change_seq: 67,
+                terminal_title_stripped: 'SecDevOps部署',
+              },
+            ],
+          },
+        }),
+      };
+    }
+    return { stdout: '' };
+  };
+
+  const localHub = createTellMeServer({
+    dataDir: localDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Minggle-Work',
+    os: 'win32',
+    startWatchers: true,
+    watchCodex: false,
+    watchMacosNotify: false,
+    watchHerdr: true,
+    herdrExecFileAsync: mockHerdrExec,
+    startRelay: false,
+    startUpstreamPull: true,
+    nativeNotifications: false,
+    config: {
+      upstream: {
+        enabled: true,
+        url: cloudUrl,
+        token: sharedToken,
+        timeoutMs: 2000,
+        pullEnabled: true,
+      },
+    },
+  });
+
+  await localHub.start();
+
+  try {
+    const cloudSession = await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      return data.sessions.find(
+        (s) => s.host === 'test-server' && s.tool === 'kimi_code' && s.status === 'running',
+      );
+    }, 4000);
+
+    assert.ok(cloudSession, 'Cloud hub should receive remote herdr session from local watcher');
+    assert.equal(cloudSession.host, 'test-server');
+    assert.equal(cloudSession.hostOs, 'linux');
+    assert.equal(cloudSession.title, '【sec_dev_ops】complex-kimi');
+    assert.equal(cloudSession.rawSessionId, 'herdr:m-test:wJ:p1');
+
+    // Verify no echo loop: sentCount stays bounded (should only forward once)
+    await new Promise((r) => setTimeout(r, 250));
+    const status = localHub.getUpstreamStatus();
+    assert.equal(status.sentCount, 1);
+  } finally {
+    await localHub.stop();
+    await cloudHub.stop();
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+    fs.rmSync(localDir, { recursive: true, force: true });
+  }
+});
