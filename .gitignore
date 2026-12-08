@@ -13,6 +13,7 @@ npm-debug.log*
 config.json
 .env
 .env.*
+!.env.example
 
 # Compiled native bundles
 menubar/TellMeBar.app/

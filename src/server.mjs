@@ -19,6 +19,12 @@ import {
   normalizeRelayUrl,
 } from './relay-client.mjs';
 import { createStore } from './store.mjs';
+import {
+  createUpstreamForwarder,
+  isUpstreamForwardedRequest,
+  normalizeTimeoutMs,
+  normalizeUpstreamUrl,
+} from './upstream-forwarder.mjs';
 import { createCodexSqliteWatcher } from './watchers/codex-sqlite.mjs';
 import { createHerdrWatcher } from './watchers/herdr.mjs';
 import { createMacosNotifyWatcher } from './watchers/macos-notify.mjs';
@@ -284,6 +290,24 @@ export function createTellMeServer(options = {}) {
     WebSocketImpl: options.WebSocketImpl,
   });
 
+  function getEffectiveUpstreamConfig() {
+    const fileUpstream = config?.upstream || {};
+    const savedUpstream = store.getState('upstream_config', null);
+    const source = savedUpstream && typeof savedUpstream === 'object' ? savedUpstream : fileUpstream;
+    return {
+      enabled: Boolean(source.enabled),
+      url: normalizeUpstreamUrl(source.url || ''),
+      token: String(source.token || '').trim(),
+      timeoutMs: normalizeTimeoutMs(source.timeoutMs),
+    };
+  }
+
+  const upstreamForwarder = createUpstreamForwarder({
+    hostAlias: config.hostAlias,
+    fetchImpl: options.upstreamFetchImpl,
+  });
+  upstreamForwarder.configure(getEffectiveUpstreamConfig());
+
   function getEffectiveBarkConfig() {
     const fileBark = config?.remoteNotifiers?.bark || {};
     const savedBark = store.getState('bark_config', null);
@@ -355,7 +379,7 @@ export function createTellMeServer(options = {}) {
       .catch(() => {});
   }
 
-  function handleIngestedResult(result) {
+  function handleIngestedResult(result, meta = {}) {
     if (!result) return;
     const payload = {
       session: result.session,
@@ -368,6 +392,9 @@ export function createTellMeServer(options = {}) {
     };
     broadcast('session_upsert', payload);
     notifyForResult(result);
+    if (!meta.fromUpstream) {
+      upstreamForwarder.forwardSessionResult(result);
+    }
   }
 
   // Watchers
@@ -544,6 +571,7 @@ export function createTellMeServer(options = {}) {
             relay: withToken(relayClientUrl),
           },
           relay: relayStatus,
+          upstream: upstreamForwarder.getStatus(),
           ips: {
             lan: netInfo.lanIps,
             tailscale: netInfo.tailscaleIps,
@@ -598,8 +626,9 @@ export function createTellMeServer(options = {}) {
         const normalizedList = rawEvents.map((item) => normalizeEvent(item, defaults));
         const results = normalizedList.map((ev) => store.ingestEvent(ev, defaults));
 
+        const fromUpstream = isUpstreamForwardedRequest(req);
         for (const result of results) {
-          handleIngestedResult(result);
+          handleIngestedResult(result, { fromUpstream });
         }
 
         sendJson(res, 200, {
@@ -646,6 +675,9 @@ export function createTellMeServer(options = {}) {
         const body = await readJsonBody(req);
         const host = body?.host && body.host !== 'all' ? String(body.host) : undefined;
         const updated = store.markAllRead({ host });
+        if (!isUpstreamForwardedRequest(req)) {
+          upstreamForwarder.forwardMarkAllRead(host);
+        }
         const snap = buildSnapshot();
         broadcast('state_change', {
           reason: 'read_all',
@@ -671,6 +703,9 @@ export function createTellMeServer(options = {}) {
         if (!session) {
           sendJson(res, 404, { ok: false, error: 'not_found' });
           return;
+        }
+        if (!isUpstreamForwardedRequest(req)) {
+          upstreamForwarder.forwardMarkRead(sessionId);
         }
         const snap = buildSnapshot();
         broadcast('state_change', {
@@ -699,6 +734,9 @@ export function createTellMeServer(options = {}) {
           return;
         }
         const session = store.markRead(sessionId);
+        if (!isUpstreamForwardedRequest(req)) {
+          upstreamForwarder.forwardMarkRead(sessionId);
+        }
         const focusResult = options.focusToolWindow
           ? await options.focusToolWindow(
               { tool: session.tool, cwd: session.cwd, host: session.host },
@@ -742,6 +780,9 @@ export function createTellMeServer(options = {}) {
           sendJson(res, 404, { ok: false, error: 'not_found' });
           return;
         }
+        if (!isUpstreamForwardedRequest(req)) {
+          upstreamForwarder.forwardDeleteSession(sessionId);
+        }
         const snap = buildSnapshot();
         broadcast('state_change', {
           reason: 'delete',
@@ -766,6 +807,9 @@ export function createTellMeServer(options = {}) {
         const body = await readJsonBody(req);
         const host = body?.host && body.host !== 'all' ? String(body.host) : undefined;
         const updated = store.markAllRead({ tool, host });
+        if (!isUpstreamForwardedRequest(req)) {
+          upstreamForwarder.forwardToolReadAll(tool, host);
+        }
         const snap = buildSnapshot();
         broadcast('state_change', {
           reason: 'tool_read_all',
@@ -841,6 +885,66 @@ export function createTellMeServer(options = {}) {
             key: nextRelay.key,
           },
         });
+        return;
+      }
+
+      // GET /api/upstream
+      if (method === 'GET' && pathname === '/api/upstream') {
+        sendJson(res, 200, {
+          ok: true,
+          upstream: upstreamForwarder.getStatus(),
+        });
+        return;
+      }
+
+      // POST /api/upstream
+      if (method === 'POST' && pathname === '/api/upstream') {
+        const body = await readJsonBody(req);
+        const prev = getEffectiveUpstreamConfig();
+        const enabled = typeof body?.enabled === 'boolean' ? body.enabled : prev.enabled;
+        const url =
+          body?.url !== undefined ? normalizeUpstreamUrl(body.url) : prev.url;
+        if (enabled && !url) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'missing_upstream_url',
+            message: '请填写有效的中心 Hub 地址（如 https://tellme.example.com 或 http://1.2.3.4:3789）',
+          });
+          return;
+        }
+        let token = prev.token;
+        if (body?.clearToken === true) {
+          token = '';
+        } else if (typeof body?.token === 'string' && body.token.trim()) {
+          token = body.token.trim();
+        }
+        const timeoutMs =
+          body?.timeoutMs !== undefined ? normalizeTimeoutMs(body.timeoutMs) : prev.timeoutMs;
+        const nextUpstream = { enabled, url, token, timeoutMs };
+        store.setState('upstream_config', nextUpstream);
+        upstreamForwarder.configure(nextUpstream);
+        sendJson(res, 200, {
+          ok: true,
+          upstream: upstreamForwarder.getStatus(),
+        });
+        return;
+      }
+
+      // POST /api/upstream/test
+      if (method === 'POST' && pathname === '/api/upstream/test') {
+        const body = await readJsonBody(req);
+        const prev = getEffectiveUpstreamConfig();
+        const result = await upstreamForwarder.testConnection({
+          url: body?.url !== undefined ? body.url : prev.url,
+          token:
+            body?.clearToken === true
+              ? ''
+              : typeof body?.token === 'string' && body.token.trim()
+                ? body.token.trim()
+                : prev.token,
+          timeoutMs: body?.timeoutMs !== undefined ? body.timeoutMs : prev.timeoutMs,
+        });
+        sendJson(res, result.ok ? 200 : 502, result);
         return;
       }
 
@@ -1096,7 +1200,7 @@ export function createTellMeServer(options = {}) {
               // ignore stat failure
             }
             if (isStale) {
-              store.ingestEvent(
+              const res = store.ingestEvent(
                 {
                   tool: s.tool,
                   host: s.host,
@@ -1112,6 +1216,7 @@ export function createTellMeServer(options = {}) {
                 },
                 { host: s.host, hostOs: s.hostOs },
               );
+              if (res) upstreamForwarder.forwardSessionResult(res);
               changed += 1;
             }
             continue;
@@ -1119,7 +1224,7 @@ export function createTellMeServer(options = {}) {
         }
 
         if (s.status === 'running' && idleSinceUpdate > 30 * 60 * 1000) {
-          store.ingestEvent(
+          const res = store.ingestEvent(
             {
               tool: s.tool,
               host: s.host,
@@ -1135,6 +1240,7 @@ export function createTellMeServer(options = {}) {
             },
             { host: s.host, hostOs: s.hostOs },
           );
+          if (res) upstreamForwarder.forwardSessionResult(res);
           changed += 1;
         }
       }
@@ -1253,6 +1359,7 @@ export function createTellMeServer(options = {}) {
       macosNotify: macosWatcher.getStatus(),
     }),
     getRelayStatus: () => relayClient.getStatus(),
+    getUpstreamStatus: () => upstreamForwarder.getStatus(),
     broadcast,
     start,
     stop,

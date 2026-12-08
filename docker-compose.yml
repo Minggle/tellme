@@ -1,0 +1,30 @@
+services:
+  tellme-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tellme-hub:latest
+    container_name: tellme-hub
+    restart: unless-stopped
+    ports:
+      - "${TELLME_PUBLISH_BIND:-0.0.0.0}:${TELLME_PUBLISH_PORT:-3789}:3789"
+    environment:
+      TELLME_DATA_DIR: /data
+      TELLME_HOST: 0.0.0.0
+      TELLME_PORT: 3789
+      TELLME_TOKEN: "${TELLME_TOKEN:?Please set TELLME_TOKEN in .env}"
+      TELLME_HOST_ALIAS: "${TELLME_HOST_ALIAS:-TellMe-Cloud}"
+      TELLME_OS: linux
+      TELLME_DISABLE_WATCHERS: "true"
+      TELLME_NATIVE_NOTIFY: "false"
+      TELLME_ALLOW_LOOPBACK_NO_TOKEN: "false"
+      # Optional: Alma Relay outbound tunnel (if you prefer not to expose public port)
+      TELLME_RELAY_ENABLED: "${TELLME_RELAY_ENABLED:-false}"
+      TELLME_RELAY_URL: "${TELLME_RELAY_URL:-}"
+      TELLME_RELAY_CODE: "${TELLME_RELAY_CODE:-}"
+      TELLME_RELAY_KEY: "${TELLME_RELAY_KEY:-}"
+    volumes:
+      - tellme_data:/data
+
+volumes:
+  tellme_data:

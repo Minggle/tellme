@@ -77,6 +77,12 @@ export function getDefaultConfig() {
       code: '',
       key: '',
     },
+    upstream: {
+      enabled: false,
+      url: '',
+      token: '',
+      timeoutMs: 3000,
+    },
   };
 }
 
@@ -170,6 +176,16 @@ function readEnvOverrides(env = process.env) {
   const watchMacosNotify = parseBoolEnv(env.TELLME_WATCH_MACOS_NOTIFY);
   if (watchMacosNotify !== undefined) watchers.macosNotify = watchMacosNotify;
 
+  const watchHerdr = parseBoolEnv(env.TELLME_WATCH_HERDR);
+  if (watchHerdr !== undefined) watchers.herdr = watchHerdr;
+
+  const disableWatchers = parseBoolEnv(env.TELLME_DISABLE_WATCHERS);
+  if (disableWatchers === true) {
+    watchers.codexSqlite = false;
+    watchers.macosNotify = false;
+    watchers.herdr = false;
+  }
+
   if (Object.keys(watchers).length > 0) {
     overrides.watchers = watchers;
   }
@@ -182,6 +198,21 @@ function readEnvOverrides(env = process.env) {
   if (env.TELLME_RELAY_KEY !== undefined) relay.key = env.TELLME_RELAY_KEY;
   if (Object.keys(relay).length > 0) {
     overrides.relay = relay;
+  }
+
+  const upstream = {};
+  const upstreamEnabled = parseBoolEnv(env.TELLME_UPSTREAM_ENABLED);
+  if (upstreamEnabled !== undefined) upstream.enabled = upstreamEnabled;
+  if (env.TELLME_UPSTREAM_URL !== undefined) upstream.url = env.TELLME_UPSTREAM_URL;
+  if (env.TELLME_UPSTREAM_TOKEN !== undefined) upstream.token = env.TELLME_UPSTREAM_TOKEN;
+  if (env.TELLME_UPSTREAM_TIMEOUT_MS !== undefined) {
+    const parsedTimeout = Number(env.TELLME_UPSTREAM_TIMEOUT_MS);
+    if (Number.isFinite(parsedTimeout) && parsedTimeout > 0) {
+      upstream.timeoutMs = parsedTimeout;
+    }
+  }
+  if (Object.keys(upstream).length > 0) {
+    overrides.upstream = upstream;
   }
 
   return overrides;

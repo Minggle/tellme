@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createTellMeServer } from '../src/server.mjs';
+import { normalizeUpstreamUrl } from '../src/upstream-forwarder.mjs';
+
+function makeTempDir(prefix = 'tellme-upstream-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function waitFor(predicate, timeoutMs = 3000, intervalMs = 40) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return false;
+}
+
+test('normalizeUpstreamUrl trims trailing slashes and adds https by default', () => {
+  assert.equal(normalizeUpstreamUrl('https://tellme.example.com///'), 'https://tellme.example.com');
+  assert.equal(normalizeUpstreamUrl('http://1.2.3.4:3789/'), 'http://1.2.3.4:3789');
+  assert.equal(normalizeUpstreamUrl('tellme.example.com/sub/'), 'https://tellme.example.com/sub');
+  assert.equal(normalizeUpstreamUrl(''), '');
+});
+
+test('two local hubs forward events, read-state, scoped read-all, and deletes to central cloud hub', async () => {
+  const cloudDir = makeTempDir('tellme-cloud-');
+  const officeDir = makeTempDir('tellme-office-');
+  const homeDir = makeTempDir('tellme-home-');
+  const sharedToken = 'central-secret-token-123456';
+
+  const cloudHub = createTellMeServer({
+    dataDir: cloudDir,
+    port: 0,
+    host: '127.0.0.1',
+    token: sharedToken,
+    allowLoopbackWithoutToken: false,
+    hostAlias: 'TellMe-Cloud',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+  });
+
+  const { url: cloudUrl } = await cloudHub.start();
+
+  const officeHub = createTellMeServer({
+    dataDir: officeDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Office-Mac',
+    os: 'darwin',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+    config: {
+      upstream: {
+        enabled: true,
+        url: cloudUrl,
+        token: sharedToken,
+        timeoutMs: 2000,
+      },
+    },
+  });
+
+  const homeHub = createTellMeServer({
+    dataDir: homeDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Home-PC',
+    os: 'win32',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+    config: {
+      upstream: {
+        enabled: true,
+        url: cloudUrl,
+        token: sharedToken,
+        timeoutMs: 2000,
+      },
+    },
+  });
+
+  const { url: officeUrl } = await officeHub.start();
+  const { url: homeUrl } = await homeHub.start();
+
+  try {
+    // 1. Both computers ingest a completed session with the SAME raw sessionId ("default")
+    const officePost = await fetch(`${officeUrl}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'claude',
+        sessionId: 'default',
+        event: 'Stop',
+        status: 'completed',
+        title: 'Office refactor',
+        summary: 'Office task done',
+      }),
+    });
+    assert.equal(officePost.status, 200);
+    const officeBody = await officePost.json();
+    const officeSessionId = officeBody.sessions[0].id;
+
+    const homePost = await fetch(`${homeUrl}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'claude',
+        sessionId: 'default',
+        event: 'Stop',
+        status: 'completed',
+        title: 'Home feature',
+        summary: 'Home task done',
+      }),
+    });
+    assert.equal(homePost.status, 200);
+    const homeBody = await homePost.json();
+    const homeSessionId = homeBody.sessions[0].id;
+    assert.notEqual(officeSessionId, homeSessionId);
+
+    // 2. Verify central cloud hub receives both sessions independently
+    const synced = await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      return data.sessions.length === 2 ? data : null;
+    });
+    assert.ok(synced, 'Cloud hub should receive sessions from both computers');
+    assert.equal(synced.hosts.length, 2);
+    const hostNames = synced.hosts.map((h) => h.host).sort();
+    assert.deepEqual(hostNames, ['Home-PC', 'Office-Mac']);
+    assert.equal(synced.counts.unreadTotal, 2);
+
+    // 3. Mark read on Office-Mac -> should sync read to Cloud Hub without affecting Home-PC
+    const readRes = await fetch(`${officeUrl}/api/sessions/${encodeURIComponent(officeSessionId)}/read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(readRes.status, 200);
+
+    const afterRead = await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      const officeS = data.sessions.find((s) => s.id === officeSessionId);
+      const homeS = data.sessions.find((s) => s.id === homeSessionId);
+      return officeS && !officeS.unread && homeS && homeS.unread ? data : null;
+    });
+    assert.ok(afterRead, 'Mark read should sync only Office-Mac session on Cloud Hub');
+
+    // 4. Trigger another unread on Office-Mac and run read-all on Office-Mac (no host param)
+    //    -> should scope read-all to Office-Mac on Cloud Hub and keep Home-PC unread
+    await fetch(`${officeUrl}/api/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'codex',
+        sessionId: 'codex-1',
+        event: 'turn_completed',
+        status: 'completed',
+        title: 'Office codex task',
+      }),
+    });
+    await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      return data.sessions.length === 3;
+    });
+
+    await fetch(`${officeUrl}/api/sessions/read-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+
+    const afterReadAll = await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      const officeUnread = data.sessions.filter((s) => s.host === 'Office-Mac' && s.unread).length;
+      const homeUnread = data.sessions.filter((s) => s.host === 'Home-PC' && s.unread).length;
+      return officeUnread === 0 && homeUnread === 1 ? data : null;
+    });
+    assert.ok(afterReadAll, 'read-all from Office-Mac must not clear Home-PC unread on Cloud Hub');
+
+    // 5. Delete session on Office-Mac -> synced to Cloud Hub
+    const delRes = await fetch(`${officeUrl}/api/sessions/${encodeURIComponent(officeSessionId)}`, {
+      method: 'DELETE',
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterDelete = await waitFor(async () => {
+      const res = await fetch(`${cloudUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${sharedToken}` },
+      });
+      const data = await res.json();
+      return !data.sessions.some((s) => s.id === officeSessionId) && data.sessions.length === 2;
+    });
+    assert.ok(afterDelete, 'Delete on Office-Mac should sync to Cloud Hub');
+  } finally {
+    await officeHub.stop();
+    await homeHub.stop();
+    await cloudHub.stop();
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+    fs.rmSync(officeDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('upstream loop prevention blocks re-forwarding events with X-TellMe-Upstream-Hop header', async () => {
+  const dir = makeTempDir('tellme-loop-');
+  let forwardedCalls = 0;
+
+  const hub = createTellMeServer({
+    dataDir: dir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Cloud-Hub',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+    config: {
+      upstream: {
+        enabled: true,
+        url: 'http://127.0.0.1:65530',
+        token: 'tok',
+      },
+    },
+    upstreamFetchImpl: async () => {
+      forwardedCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  const { url } = await hub.start();
+  try {
+    // Request carrying hop header must NOT be re-forwarded
+    const res = await fetch(`${url}/api/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-TellMe-Upstream-Hop': '1',
+      },
+      body: JSON.stringify({
+        tool: 'claude',
+        host: 'Office-Mac',
+        sessionId: 'loop-check',
+        event: 'Stop',
+        status: 'completed',
+      }),
+    });
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(forwardedCalls, 0);
+  } finally {
+    await hub.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('upstream API hot-reloads config, masks token, and tests connection', async () => {
+  const cloudDir = makeTempDir('tellme-cloud-api-');
+  const localDir = makeTempDir('tellme-local-api-');
+  const token = 'api-test-token-789';
+
+  const cloudHub = createTellMeServer({
+    dataDir: cloudDir,
+    port: 0,
+    host: '127.0.0.1',
+    token,
+    allowLoopbackWithoutToken: false,
+    hostAlias: 'Cloud-API',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+  });
+  const localHub = createTellMeServer({
+    dataDir: localDir,
+    port: 0,
+    host: '127.0.0.1',
+    hostAlias: 'Local-Laptop',
+    startWatchers: false,
+    startRelay: false,
+    nativeNotifications: false,
+  });
+
+  const { url: cloudUrl } = await cloudHub.start();
+  const { url: localUrl } = await localHub.start();
+
+  try {
+    // Save upstream config via POST /api/upstream
+    const saveRes = await fetch(`${localUrl}/api/upstream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        url: cloudUrl,
+        token,
+        timeoutMs: 2500,
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveData = await saveRes.json();
+    assert.equal(saveData.ok, true);
+    assert.equal(saveData.upstream.enabled, true);
+    assert.equal(saveData.upstream.hasToken, true);
+    assert.equal('token' in saveData.upstream, false, 'Must not leak plaintext token');
+
+    // Test with correct token
+    const testOk = await fetch(`${localUrl}/api/upstream/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(testOk.status, 200);
+    const okData = await testOk.json();
+    assert.equal(okData.ok, true);
+    assert.equal(okData.authOk, true);
+    assert.equal(okData.health.host, 'Cloud-API');
+
+    // Test with wrong token
+    const testBad = await fetch(`${localUrl}/api/upstream/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'wrong-token' }),
+    });
+    assert.equal(testBad.status, 502);
+    const badData = await testBad.json();
+    assert.equal(badData.ok, false);
+    assert.equal(badData.authOk, false);
+  } finally {
+    await localHub.stop();
+    await cloudHub.stop();
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+    fs.rmSync(localDir, { recursive: true, force: true });
+  }
+});

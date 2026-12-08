@@ -1,0 +1,282 @@
+const DEFAULT_TIMEOUT_MS = 3000;
+const MIN_TIMEOUT_MS = 500;
+const MAX_TIMEOUT_MS = 15000;
+
+export const UPSTREAM_HOP_HEADER = 'x-tellme-upstream-hop';
+export const UPSTREAM_FROM_HEADER = 'x-tellme-forwarded-from';
+
+export function normalizeUpstreamUrl(rawUrl) {
+  let cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
+}
+
+export function normalizeTimeoutMs(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(num)));
+}
+
+export function isUpstreamForwardedRequest(req) {
+  const hop = req?.headers?.[UPSTREAM_HOP_HEADER];
+  if (hop === undefined || hop === null) return false;
+  const text = Array.isArray(hop) ? hop.join(',') : String(hop);
+  return text.trim().length > 0 && text.trim() !== '0';
+}
+
+export function createUpstreamForwarder(options = {}) {
+  const hostAlias = String(options.hostAlias || 'tellme-hub');
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+
+  let currentConfig = {
+    enabled: false,
+    url: '',
+    token: '',
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+  };
+
+  let lastAttemptAt = null;
+  let lastSuccessAt = null;
+  let lastErrorAt = null;
+  let lastError = null;
+  let sentCount = 0;
+  let failedCount = 0;
+
+  function configure(next = {}) {
+    currentConfig = {
+      enabled: Boolean(next?.enabled),
+      url: normalizeUpstreamUrl(next?.url || ''),
+      token: String(next?.token || '').trim(),
+      timeoutMs: normalizeTimeoutMs(next?.timeoutMs),
+    };
+  }
+
+  function isActive() {
+    return Boolean(currentConfig.enabled && currentConfig.url && typeof fetchImpl === 'function');
+  }
+
+  function getStatus() {
+    return {
+      enabled: currentConfig.enabled,
+      url: currentConfig.url,
+      hasToken: Boolean(currentConfig.token),
+      timeoutMs: currentConfig.timeoutMs,
+      lastAttemptAt,
+      lastSuccessAt,
+      lastErrorAt,
+      lastError,
+      sentCount,
+      failedCount,
+    };
+  }
+
+  async function sendRequest(method, endpointPath, body) {
+    if (!isActive()) return false;
+    const targetUrl = `${currentConfig.url}${endpointPath}`;
+    const headers = {
+      [UPSTREAM_HOP_HEADER]: '1',
+      [UPSTREAM_FROM_HEADER]: hostAlias,
+    };
+    if (currentConfig.token) {
+      headers.Authorization = `Bearer ${currentConfig.token}`;
+    }
+    const init = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(currentConfig.timeoutMs),
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    lastAttemptAt = Date.now();
+    try {
+      const res = await fetchImpl(targetUrl, init);
+      if (!res || !res.ok) {
+        const status = res?.status || 0;
+        failedCount += 1;
+        lastErrorAt = Date.now();
+        lastError = `HTTP ${status || 'error'}`;
+        return false;
+      }
+      sentCount += 1;
+      lastSuccessAt = Date.now();
+      lastError = null;
+      return true;
+    } catch (err) {
+      failedCount += 1;
+      lastErrorAt = Date.now();
+      lastError = err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'network_error';
+      return false;
+    }
+  }
+
+  function fireAndForget(method, endpointPath, body) {
+    if (!isActive()) return;
+    Promise.resolve()
+      .then(() => sendRequest(method, endpointPath, body))
+      .catch(() => {});
+  }
+
+  function forwardSessionResult(result) {
+    if (!isActive() || !result?.session) return;
+    const s = result.session;
+    const payload = {
+      tool: s.tool,
+      host: s.host || hostAlias,
+      hostOs: s.hostOs || 'unknown',
+      sessionId: s.rawSessionId,
+      event: s.lastEventType || s.status,
+      status: s.status,
+      title: s.title || '',
+      summary: s.summary || '',
+      cwd: s.cwd || '',
+      transcriptPath: s.transcriptPath || '',
+      timestamp: s.updatedAt || Date.now(),
+      meta: s.meta && typeof s.meta === 'object' ? s.meta : {},
+    };
+    fireAndForget('POST', '/api/events', payload);
+  }
+
+  function forwardMarkRead(sessionId) {
+    if (!isActive() || !sessionId) return;
+    fireAndForget('POST', `/api/sessions/${encodeURIComponent(sessionId)}/read`, {});
+  }
+
+  function forwardMarkAllRead(host) {
+    if (!isActive()) return;
+    const targetHost = host && host !== 'all' ? String(host) : hostAlias;
+    fireAndForget('POST', '/api/sessions/read-all', { host: targetHost });
+  }
+
+  function forwardToolReadAll(tool, host) {
+    if (!isActive() || !tool) return;
+    const targetHost = host && host !== 'all' ? String(host) : hostAlias;
+    fireAndForget('POST', `/api/tools/${encodeURIComponent(tool)}/read-all`, { host: targetHost });
+  }
+
+  function forwardDeleteSession(sessionId) {
+    if (!isActive() || !sessionId) return;
+    fireAndForget('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  async function testConnection(override = {}) {
+    const url = normalizeUpstreamUrl(override.url !== undefined ? override.url : currentConfig.url);
+    const token = String(override.token !== undefined ? override.token : currentConfig.token).trim();
+    const timeoutMs = normalizeTimeoutMs(
+      override.timeoutMs !== undefined ? override.timeoutMs : currentConfig.timeoutMs,
+    );
+
+    if (!url) {
+      return {
+        ok: false,
+        authOk: false,
+        statusCode: 0,
+        latencyMs: 0,
+        error: '请填写有效的中心 Hub 地址（如 https://tellme.example.com 或 http://1.2.3.4:3789）',
+      };
+    }
+
+    const started = Date.now();
+    try {
+      const healthRes = await fetchImpl(`${url}/api/health`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!healthRes.ok) {
+        return {
+          ok: false,
+          authOk: false,
+          statusCode: healthRes.status,
+          latencyMs: Date.now() - started,
+          error: `中心 Hub 健康检查失败（HTTP ${healthRes.status}）`,
+        };
+      }
+      const health = await healthRes.json().catch(() => null);
+      if (!health || health.ok !== true) {
+        return {
+          ok: false,
+          authOk: false,
+          statusCode: healthRes.status,
+          latencyMs: Date.now() - started,
+          error: '目标地址返回的不是有效的 TellMe Hub 服务',
+        };
+      }
+
+      const authHeaders = {
+        [UPSTREAM_HOP_HEADER]: '1',
+        [UPSTREAM_FROM_HEADER]: hostAlias,
+      };
+      if (token) {
+        authHeaders.Authorization = `Bearer ${token}`;
+      }
+      const probeRes = await fetchImpl(`${url}/api/sessions?host=__tellme_upstream_probe__`, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const latencyMs = Date.now() - started;
+
+      if (probeRes.status === 401 || probeRes.status === 403) {
+        return {
+          ok: false,
+          authOk: false,
+          statusCode: probeRes.status,
+          latencyMs,
+          health,
+          error: '中心 Hub 鉴权失败，请检查 Token 是否一致',
+        };
+      }
+      if (!probeRes.ok) {
+        return {
+          ok: false,
+          authOk: false,
+          statusCode: probeRes.status,
+          latencyMs,
+          health,
+          error: `中心 Hub 接口返回异常（HTTP ${probeRes.status}）`,
+        };
+      }
+
+      return {
+        ok: true,
+        authOk: true,
+        statusCode: probeRes.status,
+        latencyMs,
+        health,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        authOk: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        error: err?.name === 'TimeoutError' ? '连接超时，请检查网络、防火墙或安全组端口' : err?.message || '连接失败',
+      };
+    }
+  }
+
+  return {
+    configure,
+    isActive,
+    getStatus,
+    forwardSessionResult,
+    forwardMarkRead,
+    forwardMarkAllRead,
+    forwardToolReadAll,
+    forwardDeleteSession,
+    testConnection,
+  };
+}
