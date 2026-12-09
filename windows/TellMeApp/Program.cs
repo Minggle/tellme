@@ -192,6 +192,7 @@ internal sealed class SessionItem
     public string HostOs { get; set; } = "";
     public string Model { get; set; } = "";
     public string ReasoningEffort { get; set; } = "";
+    public long UpdatedAt { get; set; }
 }
 
 internal sealed class CountsState
@@ -279,6 +280,8 @@ internal sealed class AppleSessionCard : Control
     private readonly string _hostOs;
     private readonly string _titleText;
     private readonly string _summaryText;
+    private readonly string _projectText;
+    private readonly string _timeText;
     private readonly string _modelBadge;
     private readonly Action _onFocus;
     private readonly Action _onDismiss;
@@ -291,6 +294,7 @@ internal sealed class AppleSessionCard : Control
     private static readonly Font FontMeta = new("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
     private static readonly Font FontTitle = new("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
     private static readonly Font FontSummary = new("Microsoft YaHei UI", 8.4f, FontStyle.Regular);
+    private static readonly Font FontFooter = new("Microsoft YaHei UI", 7.4f, FontStyle.Regular);
 
     public AppleSessionCard(
         float dpi,
@@ -303,6 +307,8 @@ internal sealed class AppleSessionCard : Control
         string hostOs,
         string titleText,
         string summaryText,
+        string projectText,
+        string timeText,
         string modelBadge,
         Action onFocus,
         Action onDismiss)
@@ -316,6 +322,8 @@ internal sealed class AppleSessionCard : Control
         _hostOs = hostOs;
         _titleText = titleText;
         _summaryText = summaryText;
+        _projectText = projectText;
+        _timeText = timeText;
         _modelBadge = modelBadge;
         _onFocus = onFocus;
         _onDismiss = onDismiss;
@@ -481,23 +489,56 @@ internal sealed class AppleSessionCard : Control
             using var titleBrush = new SolidBrush(ColorTranslator.FromHtml("#1D1D1F"));
             g.DrawString(_titleText, FontTitle, titleBrush, new RectangleF(padX, F(40f), contentW, F(22f)), sfLeft);
 
-            // Row 3: Summary / latest user prompt + optional right-aligned model badge
+            // Row 3: Summary / latest user prompt (full width)
+            using var sumBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
+            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(64f), contentW, F(20f)), sfLeft);
+
+            // Row 4: Footer (left: project name pill + relative time, right: model badge)
+            var footerY = F(88f);
+            var footerH = F(18f);
             float modelPillW = 0f;
             float modelGap = 0f;
             if (!string.IsNullOrWhiteSpace(_modelBadge))
             {
                 var mSize = g.MeasureString(_modelBadge, FontOsBadge);
-                modelPillW = Math.Min(F(110f), mSize.Width + F(10f));
+                modelPillW = Math.Min(F(118f), mSize.Width + F(10f));
                 modelGap = F(8f);
             }
-            var sumW = Math.Max(F(40f), contentW - (modelPillW > 0f ? modelPillW + modelGap : 0f));
-            using var sumBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
-            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(65f), sumW, F(20f)), sfLeft);
+
+            var leftAvailW = Math.Max(0f, contentW - (modelPillW > 0f ? modelPillW + modelGap : 0f));
+            var cursorX = padX;
+
+            if (!string.IsNullOrWhiteSpace(_projectText) && leftAvailW > F(28f))
+            {
+                var timeReserve = !string.IsNullOrWhiteSpace(_timeText)
+                    ? Math.Min(F(64f), g.MeasureString(_timeText, FontFooter).Width + F(8f))
+                    : 0f;
+                var maxProjW = Math.Max(F(36f), leftAvailW - timeReserve);
+                var projMeasured = g.MeasureString(_projectText, FontFooter).Width + F(10f);
+                var projW = Math.Min(maxProjW, Math.Min(F(150f), projMeasured));
+                var projRect = new RectangleF(cursorX, footerY + F(0.5f), projW, footerH - F(1f));
+                using var projPath = AppleUi.RoundedRect(projRect, F(4f));
+                using var projBg = new SolidBrush(ColorTranslator.FromHtml("#F2F2F7"));
+                using var projFg = new SolidBrush(ColorTranslator.FromHtml("#55555C"));
+                g.FillPath(projBg, projPath);
+                g.DrawString(_projectText, FontFooter, projFg, new RectangleF(projRect.X + F(4f), projRect.Y, projRect.Width - F(8f), projRect.Height), sfLeft);
+                cursorX += projW + F(6f);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_timeText))
+            {
+                var timeAvailW = Math.Max(0f, (padX + leftAvailW) - cursorX);
+                if (timeAvailW > F(16f))
+                {
+                    using var timeBrush = new SolidBrush(ColorTranslator.FromHtml("#8E8E93"));
+                    g.DrawString(_timeText, FontFooter, timeBrush, new RectangleF(cursorX, footerY, timeAvailW, footerH), sfLeft);
+                }
+            }
 
             if (modelPillW > 0f)
             {
                 var mH = F(17f);
-                var mY = F(66.5f);
+                var mY = footerY + (footerH - mH) / 2f;
                 var mX = Width - padX - modelPillW;
                 var mRect = new RectangleF(mX, mY, modelPillW, mH);
                 using var mPath = AppleUi.RoundedRect(mRect, F(4f));
@@ -1374,13 +1415,15 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var metaText = string.IsNullOrWhiteSpace(s.Host) ? toolLabel : $"{toolLabel} · {s.Host}";
                 var titleText = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
                 var sumText = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd;
+                var projectText = ExtractProjectShortName(s.Cwd);
+                var timeText = FormatRelativeTime(s.UpdatedAt);
                 var modelBadge = FormatModelBadge(s.Model, s.ReasoningEffort);
                 var sid = s.Id;
 
                 var card = new AppleSessionCard(
                     _dpiScale,
                     cardW,
-                    S(92),
+                    S(114),
                     pillBg,
                     accentColor,
                     badge,
@@ -1388,6 +1431,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     s.HostOs,
                     titleText,
                     sumText,
+                    projectText,
+                    timeText,
                     modelBadge,
                     onFocus: () =>
                     {
@@ -2226,7 +2271,39 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             HostOs = obj["hostOs"]?.GetValue<string>() ?? obj["host_os"]?.GetValue<string>() ?? "",
             Model = obj["model"]?.GetValue<string>() ?? meta?["model"]?.GetValue<string>() ?? "",
             ReasoningEffort = obj["reasoningEffort"]?.GetValue<string>() ?? meta?["reasoningEffort"]?.GetValue<string>() ?? meta?["effort"]?.GetValue<string>() ?? "",
+            UpdatedAt = ParseTimestampMs(obj["updatedAt"] ?? obj["updated_at"]),
         };
+    }
+
+    private static long ParseTimestampMs(JsonNode? node)
+    {
+        if (node is null) return 0;
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<long>(out var l)) return l;
+            if (val.TryGetValue<double>(out var d) && double.IsFinite(d)) return (long)Math.Round(d);
+            if (val.TryGetValue<string>(out var s) && long.TryParse(s, out var parsed)) return parsed;
+        }
+        return 0;
+    }
+
+    private static string ExtractProjectShortName(string cwd)
+    {
+        var cleaned = (cwd ?? "").Trim().TrimEnd('/', '\\');
+        if (string.IsNullOrEmpty(cleaned)) return "";
+        var idx = cleaned.LastIndexOfAny(new[] { '/', '\\' });
+        var name = idx >= 0 ? cleaned[(idx + 1)..] : cleaned;
+        return name.Trim();
+    }
+
+    private static string FormatRelativeTime(long updatedAtMs)
+    {
+        if (updatedAtMs <= 0) return "";
+        var diffSec = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - updatedAtMs) / 1000;
+        if (diffSec < 45) return "刚刚";
+        if (diffSec < 3600) return $"{Math.Max(1, diffSec / 60)}分钟前";
+        if (diffSec < 86400) return $"{Math.Max(1, diffSec / 3600)}小时前";
+        return $"{Math.Max(1, diffSec / 86400)}天前";
     }
 
     private void StopLocalCompanionProcesses()
