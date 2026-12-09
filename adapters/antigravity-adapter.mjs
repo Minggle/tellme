@@ -426,8 +426,10 @@ export function hasPendingBackgroundTask(transcriptPath) {
     }
 
     const lines = tail.split(/\r?\n/);
+    const now = Date.now();
+    const BG_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
     const activeTasks = new Set();
-    const oneShotTimerTasks = new Set();
+    const recurringCronTasks = new Set();
     const childConvIds = new Set();
     for (const line of lines) {
       const trimmed = line?.trim();
@@ -443,26 +445,25 @@ export function hasPendingBackgroundTask(transcriptPath) {
       if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
         if (entry.content.includes('All your background tasks have been stopped')) {
           activeTasks.clear();
-          oneShotTimerTasks.clear();
+          recurringCronTasks.clear();
           continue;
         }
         const doneMatches = entry.content.matchAll(
-          /Task id "([^"]+)" (?:finished|was canceled|canceled|failed|stopped|killed)/g,
+          /Task (?:id )?"([^"]+)" (?:finished|was cancell?ed|cancell?ed|failed|stopped|killed)/gi,
         );
         for (const m of doneMatches) {
           if (m[1]) {
             activeTasks.delete(m[1]);
-            oneShotTimerTasks.delete(m[1]);
+            recurringCronTasks.delete(m[1]);
           }
         }
       }
 
-      if (entry.type === 'SYSTEM_MESSAGE' && oneShotTimerTasks.size > 0) {
+      if (entry.type === 'SYSTEM_MESSAGE' && activeTasks.size > 0) {
         const senderMatches = entry.content.matchAll(/\bsender=([^\s"'\\]+)/g);
         for (const m of senderMatches) {
-          if (m[1] && oneShotTimerTasks.has(m[1])) {
+          if (m[1] && activeTasks.has(m[1]) && !recurringCronTasks.has(m[1])) {
             activeTasks.delete(m[1]);
-            oneShotTimerTasks.delete(m[1]);
           }
         }
       }
@@ -470,13 +471,17 @@ export function hasPendingBackgroundTask(transcriptPath) {
       if (entry.type === 'GENERIC') {
         const header = extractGenericSystemHeader(entry.content);
         if (!header) continue;
-        const startedMatches = header.matchAll(
-          /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(Timer:))?/g,
-        );
-        for (const m of startedMatches) {
-          if (m[1]) {
-            activeTasks.add(m[1]);
-            if (m[2]) oneShotTimerTasks.add(m[1]);
+        const entryTs = entry.created_at ? Date.parse(entry.created_at) : NaN;
+        const isStaleHistoricalTask = Number.isFinite(entryTs) && now - entryTs > BG_TASK_MAX_AGE_MS;
+        if (!isStaleHistoricalTask) {
+          const startedMatches = header.matchAll(
+            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(Cron:))?/g,
+          );
+          for (const m of startedMatches) {
+            if (m[1]) {
+              activeTasks.add(m[1]);
+              if (m[2]) recurringCronTasks.add(m[1]);
+            }
           }
         }
         const swarmMatches = header.matchAll(

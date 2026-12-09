@@ -816,4 +816,58 @@ describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and un
     fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
     assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
+
+  it('hasPendingBackgroundTask handles "Task <id> cancelled.", non-cron sender callbacks, and ignores stale >2h tasks', () => {
+    const tmpDir = makeTempDir('tellme-bg-variants-');
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+    const threeHoursAgoIso = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+
+    const lines = [
+      // Stale historical task from 3 hours ago without any completion record -> ignored
+      JSON.stringify({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: threeHoursAgoIso,
+        content:
+          'Tool is running as a background task with task id: conv-old/task-10\nTask Description: old background cmd',
+      }),
+      // Recent background command cleared by SYSTEM_MESSAGE sender callback
+      JSON.stringify({
+        step_index: 20,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content:
+          'Tool is running as a background task with task id: conv-old/task-20\nTask Description: gh run rerun',
+      }),
+      JSON.stringify({
+        step_index: 21,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: '[Message] timestamp=2026-12-09T03:00:00Z sender=conv-old/task-20 content=done',
+      }),
+      // Recent task cancelled with British double-l spelling and no "id" keyword
+      JSON.stringify({
+        step_index: 22,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content:
+          'Tool is running as a background task with task id: conv-old/task-22\nTask Description: Timer: 8m, Prompt: check',
+      }),
+      JSON.stringify({
+        step_index: 23,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Task "conv-old/task-22" cancelled.',
+      }),
+    ];
+
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+  });
 });
