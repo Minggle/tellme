@@ -79,6 +79,17 @@ export function mapCodexPayload(raw = {}, argv = []) {
   ).trim();
 
   const title = String(data.title || (cwd ? path.basename(cwd) : '')).trim();
+  const model = String(data.model ?? data.model_name ?? '').trim();
+  const reasoningEffort = String(
+    data.reasoning_effort ?? data.reasoningEffort ?? data.effort ?? '',
+  ).trim();
+
+  const meta = {
+    rawType,
+    argvCount: argv.length,
+  };
+  if (model) meta.model = model;
+  if (reasoningEffort) meta.reasoningEffort = reasoningEffort;
 
   const payload = {
     tool: 'codex',
@@ -87,10 +98,9 @@ export function mapCodexPayload(raw = {}, argv = []) {
     cwd,
     title,
     summary,
-    meta: {
-      rawType,
-      argvCount: argv.length,
-    },
+    model,
+    reasoningEffort,
+    meta,
   };
   if (status) payload.status = status;
   return payload;

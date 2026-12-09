@@ -29,6 +29,66 @@ function getRolloutMtimeMs(rolloutPath) {
   }
 }
 
+export function readRolloutModelInfo(rolloutPath) {
+  if (!rolloutPath || typeof rolloutPath !== 'string') {
+    return { model: '', reasoningEffort: '' };
+  }
+  let fd;
+  try {
+    fd = fs.openSync(rolloutPath, 'r');
+    const stat = fs.fstatSync(fd);
+    const size = Number(stat.size) || 0;
+    if (size <= 0) return { model: '', reasoningEffort: '' };
+
+    const readLen = Math.min(size, ROLLOUT_TAIL_BYTES);
+    const offset = size - readLen;
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+    if (bytesRead <= 0) return { model: '', reasoningEffort: '' };
+
+    const text = buf.toString('utf8', 0, bytesRead);
+    const lines = text.split(/\r?\n/);
+    const startIdx = offset > 0 ? 1 : 0;
+
+    for (let i = lines.length - 1; i >= startIdx; i -= 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!entry || typeof entry !== 'object') continue;
+      if (String(entry.type || '').toLowerCase() === 'turn_context') {
+        const p = entry.payload || {};
+        const model = String(p.model ?? '').trim();
+        const effort = String(
+          p.effort ??
+            p.reasoning_effort ??
+            p.reasoningEffort ??
+            p.collaboration_mode?.settings?.reasoning_effort ??
+            '',
+        ).trim();
+        if (model || effort) {
+          return { model, reasoningEffort: effort };
+        }
+      }
+    }
+  } catch {
+    return { model: '', reasoningEffort: '' };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+  return { model: '', reasoningEffort: '' };
+}
+
 export function inspectRolloutTurnState(rolloutPath) {
   if (!rolloutPath || typeof rolloutPath !== 'string') return 'unknown';
   let fd;
@@ -216,6 +276,9 @@ export function createCodexSqliteWatcher(options = {}) {
     const cwd = row.cwd ? String(row.cwd) : '';
     const rolloutPath = row.rollout_path ? String(row.rollout_path) : '';
     const rolloutMtimeMs = getRolloutMtimeMs(rolloutPath);
+    const rolloutModel = readRolloutModelInfo(rolloutPath);
+    const model = String(rolloutModel.model || row.model || '').trim();
+    const reasoningEffort = String(rolloutModel.reasoningEffort || '').trim();
     const now = Date.now();
 
     const probeNormalized = normalizeEvent(
@@ -301,6 +364,9 @@ export function createCodexSqliteWatcher(options = {}) {
       };
     }
 
+    if (model) payload.model = model;
+    if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+
     const result = store.ingestEvent(payload, { host, hostOs });
     if (result && typeof onEvent === 'function' && result.changed) {
       onEvent(result);
@@ -332,6 +398,7 @@ export function createCodexSqliteWatcher(options = {}) {
         cols.has('title') ? 'title' : "'' AS title",
         cols.has('first_user_message') ? 'first_user_message' : "'' AS first_user_message",
         cols.has('name') ? 'name' : "'' AS name",
+        cols.has('model') ? 'model' : "'' AS model",
         cols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at',
         cols.has('updated_at_ms') ? 'updated_at_ms' : 'NULL AS updated_at_ms',
         cols.has('created_at_ms') ? 'created_at_ms' : 'NULL AS created_at_ms',

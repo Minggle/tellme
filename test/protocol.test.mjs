@@ -473,4 +473,16 @@ describe('protocol: 5-state priorities, sorting, grouping, and cross-host compos
     assert.equal(CANONICAL_TOOLS.length, 8);
     assert.equal(CANONICAL_STATUSES.length, 5);
   });
+
+  it('normalizes model and reasoningEffort into session meta', () => {
+    const ev = normalizeEvent({
+      tool: 'antigravity',
+      event: 'PreInvocation',
+      sessionId: 'conv-model-1',
+      model: 'gemini-4-neon-medium',
+      reasoning_effort: 'medium',
+    });
+    assert.equal(ev.meta.model, 'gemini-4-neon-medium');
+    assert.equal(ev.meta.reasoningEffort, 'medium');
+  });
 });

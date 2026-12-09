@@ -16,8 +16,8 @@ android {
         applicationId = "com.minggle.tellme"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.0.7"
+        versionCode = 8
+        versionName = "0.0.8"
         buildConfigField("String", "BUILD_DATE", "\"$buildDateStr\"")
     }
 

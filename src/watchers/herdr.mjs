@@ -282,6 +282,11 @@ export function createHerdrWatcher(options = {}) {
         continue;
       }
 
+      const model = String(agent?.model || agent?.agent_session?.model || '').trim();
+      const reasoningEffort = String(
+        agent?.reasoning_effort || agent?.reasoningEffort || agent?.effort || '',
+      ).trim();
+
       const res = store.ingestEvent(
         {
           tool,
@@ -293,11 +298,15 @@ export function createHerdrWatcher(options = {}) {
           title,
           summary,
           cwd,
+          model,
+          reasoningEffort,
           timestamp: now,
           meta: {
             source: 'herdr',
             machine: isRemote ? targetKey : 'local',
             paneId,
+            ...(model ? { model } : {}),
+            ...(reasoningEffort ? { reasoningEffort } : {}),
           },
         },
         { host: hostName, hostOs: hostOsName },

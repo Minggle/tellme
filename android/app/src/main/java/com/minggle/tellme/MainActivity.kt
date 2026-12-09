@@ -2,19 +2,27 @@ package com.minggle.tellme
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -44,6 +52,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.widget.TextViewCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import okhttp3.OkHttpClient
@@ -54,13 +63,19 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: TellMePrefs
+    private lateinit var rootFrame: FrameLayout
     private lateinit var rootView: LinearLayout
+    private lateinit var landscapeStatusRail: LinearLayout
+    private lateinit var railTimeLabel: TextView
+    private lateinit var railNetLabel: TextView
+    private lateinit var railBatteryLabel: TextView
     private lateinit var topBarView: LinearLayout
     private lateinit var topBarDivider: View
     private lateinit var webView: WebView
@@ -69,6 +84,21 @@ class MainActivity : AppCompatActivity() {
     private var hasWebError: Boolean = false
     private var webUiReady: Boolean = false
     private var pendingInstallApkFile: File? = null
+    private var statusReceiversRegistered: Boolean = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+    private val systemStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_TIME_TICK,
+                Intent.ACTION_TIME_CHANGED,
+                Intent.ACTION_TIMEZONE_CHANGED -> updateRailTime()
+                Intent.ACTION_BATTERY_CHANGED -> updateRailBattery(intent)
+            }
+        }
+    }
 
     private val updateHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -123,10 +153,25 @@ class MainActivity : AppCompatActivity() {
         lanDiscovery = LanDiscoveryHelper(this)
         NotificationHelper.ensureChannels(this)
 
+        // Allow drawing into display cutout area in landscape so we can place vertical status indicators there
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F5F5F7"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
         rootView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F5F5F7"))
-            layoutParams = ViewGroup.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
@@ -307,27 +352,121 @@ class MainActivity : AppCompatActivity() {
         root.addView(topBar)
         root.addView(topBarDivider)
         root.addView(webView)
-        setContentView(root)
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+        fun makeRailLabel(initial: String, bold: Boolean, maxSp: Int): TextView {
+            return TextView(this).apply {
+                text = initial
+                gravity = Gravity.CENTER
+                maxLines = 1
+                includeFontPadding = false
+                setTextColor(Color.parseColor("#3C3C43"))
+                if (bold) {
+                    setTypeface(typeface, Typeface.BOLD)
+                }
+                TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                    this,
+                    7,
+                    maxSp,
+                    1,
+                    TypedValue.COMPLEX_UNIT_SP
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(16)
+                )
+            }
+        }
+
+        railTimeLabel = makeRailLabel("--:--", bold = true, maxSp = 10)
+        railNetLabel = makeRailLabel("WiFi", bold = true, maxSp = 9).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(4)
+        }
+        railBatteryLabel = makeRailLabel("--%", bold = true, maxSp = 9)
+
+        landscapeStatusRail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.parseColor("#F5F5F7"))
+            setPadding(dp(2), dp(12), dp(2), dp(12))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                dp(34),
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START
+            )
+            addView(railTimeLabel)
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            })
+            addView(railNetLabel)
+            addView(railBatteryLabel)
+        }
+
+        rootFrame.addView(root)
+        rootFrame.addView(landscapeStatusRail)
+        setContentView(rootFrame)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, windowInsets ->
             val bars = windowInsets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            val cutout = windowInsets.displayCutout
             val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val topBarShown = topBarView.visibility == View.VISIBLE
-            if (topBarShown) {
-                val vPad = if (isLandscape) dp(5) else dp(10)
-                topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
-                v.setPadding(bars.left, 0, bars.right, bars.bottom)
+
+            if (isLandscape) {
+                val cutoutLeft = cutout?.safeInsetLeft ?: 0
+                val cutoutRight = cutout?.safeInsetRight ?: 0
+                val placeRight = when {
+                    cutoutLeft > 0 -> false
+                    cutoutRight > 0 -> true
+                    bars.right > bars.left && bars.right >= dp(24) -> true
+                    else -> false
+                }
+                val railW = if (placeRight) maxOf(bars.right, dp(34)) else maxOf(bars.left, dp(34))
+                val railLp = (landscapeStatusRail.layoutParams as? FrameLayout.LayoutParams)
+                    ?: FrameLayout.LayoutParams(railW, ViewGroup.LayoutParams.MATCH_PARENT)
+                railLp.width = railW
+                railLp.gravity = if (placeRight) Gravity.END else Gravity.START
+                landscapeStatusRail.layoutParams = railLp
+                landscapeStatusRail.setPadding(
+                    dp(2),
+                    bars.top + dp(10),
+                    dp(2),
+                    bars.bottom + dp(10)
+                )
+                landscapeStatusRail.visibility = View.VISIBLE
+
+                val leftPad = if (placeRight) bars.left else railW
+                val rightPad = if (placeRight) railW else bars.right
+                if (topBarShown) {
+                    val vPad = dp(5)
+                    topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
+                    root.setPadding(leftPad, 0, rightPad, bars.bottom)
+                } else {
+                    root.setPadding(leftPad, 0, rightPad, bars.bottom)
+                }
             } else {
-                val topPad = if (isLandscape) 0 else bars.top
-                v.setPadding(bars.left, topPad, bars.right, bars.bottom)
+                landscapeStatusRail.visibility = View.GONE
+                if (topBarShown) {
+                    val vPad = dp(10)
+                    topBar.setPadding(dp(14), bars.top + vPad, dp(14), vPad)
+                    root.setPadding(bars.left, 0, bars.right, bars.bottom)
+                } else {
+                    root.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                }
             }
             windowInsets
         }
 
         applySystemBarPolicy()
         applyKeepScreenOn()
+        registerLandscapeStatusMonitors()
+        refreshLandscapeStatusInfo()
         requestNotificationPermissionIfNeeded()
 
         if (!handlePairingIntent(intent)) {
@@ -344,9 +483,15 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applySystemBarPolicy()
-        if (this::rootView.isInitialized) {
-            ViewCompat.requestApplyInsets(rootView)
+        refreshLandscapeStatusInfo()
+        if (this::rootFrame.isInitialized) {
+            ViewCompat.requestApplyInsets(rootFrame)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshLandscapeStatusInfo()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -498,8 +643,129 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        unregisterLandscapeStatusMonitors()
         lanDiscovery.stop()
         super.onDestroy()
+    }
+
+    private fun registerLandscapeStatusMonitors() {
+        if (!statusReceiversRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_TIME_TICK)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+            }
+            registerReceiver(systemStatusReceiver, filter)
+            statusReceiversRegistered = true
+        }
+
+        if (networkCallback == null) {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        runOnUiThread { updateRailNetwork() }
+                    }
+
+                    override fun onLost(network: Network) {
+                        runOnUiThread { updateRailNetwork() }
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                        runOnUiThread { updateRailNetwork(networkCapabilities) }
+                    }
+                }
+                try {
+                    cm.registerDefaultNetworkCallback(cb)
+                    networkCallback = cb
+                } catch (_: Exception) {
+                    // Ignore if network callback registration is restricted
+                }
+            }
+        }
+    }
+
+    private fun unregisterLandscapeStatusMonitors() {
+        if (statusReceiversRegistered) {
+            try {
+                unregisterReceiver(systemStatusReceiver)
+            } catch (_: Exception) {
+                // Ignore if already unregistered
+            }
+            statusReceiversRegistered = false
+        }
+        val cb = networkCallback
+        if (cb != null) {
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+                // Ignore
+            }
+            networkCallback = null
+        }
+    }
+
+    private fun refreshLandscapeStatusInfo() {
+        updateRailTime()
+        updateRailNetwork()
+        val stickyBattery = try {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) {
+            null
+        }
+        updateRailBattery(stickyBattery)
+    }
+
+    private fun updateRailTime() {
+        if (!this::railTimeLabel.isInitialized) return
+        timeFormat.timeZone = TimeZone.getDefault()
+        railTimeLabel.text = timeFormat.format(Date())
+    }
+
+    private fun updateRailNetwork(overrideCaps: NetworkCapabilities? = null) {
+        if (!this::railNetLabel.isInitialized) return
+        val caps = overrideCaps ?: try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            if (active != null) cm.getNetworkCapabilities(active) else null
+        } catch (_: Exception) {
+            null
+        }
+
+        val (label, colorHex) = when {
+            caps == null -> "无网" to "#D92D20"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi" to "#007AFF"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "流量" to "#1F8B4C"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "有线" to "#007AFF"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN" to "#6D28D9"
+            else -> "在线" to "#3C3C43"
+        }
+        railNetLabel.text = label
+        railNetLabel.setTextColor(Color.parseColor(colorHex))
+    }
+
+    private fun updateRailBattery(intent: Intent?) {
+        if (!this::railBatteryLabel.isInitialized) return
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        if (level < 0 || scale <= 0) {
+            railBatteryLabel.text = "--%"
+            railBatteryLabel.setTextColor(Color.parseColor("#3C3C43"))
+            return
+        }
+        val pct = (level * 100) / scale
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        railBatteryLabel.text = if (charging) "⚡$pct%" else "$pct%"
+        val colorHex = when {
+            charging -> "#1F8B4C"
+            pct <= 20 -> "#D92D20"
+            else -> "#3C3C43"
+        }
+        railBatteryLabel.setTextColor(Color.parseColor(colorHex))
     }
 
     @Deprecated("Deprecated in Java")
@@ -567,8 +833,8 @@ class MainActivity : AppCompatActivity() {
         if (this::topBarDivider.isInitialized) {
             topBarDivider.visibility = vis
         }
-        if (this::rootView.isInitialized) {
-            ViewCompat.requestApplyInsets(rootView)
+        if (this::rootFrame.isInitialized) {
+            ViewCompat.requestApplyInsets(rootFrame)
         }
     }
 

@@ -314,6 +314,26 @@ export function normalizeEvent(raw, defaults = {}) {
     raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? { ...raw.meta } : {};
   const source = raw.source ?? meta.source ?? '';
 
+  const model = String(raw.model ?? raw.modelName ?? raw.model_name ?? meta.model ?? '').trim();
+  const reasoningEffort = String(
+    raw.reasoningEffort ??
+      raw.reasoning_effort ??
+      raw.thinkingLevel ??
+      raw.thinking_level ??
+      raw.effort ??
+      meta.reasoningEffort ??
+      meta.reasoning_effort ??
+      meta.thinkingLevel ??
+      meta.effort ??
+      '',
+  ).trim();
+  if (model) {
+    meta.model = model;
+  }
+  if (reasoningEffort) {
+    meta.reasoningEffort = reasoningEffort;
+  }
+
   const tool = normalizeTool(raw.tool ?? raw.agent ?? raw.provider ?? defaults.tool, {
     transcriptPath,
     source,

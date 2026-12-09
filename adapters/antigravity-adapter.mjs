@@ -232,6 +232,62 @@ function extractUserRequestText(content) {
   return cleanTitleText(text, 80);
 }
 
+export function readLastModelInfo(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') {
+    return { model: '', reasoningEffort: '' };
+  }
+  const target = transcriptPath.endsWith('transcript_full.jsonl')
+    ? transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
+    : transcriptPath;
+  const filePath = fs.existsSync(target) ? target : transcriptPath;
+  try {
+    if (!fs.existsSync(filePath)) return { model: '', reasoningEffort: '' };
+    const stat = fs.statSync(filePath);
+    const readSize = Math.min(stat.size, 131072);
+    if (readSize <= 0) return { model: '', reasoningEffort: '' };
+    const fd = fs.openSync(filePath, 'r');
+    let tail = '';
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+      tail = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const lines = tail.split(/\r?\n/);
+    let fallbackSettingsModel = '';
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line || !line.startsWith('{')) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (parsed?.type === 'PLANNER_RESPONSE' && typeof parsed?.model === 'string' && parsed.model.trim()) {
+        const effort = String(
+          parsed.reasoning_effort ?? parsed.reasoningEffort ?? parsed.thinking_level ?? parsed.effort ?? '',
+        ).trim();
+        return { model: parsed.model.trim(), reasoningEffort: effort };
+      }
+      if (!fallbackSettingsModel && parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
+        const m = parsed.content.match(/Model Selection`\s+from\s+[^\n]+?\s+to\s+([^.\n<]+)\./i);
+        if (m && m[1]) {
+          fallbackSettingsModel = m[1].trim();
+        }
+      }
+    }
+    if (fallbackSettingsModel) {
+      return { model: fallbackSettingsModel, reasoningEffort: '' };
+    }
+    return { model: '', reasoningEffort: '' };
+  } catch {
+    return { model: '', reasoningEffort: '' };
+  }
+}
+
 export function readLastTurnSummary(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return '';
   const target = transcriptPath.endsWith('transcript_full.jsonl')
@@ -467,6 +523,21 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
 
   const rawSummary = cleanTitleText(data.summary ?? data.message ?? '', 80);
   const summary = rawSummary || readLastTurnSummary(transcriptPath);
+  const transcriptModel = readLastModelInfo(transcriptPath);
+  const model = String(data.model ?? data.modelName ?? data.model_name ?? data.meta?.model ?? transcriptModel.model ?? '').trim();
+  const reasoningEffort = String(
+    data.reasoningEffort ??
+      data.reasoning_effort ??
+      data.thinkingLevel ??
+      data.thinking_level ??
+      data.effort ??
+      data.meta?.reasoningEffort ??
+      transcriptModel.reasoningEffort ??
+      '',
+  ).trim();
+  const meta = data.meta && typeof data.meta === 'object' ? { ...data.meta } : {};
+  if (model) meta.model = model;
+  if (reasoningEffort) meta.reasoningEffort = reasoningEffort;
 
   return {
     tool,
@@ -478,8 +549,10 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
     toolName: data.toolName ?? data.tool_name ?? '',
     title,
     summary,
+    model,
+    reasoningEffort,
     source: data.source ?? '',
-    meta: data.meta && typeof data.meta === 'object' ? data.meta : {},
+    meta,
   };
 }
 

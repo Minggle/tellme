@@ -21,7 +21,7 @@ class TellMePrefs(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_BG_ENABLED, value).apply()
 
     var keepScreenOn: Boolean
-        get() = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
+        get() = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
         set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, value).apply()
 
     var autoStartOnBoot: Boolean

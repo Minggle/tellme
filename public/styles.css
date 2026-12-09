@@ -808,6 +808,24 @@ input:focus-visible {
   white-space: nowrap;
 }
 
+.session-bottom-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.meta-pill.model-pill {
+  color: #4338CA;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  font-weight: 600;
+  max-width: 132px;
+}
+
 .session-actions {
   display: flex;
   align-items: center;
@@ -1350,13 +1368,24 @@ body.mode-menubar .topbar-primary {
 
 body.mode-menubar .status-pills {
   width: 100%;
-  justify-content: space-between;
-  gap: 4px;
+  justify-content: flex-end;
+  gap: 5px;
 }
 
 body.mode-menubar .conn-pill {
+  margin-right: auto;
   padding: 2px 7px;
   font-size: 10px;
+}
+
+body.mode-embed-pair .topbar,
+body.mode-embed-pair .notice-banner,
+body.mode-embed-pair .mobile-dock {
+  display: none !important;
+}
+
+body.mode-embed-pair .main-content {
+  padding: 8px;
 }
 
 body.mode-menubar .count-chip {
@@ -1514,6 +1543,24 @@ body.mode-menubar .apk-download-block {
 body.mode-menubar .apk-dl-qr-box {
   width: 136px;
   height: 136px;
+}
+
+.session-bottom-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.meta-pill.model-pill {
+  color: #4338CA;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  font-weight: 600;
+  max-width: 132px;
 }
 
 .session-actions {
@@ -1958,6 +2005,10 @@ body.mode-apk .apk-keep-control {
     font-size: 10px;
     padding: 0 5px;
     max-width: 112px;
+  }
+
+  body.mode-apk .meta-pill.model-pill {
+    max-width: 96px;
   }
 
   body.mode-apk .meta-time {

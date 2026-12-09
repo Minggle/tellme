@@ -65,6 +65,7 @@ function normalizeSession(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const tool = TOOL_META[raw.tool] ? raw.tool : 'claude';
   const status = raw.status || 'idle';
+  const meta = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
   return {
     id: String(raw.id || ''),
     rawSessionId: String(raw.rawSessionId ?? raw.raw_session_id ?? ''),
@@ -74,6 +75,10 @@ function normalizeSession(raw) {
     title: String(raw.title || TOOL_META[tool]?.label || tool),
     summary: String(raw.summary || ''),
     cwd: String(raw.cwd || ''),
+    model: String(raw.model ?? meta.model ?? '').trim(),
+    reasoningEffort: String(
+      raw.reasoningEffort ?? raw.reasoning_effort ?? meta.reasoningEffort ?? meta.effort ?? '',
+    ).trim(),
     status,
     unread: Boolean(raw.unread),
     startedAt: parseOptionalTimestamp(raw.startedAt ?? raw.started_at),
@@ -221,6 +226,94 @@ function getHostOsBadgeClass(osName) {
   return '';
 }
 
+function normalizeEffortShort(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (!s) return '';
+  if (s === 'minimal' || s === 'min') return 'min';
+  if (s === 'low') return 'low';
+  if (s === 'medium' || s === 'med') return 'med';
+  if (s === 'high') return 'high';
+  if (s === 'xhigh' || s === 'extra-high' || s === 'very-high') return 'xhigh';
+  if (s === 'max') return 'max';
+  if (s === 'thinking' || s === 'think') return 'think';
+  return s;
+}
+
+function formatModelBadge(rawModel, rawEffort = '') {
+  let m = String(rawModel || '').trim();
+  let effort = normalizeEffortShort(rawEffort);
+  if (!m && !effort) return '';
+
+  // Strip provider prefix like "models/" or "anthropic/"
+  m = m.replace(/^(?:models|google|anthropic|openai|deepseek)\//i, '').trim();
+
+  // Extract trailing parenthesized effort, e.g. "Gemini 4 Neon (Medium)"
+  const parenMatch = m.match(/\s*\((minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|thinking)\)\s*$/i);
+  if (parenMatch) {
+    if (!effort) effort = normalizeEffortShort(parenMatch[1]);
+    m = m.slice(0, parenMatch.index).trim();
+  }
+
+  // Extract trailing suffix effort, e.g. "gemini-4-neon-medium", "claude-opus-4-6-thinking"
+  const suffixMatch = m.match(/[\s_-]+(minimal|low|medium|med|high|xhigh|extra[\s_-]?high|max|thinking)$/i);
+  if (suffixMatch) {
+    if (!effort) effort = normalizeEffortShort(suffixMatch[1]);
+    m = m.slice(0, suffixMatch.index).trim();
+  }
+
+  // Strip date stamp suffixes like -20250929 or -preview-05-06
+  m = m.replace(/-\d{8}$/, '').replace(/-preview(?:-\d{2}-\d{2})?$/i, '').trim();
+
+  const lower = m.toLowerCase();
+  let shortModel = '';
+
+  const neonMatch = lower.match(/(?:gemini[\s_-]*\d*(?:\.\d+)?[\s_-]*)?neon(?:[\s_-]+([a-z0-9.]+))?/);
+  if (neonMatch && lower.includes('neon')) {
+    shortModel = neonMatch[1] ? `Neon ${neonMatch[1]}` : 'Neon';
+  } else if (lower.startsWith('gemini')) {
+    const rest = m.replace(/^gemini[\s_-]*/i, '').replace(/[-_]+/g, ' ').trim();
+    const titled = rest.replace(/\b([a-z])/g, (ch) => ch.toUpperCase());
+    shortModel = titled ? `Gem ${titled}` : 'Gemini';
+  } else if (lower.includes('claude')) {
+    const famMatch = lower.match(/(opus|sonnet|haiku)[\s_-]*(\d+(?:[.-]\d+)?)?/);
+    if (famMatch) {
+      const fam = famMatch[1].charAt(0).toUpperCase() + famMatch[1].slice(1);
+      const ver = famMatch[2] ? famMatch[2].replace(/-/g, '.') : '';
+      shortModel = ver ? `${fam} ${ver}` : fam;
+    } else {
+      const altMatch = lower.match(/claude[\s_-]*(\d+(?:[.-]\d+)?)[\s_-]*(opus|sonnet|haiku)/);
+      if (altMatch) {
+        const fam = altMatch[2].charAt(0).toUpperCase() + altMatch[2].slice(1);
+        const ver = altMatch[1].replace(/-/g, '.');
+        shortModel = `${fam} ${ver}`;
+      } else {
+        shortModel = 'Claude';
+      }
+    }
+  } else if (/^gpt[-_\s]?/i.test(lower)) {
+    const verMatch = lower.match(/^gpt[-_\s]?(\d+(?:\.\d+)?)(?:[-_\s]+(mini|nano|turbo))?/);
+    if (verMatch) {
+      shortModel = verMatch[2] ? `GPT-${verMatch[1]} ${verMatch[2]}` : `GPT-${verMatch[1]}`;
+    } else {
+      shortModel = m.toUpperCase();
+    }
+  } else if (/^o\d/i.test(lower)) {
+    shortModel = lower;
+  } else if (lower.startsWith('deepseek')) {
+    if (lower.includes('reasoner') || lower.includes('r1')) shortModel = 'DS-R1';
+    else if (lower.includes('v3')) shortModel = 'DS-V3';
+    else if (lower.includes('chat')) shortModel = 'DS-Chat';
+    else shortModel = m.replace(/^deepseek[-_\s]*/i, 'DS-');
+  } else if (lower.startsWith('kimi')) {
+    const rest = m.replace(/^kimi[-_\s]*/i, '').replace(/[-_]+/g, ' ').trim();
+    shortModel = rest ? `Kimi ${rest.toUpperCase()}` : 'Kimi';
+  } else {
+    shortModel = m.length > 16 ? `${m.slice(0, 15)}…` : m;
+  }
+
+  return [shortModel, effort].filter(Boolean).join(' ');
+}
+
 function basename(p) {
   if (!p) return '';
   const cleaned = String(p).replace(/[\\/]+$/, '');
@@ -271,9 +364,13 @@ if (urlToken) {
 }
 
 const isMenubarMode = urlMode === 'menubar';
+const isEmbedPairMode = params.get('embed') === 'pair';
 const isApkMode = urlMode === 'apk' || typeof window.TellMeAndroid !== 'undefined';
 if (isMenubarMode) {
   document.body.classList.add('mode-menubar');
+}
+if (isEmbedPairMode) {
+  document.body.classList.add('mode-embed-pair');
 }
 if (isApkMode) {
   document.body.classList.add('mode-apk');
@@ -285,7 +382,7 @@ const initialSavedView = savedViewRaw === 'flat'
   : (savedViewRaw === 'grouped' ? 'grouped' : (isApkMode ? 'flat' : 'grouped'));
 const state = {
   token: safeStorageGet(STORAGE_KEYS.TOKEN, ''),
-  view: urlTab === 'pair' ? 'pair' : initialSavedView,
+  view: (isEmbedPairMode || urlTab === 'pair') ? 'pair' : initialSavedView,
   selectedHost: safeStorageGet(STORAGE_KEYS.HOST, 'all'),
   muted: safeStorageGet(STORAGE_KEYS.MUTED, 'false') === 'true',
   sessionsMap: new Map(),
@@ -1023,6 +1120,8 @@ function renderSessionCardHtml(session, showToolTag) {
   const startTs = session.startedAt || session.updatedAt;
   const elapsedText = isRunning ? formatDuration(Date.now() - startTs) : '';
   const relTime = formatRelativeTime(session.updatedAt);
+  const modelBadge = formatModelBadge(session.model, session.reasoningEffort);
+  const modelFullTitle = [session.model, session.reasoningEffort].filter(Boolean).join(' · ');
 
   const metaLine = [showToolTag ? toolMeta.label : '', session.host].filter(Boolean).join(' · ');
 
@@ -1062,14 +1161,17 @@ function renderSessionCardHtml(session, showToolTag) {
             ${cwdShort ? `<span class="meta-pill" title="${escapeHtml(session.cwd)}">${escapeHtml(cwdShort)}</span>` : ''}
             <span class="meta-time" data-updated-at="${session.updatedAt}">${relTime}</span>
           </div>
-          <div class="session-actions">
-            <button
-              type="button"
-              class="focus-btn"
-              data-action="focus"
-              data-session-id="${escapeHtml(session.id)}"
-              title="唤起对应工具窗口并标为已读"
-            >唤起</button>
+          <div class="session-bottom-right">
+            ${modelBadge ? `<span class="meta-pill model-pill" title="${escapeHtml(modelFullTitle)}">${escapeHtml(modelBadge)}</span>` : ''}
+            <div class="session-actions">
+              <button
+                type="button"
+                class="focus-btn"
+                data-action="focus"
+                data-session-id="${escapeHtml(session.id)}"
+                title="唤起对应工具窗口并标为已读"
+              >唤起</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1469,7 +1571,7 @@ function renderPairPanelContent() {
   if (els.pairApkDownload) {
     els.pairApkDownload.classList.toggle('hidden', !isApk);
     if (isApk && els.pairApkDlQr && !els.pairApkDlQr.dataset.rendered) {
-      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.7.apk';
+      const apkDownloadUrl = 'https://github.com/Minggle/tellme/releases/latest/download/TellMe-Android-v0.0.8.apk';
       try {
         els.pairApkDlQr.innerHTML = generateQrSvg(apkDownloadUrl, {
           ariaLabel: `扫码下载 TellMe 安卓 APK ${apkDownloadUrl}`,

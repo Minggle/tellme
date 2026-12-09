@@ -190,6 +190,8 @@ internal sealed class SessionItem
     public string Cwd { get; set; } = "";
     public string Host { get; set; } = "";
     public string HostOs { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string ReasoningEffort { get; set; } = "";
 }
 
 internal sealed class CountsState
@@ -277,6 +279,7 @@ internal sealed class AppleSessionCard : Control
     private readonly string _hostOs;
     private readonly string _titleText;
     private readonly string _summaryText;
+    private readonly string _modelBadge;
     private readonly Action _onFocus;
     private readonly Action _onDismiss;
     private bool _hover;
@@ -300,6 +303,7 @@ internal sealed class AppleSessionCard : Control
         string hostOs,
         string titleText,
         string summaryText,
+        string modelBadge,
         Action onFocus,
         Action onDismiss)
     {
@@ -312,6 +316,7 @@ internal sealed class AppleSessionCard : Control
         _hostOs = hostOs;
         _titleText = titleText;
         _summaryText = summaryText;
+        _modelBadge = modelBadge;
         _onFocus = onFocus;
         _onDismiss = onDismiss;
         Size = new Size(width, height);
@@ -476,9 +481,34 @@ internal sealed class AppleSessionCard : Control
             using var titleBrush = new SolidBrush(ColorTranslator.FromHtml("#1D1D1F"));
             g.DrawString(_titleText, FontTitle, titleBrush, new RectangleF(padX, F(40f), contentW, F(22f)), sfLeft);
 
-            // Row 3: Summary / latest user prompt
+            // Row 3: Summary / latest user prompt + optional right-aligned model badge
+            float modelPillW = 0f;
+            float modelGap = 0f;
+            if (!string.IsNullOrWhiteSpace(_modelBadge))
+            {
+                var mSize = g.MeasureString(_modelBadge, FontOsBadge);
+                modelPillW = Math.Min(F(110f), mSize.Width + F(10f));
+                modelGap = F(8f);
+            }
+            var sumW = Math.Max(F(40f), contentW - (modelPillW > 0f ? modelPillW + modelGap : 0f));
             using var sumBrush = new SolidBrush(ColorTranslator.FromHtml("#6E6E73"));
-            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(65f), contentW, F(20f)), sfLeft);
+            g.DrawString(_summaryText, FontSummary, sumBrush, new RectangleF(padX, F(65f), sumW, F(20f)), sfLeft);
+
+            if (modelPillW > 0f)
+            {
+                var mH = F(17f);
+                var mY = F(66.5f);
+                var mX = Width - padX - modelPillW;
+                var mRect = new RectangleF(mX, mY, modelPillW, mH);
+                using var mPath = AppleUi.RoundedRect(mRect, F(4f));
+                using var mBg = new SolidBrush(Color.FromArgb(26, 99, 102, 241));
+                using var mBorder = new Pen(Color.FromArgb(56, 99, 102, 241), 1f);
+                using var mFg = new SolidBrush(ColorTranslator.FromHtml("#4338CA"));
+                using var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                g.FillPath(mBg, mPath);
+                g.DrawPath(mBorder, mPath);
+                g.DrawString(_modelBadge, FontOsBadge, mFg, mRect, sfCenter);
+            }
         }
     }
 }
@@ -519,7 +549,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private readonly Panel _webPanel;
     private WebView2? _webView;
     private bool _webViewInitializing;
-    private string _activeView = "sessions"; // "sessions" | "pair" | "dashboard"
+    private string _activeView = "sessions"; // "sessions" | "pair"
     private readonly ApplePillButton _btnPair;
     private readonly ApplePillButton _btnMute;
     private readonly ApplePillButton _btnWeb;
@@ -626,16 +656,16 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var btnReadAll = CreateHeaderButton("全已读", S(72));
         _btnPair = CreateHeaderButton("手机", S(72));
         _btnMute = CreateHeaderButton("静音", S(72));
-        _btnWeb = CreateHeaderButton("看板", S(72));
+        _btnWeb = CreateHeaderButton("网页版", S(72));
         _btnPin = CreateHeaderButton("钉住", S(72));
         _btnPin.Margin = new Padding(0);
         actionRow.Controls.AddRange(new Control[] { btnReadAll, _btnPair, _btnMute, _btnWeb, _btnPin });
 
         var headerTip = new ToolTip();
         headerTip.SetToolTip(btnReadAll, "将所有未读已完成/异常会话全部标为已读");
-        headerTip.SetToolTip(_btnPair, "在框内显示手机扫码配对与安卓 APK 下载码");
+        headerTip.SetToolTip(_btnPair, "在框内切换手机扫码配对与多机云端设置（再次点击返回会话列表）");
         headerTip.SetToolTip(_btnMute, "切换全局通知静音");
-        headerTip.SetToolTip(_btnWeb, "在框内切换完整 Web 看板");
+        headerTip.SetToolTip(_btnWeb, "在默认浏览器中打开完整 Web 看板");
         headerTip.SetToolTip(_btnPin, "钉住窗口（点击其他地方也不关闭）");
 
         _sessionFlow = new FlowLayoutPanel
@@ -688,7 +718,11 @@ internal sealed class TellMeTrayContext : ApplicationContext
         btnReadAll.Click += async (_, _) => await MarkAllReadAsync();
         _btnPair.Click += async (_, _) => await ToggleInlineViewAsync("pair");
         _btnMute.Click += async (_, _) => await ToggleMuteAsync();
-        _btnWeb.Click += async (_, _) => await ToggleInlineViewAsync("dashboard");
+        _btnWeb.Click += (_, _) =>
+        {
+            if (!_pinned) _popup.Hide();
+            OpenSafeHttpUrl(_config.BuildUrl("/"));
+        };
         _btnPin.Click += (_, _) =>
         {
             _pinned = !_pinned;
@@ -877,14 +911,17 @@ internal sealed class TellMeTrayContext : ApplicationContext
             return;
         }
 
-        var url = targetView == "pair"
-            ? _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" })
-            : _config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar" });
+        var url = _config.BuildUrl("/", new Dictionary<string, string>
+        {
+            ["mode"] = "menubar",
+            ["tab"] = "pair",
+            ["embed"] = "pair",
+        });
 
         _floatOpenedPopup = false;
-        _activeView = targetView;
-        _btnPair.Active = targetView == "pair";
-        _btnWeb.Active = targetView == "dashboard";
+        _activeView = "pair";
+        _btnPair.Active = true;
+        _btnWeb.Active = false;
         _sessionFlow.Visible = false;
         _webPanel.Visible = true;
         _webPanel.BringToFront();
@@ -966,6 +1003,110 @@ internal sealed class TellMeTrayContext : ApplicationContext
         "opencode" => "OpenCode",
         _ => string.IsNullOrWhiteSpace(tool) ? "AI" : tool,
     };
+
+    private static string NormalizeEffortShort(string raw)
+    {
+        var s = (raw ?? "").Trim().ToLowerInvariant().Replace(' ', '-').Replace('_', '-');
+        return s switch
+        {
+            "" => "",
+            "minimal" or "min" => "min",
+            "low" => "low",
+            "medium" or "med" => "med",
+            "high" => "high",
+            "xhigh" or "extra-high" or "very-high" => "xhigh",
+            "max" => "max",
+            "thinking" or "think" => "think",
+            _ => s,
+        };
+    }
+
+    private static string FormatModelBadge(string rawModel, string rawEffort)
+    {
+        var m = (rawModel ?? "").Trim();
+        var effort = NormalizeEffortShort(rawEffort);
+        if (string.IsNullOrEmpty(m) && string.IsNullOrEmpty(effort)) return "";
+
+        var slashIdx = m.IndexOf('/');
+        if (slashIdx > 0 && slashIdx < m.Length - 1)
+        {
+            var prefix = m[..slashIdx].ToLowerInvariant();
+            if (prefix is "models" or "google" or "anthropic" or "openai" or "deepseek")
+            {
+                m = m[(slashIdx + 1)..].Trim();
+            }
+        }
+
+        var parenMatch = System.Text.RegularExpressions.Regex.Match(
+            m,
+            @"\s*\((minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|thinking)\)\s*$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (parenMatch.Success)
+        {
+            if (string.IsNullOrEmpty(effort)) effort = NormalizeEffortShort(parenMatch.Groups[1].Value);
+            m = m[..parenMatch.Index].Trim();
+        }
+
+        var suffixMatch = System.Text.RegularExpressions.Regex.Match(
+            m,
+            @"[\s_-]+(minimal|low|medium|med|high|xhigh|extra[\s_-]?high|max|thinking)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (suffixMatch.Success)
+        {
+            if (string.IsNullOrEmpty(effort)) effort = NormalizeEffortShort(suffixMatch.Groups[1].Value);
+            m = m[..suffixMatch.Index].Trim();
+        }
+
+        m = System.Text.RegularExpressions.Regex.Replace(m, @"-\d{8}$", "");
+        m = System.Text.RegularExpressions.Regex.Replace(m, @"-preview(?:-\d{2}-\d{2})?$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+
+        var lower = m.ToLowerInvariant();
+        string shortModel;
+        if (lower.Contains("neon"))
+        {
+            shortModel = "Neon";
+        }
+        else if (lower.StartsWith("gemini"))
+        {
+            var rest = System.Text.RegularExpressions.Regex.Replace(m, @"^gemini[\s_-]*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                .Replace('-', ' ').Replace('_', ' ').Trim();
+            shortModel = string.IsNullOrEmpty(rest) ? "Gemini" : $"Gem {rest}";
+        }
+        else if (lower.Contains("claude"))
+        {
+            var fm = System.Text.RegularExpressions.Regex.Match(lower, @"(opus|sonnet|haiku)[\s_-]*(\d+(?:[.-]\d+)?)?");
+            if (fm.Success)
+            {
+                var fam = char.ToUpperInvariant(fm.Groups[1].Value[0]) + fm.Groups[1].Value[1..];
+                var ver = fm.Groups[2].Value.Replace('-', '.');
+                shortModel = string.IsNullOrEmpty(ver) ? fam : $"{fam} {ver}";
+            }
+            else
+            {
+                shortModel = "Claude";
+            }
+        }
+        else if (lower.StartsWith("gpt"))
+        {
+            var gm = System.Text.RegularExpressions.Regex.Match(lower, @"^gpt[-_\s]?(\d+(?:\.\d+)?)(?:[-_\s]+(mini|nano|turbo))?");
+            shortModel = gm.Success
+                ? (string.IsNullOrEmpty(gm.Groups[2].Value) ? $"GPT-{gm.Groups[1].Value}" : $"GPT-{gm.Groups[1].Value} {gm.Groups[2].Value}")
+                : m.ToUpperInvariant();
+        }
+        else if (lower.StartsWith("deepseek"))
+        {
+            if (lower.Contains("reasoner") || lower.Contains("r1")) shortModel = "DS-R1";
+            else if (lower.Contains("v3")) shortModel = "DS-V3";
+            else if (lower.Contains("chat")) shortModel = "DS-Chat";
+            else shortModel = "DS";
+        }
+        else
+        {
+            shortModel = m.Length > 16 ? m[..15] + "…" : m;
+        }
+
+        return string.IsNullOrEmpty(effort) ? shortModel : (string.IsNullOrEmpty(shortModel) ? effort : $"{shortModel} {effort}");
+    }
 
     private static string FormatProjectSessionTitle(string rawTitle, string cwd, string fallback)
     {
@@ -1233,6 +1374,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                 var metaText = string.IsNullOrWhiteSpace(s.Host) ? toolLabel : $"{toolLabel} · {s.Host}";
                 var titleText = FormatProjectSessionTitle(s.Title, s.Cwd, toolLabel);
                 var sumText = !string.IsNullOrWhiteSpace(s.Summary) ? s.Summary : s.Cwd;
+                var modelBadge = FormatModelBadge(s.Model, s.ReasoningEffort);
                 var sid = s.Id;
 
                 var card = new AppleSessionCard(
@@ -1246,6 +1388,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     s.HostOs,
                     titleText,
                     sumText,
+                    modelBadge,
                     onFocus: () =>
                     {
                         _pinned = false;
@@ -1438,7 +1581,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         {
             return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
-        return "0.0.7";
+        return "0.0.8";
     }
 
     private static string GetAppBuildTimeString()
@@ -2067,18 +2210,24 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         return list;
     }
 
-    private static SessionItem ParseSession(JsonObject obj) => new()
+    private static SessionItem ParseSession(JsonObject obj)
     {
-        Id = obj["id"]?.GetValue<string>() ?? "",
-        Tool = obj["tool"]?.GetValue<string>() ?? "",
-        Status = obj["status"]?.GetValue<string>() ?? "idle",
-        Unread = obj["unread"]?.GetValue<bool>() ?? false,
-        Title = obj["title"]?.GetValue<string>() ?? "",
-        Summary = obj["summary"]?.GetValue<string>() ?? "",
-        Cwd = obj["cwd"]?.GetValue<string>() ?? "",
-        Host = obj["host"]?.GetValue<string>() ?? "",
-        HostOs = obj["hostOs"]?.GetValue<string>() ?? obj["host_os"]?.GetValue<string>() ?? "",
-    };
+        var meta = obj["meta"] as JsonObject;
+        return new SessionItem
+        {
+            Id = obj["id"]?.GetValue<string>() ?? "",
+            Tool = obj["tool"]?.GetValue<string>() ?? "",
+            Status = obj["status"]?.GetValue<string>() ?? "idle",
+            Unread = obj["unread"]?.GetValue<bool>() ?? false,
+            Title = obj["title"]?.GetValue<string>() ?? "",
+            Summary = obj["summary"]?.GetValue<string>() ?? "",
+            Cwd = obj["cwd"]?.GetValue<string>() ?? "",
+            Host = obj["host"]?.GetValue<string>() ?? "",
+            HostOs = obj["hostOs"]?.GetValue<string>() ?? obj["host_os"]?.GetValue<string>() ?? "",
+            Model = obj["model"]?.GetValue<string>() ?? meta?["model"]?.GetValue<string>() ?? "",
+            ReasoningEffort = obj["reasoningEffort"]?.GetValue<string>() ?? meta?["reasoningEffort"]?.GetValue<string>() ?? meta?["effort"]?.GetValue<string>() ?? "",
+        };
+    }
 
     private void ExitApp()
     {

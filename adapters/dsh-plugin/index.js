@@ -141,6 +141,12 @@ function buildPayload(session, eventType, eventData = {}) {
   }
 
   const title = formatProjectSessionTitle(cwd, rawTitle);
+  const model = String(eventData?.model || header.model || session?.model || '').trim();
+  const reasoningEffort = String(
+    eventData?.reasoningEffort || eventData?.reasoning_effort || header.reasoningEffort || '',
+  ).trim();
+  if (model) meta.model = model;
+  if (reasoningEffort) meta.reasoningEffort = reasoningEffort;
 
   return {
     tool: 'deepseek_harness',
@@ -149,6 +155,8 @@ function buildPayload(session, eventType, eventData = {}) {
     cwd,
     title,
     summary,
+    model,
+    reasoningEffort,
     timestamp: Date.now(),
     data: eventData,
     meta,

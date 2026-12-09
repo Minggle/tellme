@@ -239,9 +239,17 @@ export class TellMeStore {
         event.status === 'running' &&
         previousStatus !== 'running';
       const nextSummary = nonEmpty(event.summary) || (isNewTurnStarting ? '' : existing?.summary || '');
+      const existingMeta = safeJsonParse(existing?.meta_json, {});
+      const incomingMeta = event.meta && typeof event.meta === 'object' ? { ...event.meta } : {};
+      if (!nonEmpty(incomingMeta.model) && nonEmpty(existingMeta.model)) {
+        incomingMeta.model = existingMeta.model;
+      }
+      if (!nonEmpty(incomingMeta.reasoningEffort) && nonEmpty(existingMeta.reasoningEffort)) {
+        incomingMeta.reasoningEffort = existingMeta.reasoningEffort;
+      }
       const mergedMeta = {
-        ...safeJsonParse(existing?.meta_json, {}),
-        ...(event.meta || {}),
+        ...existingMeta,
+        ...incomingMeta,
       };
       const nextMetaJson = JSON.stringify(mergedMeta);
 
@@ -264,7 +272,8 @@ export class TellMeStore {
             nextTitle !== existing.title ||
             nextSummary !== existing.summary ||
             nextCwd !== existing.cwd ||
-            nextTranscript !== existing.transcript_path;
+            nextTranscript !== existing.transcript_path ||
+            nextMetaJson !== existing.meta_json;
         } else {
           nextStatus = 'idle';
           nextUnread = 0;
@@ -330,7 +339,8 @@ export class TellMeStore {
           !existing ||
           nextUnread !== Number(existing.unread) ||
           nextTitle !== existing.title ||
-          nextSummary !== existing.summary;
+          nextSummary !== existing.summary ||
+          nextMetaJson !== existing.meta_json;
       }
 
       if (!existing) {
