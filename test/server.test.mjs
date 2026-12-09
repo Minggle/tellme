@@ -1046,4 +1046,102 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(freshUpdate.staleIgnored, undefined);
     assert.equal(hub.store.getSession(winRes.session.id).status, 'running');
   });
+
+  it('reconciles fired one-shot Timer sessions and prevents running_heartbeat from blocking 30m stale fallback', async () => {
+    const dataDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+
+    // Case 1: One-shot Timer already fired and planner finished -> reconciled within 15s (not held for 30m)
+    const timerTranscript = path.join(dataDir, 'timer-done-transcript.jsonl');
+    fs.writeFileSync(
+      timerTranscript,
+      [
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content:
+            'Tool is running as a background task with task id: conv-timer-1/task-124\nTask Description: Timer: 1m 30s, Prompt: check',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Message] timestamp=2026-12-09T02:05:30Z sender=conv-timer-1/task-124 content=check',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '全部完成',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const twentySecAgo = new Date(now - 20_000);
+    fs.utimesSync(timerTranscript, twentySecAgo, twentySecAgo);
+
+    const timerRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-timer-1',
+      event: 'PreInvocation',
+      status: 'running',
+      title: 'Timer Session',
+      transcriptPath: timerTranscript,
+      timestamp: now - 20_000,
+    });
+
+    // Case 2: Unfinished background task whose transcript has been quiet > 30m, even after a recent running_heartbeat
+    const bgTranscript = path.join(dataDir, 'stuck-bg-transcript.jsonl');
+    fs.writeFileSync(
+      bgTranscript,
+      JSON.stringify({
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Tool is running as a background task with task id: conv-bg-1/task-9\nTask Description: Long cmd',
+      }) + '\n',
+      'utf8',
+    );
+    const fortyMinAgo = new Date(now - 40 * 60 * 1000);
+    fs.utimesSync(bgTranscript, fortyMinAgo, fortyMinAgo);
+
+    const bgStart = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-bg-1',
+      event: 'PreInvocation',
+      status: 'running',
+      title: 'Stuck BG Session',
+      transcriptPath: bgTranscript,
+      timestamp: now - 40 * 60 * 1000,
+    });
+    // Simulate a running_heartbeat emitted 2 minutes ago (which refreshes updatedAt)
+    hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-bg-1',
+      event: 'running_heartbeat',
+      status: 'running',
+      title: 'Stuck BG Session',
+      transcriptPath: bgTranscript,
+      timestamp: now - 2 * 60 * 1000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+
+    assert.equal(hub.store.getSession(timerRes.session.id).status, 'idle');
+    assert.equal(hub.store.getSession(bgStart.session.id).status, 'idle');
+  });
 });

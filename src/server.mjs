@@ -1338,6 +1338,7 @@ export function createTellMeServer(options = {}) {
         return false;
       }
       const activeTasks = new Set();
+      const oneShotTimerTasks = new Set();
       const childConvIds = new Set();
       for (const line of tail.split(/\r?\n/)) {
         const trimmed = line?.trim();
@@ -1353,12 +1354,25 @@ export function createTellMeServer(options = {}) {
         if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
           if (entry.content.includes('All your background tasks have been stopped')) {
             activeTasks.clear();
+            oneShotTimerTasks.clear();
             continue;
           }
           for (const m of entry.content.matchAll(
             /Task id "([^"]+)" (?:finished|was canceled|canceled|failed|stopped|killed)/g,
           )) {
-            if (m[1]) activeTasks.delete(m[1]);
+            if (m[1]) {
+              activeTasks.delete(m[1]);
+              oneShotTimerTasks.delete(m[1]);
+            }
+          }
+        }
+
+        if (entry.type === 'SYSTEM_MESSAGE' && oneShotTimerTasks.size > 0) {
+          for (const m of entry.content.matchAll(/\bsender=([^\s"'\\]+)/g)) {
+            if (m[1] && oneShotTimerTasks.has(m[1])) {
+              activeTasks.delete(m[1]);
+              oneShotTimerTasks.delete(m[1]);
+            }
           }
         }
 
@@ -1366,9 +1380,12 @@ export function createTellMeServer(options = {}) {
           const header = extractGenericSystemHeader(entry.content);
           if (!header) continue;
           for (const m of header.matchAll(
-            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)/g,
+            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(Timer:))?/g,
           )) {
-            if (m[1]) activeTasks.add(m[1]);
+            if (m[1]) {
+              activeTasks.add(m[1]);
+              if (m[2]) oneShotTimerTasks.add(m[1]);
+            }
           }
           for (const m of header.matchAll(
             /"status"\s*:\s*"added"[^}]*"conversation_id"\s*:\s*"([0-9a-f-]{36})"/gi,
@@ -1737,7 +1754,14 @@ export function createTellMeServer(options = {}) {
               const quietMs = now - stat.mtimeMs;
               const hasBg = transcriptHasPendingBackgroundTask(targetPath);
               if (hasBg) {
-                if (quietMs > 30 * 60 * 1000 && idleSinceUpdate > 30 * 60 * 1000) {
+                const startedAt = Number(s.startedAt) || 0;
+                const elapsedSinceStart = startedAt > 0 ? now - startedAt : idleSinceUpdate;
+                const staleByQuietAndRuntime =
+                  quietMs > 30 * 60 * 1000 &&
+                  (s.lastEventType === 'running_heartbeat'
+                    ? elapsedSinceStart > 30 * 60 * 1000
+                    : idleSinceUpdate > 30 * 60 * 1000);
+                if (staleByQuietAndRuntime) {
                   isStale = true;
                 }
               } else if (quietMs > 90_000 && idleSinceUpdate > 90_000) {
@@ -1981,6 +2005,27 @@ if (isDirectRun()) {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  const parentPid = Number.parseInt(String(process.env.TELLME_PARENT_PID || ''), 10);
+  const watchedBundlePath = String(process.env.TELLME_BUNDLE_PATH || '').trim();
+  if ((Number.isFinite(parentPid) && parentPid > 1) || watchedBundlePath) {
+    const parentWatchTimer = setInterval(() => {
+      if (Number.isFinite(parentPid) && parentPid > 1) {
+        try {
+          process.kill(parentPid, 0);
+        } catch (err) {
+          if (err && err.code === 'ESRCH') {
+            shutdown('PARENT_EXIT');
+            return;
+          }
+        }
+      }
+      if (watchedBundlePath && !fs.existsSync(watchedBundlePath)) {
+        shutdown('BUNDLE_REMOVED');
+      }
+    }, 4000);
+    parentWatchTimer.unref?.();
+  }
 
   hub
     .start()

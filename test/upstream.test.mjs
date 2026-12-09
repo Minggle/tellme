@@ -734,3 +734,53 @@ test('cloud hub stale_reconcile propagates to downstream hubs pulling via SSE', 
     fs.rmSync(macDir, { recursive: true, force: true });
   }
 });
+
+test('upstream forwarder retries once after a transient timeout and succeeds', async () => {
+  let attempts = 0;
+  const forwarder = createUpstreamForwarder({
+    hostAlias: 'Mac-Mini',
+    retryDelayMs: 10,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  forwarder.configure({
+    enabled: true,
+    url: 'https://cloud.example.com',
+    token: 'tok-retry',
+    timeoutMs: 3000,
+    pullEnabled: false,
+  });
+
+  forwarder.forwardSessionResult({
+    session: {
+      id: 'tm_retry_1',
+      rawSessionId: 'retry-conv-1',
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      hostOs: 'darwin',
+      status: 'running',
+      title: 'Retry Test',
+      summary: 'testing',
+      updatedAt: Date.now(),
+      lastEventType: 'PreInvocation',
+    },
+  });
+
+  const status = await waitFor(() => {
+    const s = forwarder.getStatus();
+    return s.sentCount >= 1 ? s : null;
+  }, 2000);
+
+  assert.equal(attempts, 2);
+  assert.equal(status.sentCount, 1);
+  assert.equal(status.failedCount, 0);
+  assert.equal(status.lastError, null);
+});

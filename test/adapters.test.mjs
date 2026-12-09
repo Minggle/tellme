@@ -770,4 +770,50 @@ describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and un
     assert.ok(afterUninstall.includes('model_reasoning_effort = "high"'));
     assert.ok(afterUninstall.includes('[hooks.state]'));
   });
+
+  it('hasPendingBackgroundTask clears one-shot Timer tasks once their SYSTEM_MESSAGE fires', () => {
+    const tmpDir = makeTempDir('tellme-timer-bg-');
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+
+    const lines = [
+      JSON.stringify({
+        step_index: 124,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content:
+          'Created At: 2026-12-09T10:03:59+08:00\nTool is running as a background task with task id: conv-timer/task-124\nTask Description: Timer: 1m 30s, Prompt: 检查打包状态',
+      }),
+      JSON.stringify({
+        step_index: 125,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '已设置定时跟踪',
+      }),
+    ];
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    // Once the one-shot timer delivers its SYSTEM_MESSAGE, it is no longer pending
+    lines.push(
+      JSON.stringify({
+        step_index: 126,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09T02:05:30Z sender=conv-timer/task-124 priority=MESSAGE_PRIORITY_HIGH content=检查打包状态\n</SYSTEM_MESSAGE>',
+      }),
+      JSON.stringify({
+        step_index: 127,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '三端打包已全部完成。',
+      }),
+    );
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+  });
 });

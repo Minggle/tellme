@@ -83,7 +83,7 @@ export function getDefaultConfig() {
       enabled: false,
       url: '',
       token: '',
-      timeoutMs: 3000,
+      timeoutMs: 8000,
       pullEnabled: true,
     },
   };

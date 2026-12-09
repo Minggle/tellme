@@ -1,7 +1,8 @@
-const DEFAULT_TIMEOUT_MS = 3000;
+const DEFAULT_TIMEOUT_MS = 8000;
 const MIN_TIMEOUT_MS = 500;
-const MAX_TIMEOUT_MS = 15000;
+const MAX_TIMEOUT_MS = 20000;
 const MAX_SEND_QUEUE = 200;
+const DEFAULT_RETRY_DELAY_MS = 400;
 
 export const UPSTREAM_HOP_HEADER = 'x-tellme-upstream-hop';
 export const UPSTREAM_FROM_HEADER = 'x-tellme-forwarded-from';
@@ -39,6 +40,10 @@ export function isUpstreamForwardedRequest(req) {
 export function createUpstreamForwarder(options = {}) {
   let hostAlias = String(options.hostAlias || 'tellme-hub');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const retryDelayMs =
+    Number.isFinite(Number(options.retryDelayMs)) && Number(options.retryDelayMs) >= 0
+      ? Number(options.retryDelayMs)
+      : DEFAULT_RETRY_DELAY_MS;
   const onRemoteSnapshot = typeof options.onRemoteSnapshot === 'function' ? options.onRemoteSnapshot : null;
   const onRemoteSession = typeof options.onRemoteSession === 'function' ? options.onRemoteSession : null;
   const onRemoteStateChange = typeof options.onRemoteStateChange === 'function' ? options.onRemoteStateChange : null;
@@ -114,6 +119,34 @@ export function createUpstreamForwarder(options = {}) {
     };
   }
 
+  async function sendOnce(method, targetUrl, headers, serializedBody, timeoutMs) {
+    const init = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (serializedBody !== undefined) {
+      init.body = serializedBody;
+    }
+
+    lastAttemptAt = Date.now();
+    try {
+      const res = await fetchImpl(targetUrl, init);
+      if (!res || !res.ok) {
+        const status = res?.status || 0;
+        const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+        return { ok: false, retryable, error: `HTTP ${status || 'error'}` };
+      }
+      return { ok: true, retryable: false, error: null };
+    } catch (err) {
+      return {
+        ok: false,
+        retryable: true,
+        error: err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'network_error',
+      };
+    }
+  }
+
   async function sendRequest(method, endpointPath, body) {
     if (!isActive()) return false;
     const targetUrl = `${currentConfig.url}${endpointPath}`;
@@ -124,36 +157,38 @@ export function createUpstreamForwarder(options = {}) {
     if (currentConfig.token) {
       headers.Authorization = `Bearer ${currentConfig.token}`;
     }
-    const init = {
-      method,
-      headers,
-      signal: AbortSignal.timeout(currentConfig.timeoutMs),
-    };
+    let serializedBody;
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
+      serializedBody = JSON.stringify(body);
     }
 
-    lastAttemptAt = Date.now();
-    try {
-      const res = await fetchImpl(targetUrl, init);
-      if (!res || !res.ok) {
-        const status = res?.status || 0;
-        failedCount += 1;
-        lastErrorAt = Date.now();
-        lastError = `HTTP ${status || 'error'}`;
-        return false;
+    const firstTimeoutMs = currentConfig.timeoutMs;
+    let outcome = await sendOnce(method, targetUrl, headers, serializedBody, firstTimeoutMs);
+    if (!outcome.ok && outcome.retryable && isActive()) {
+      if (retryDelayMs > 0) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, retryDelayMs);
+          timer.unref?.();
+        });
       }
+      if (isActive()) {
+        const retryTimeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(firstTimeoutMs, DEFAULT_TIMEOUT_MS));
+        outcome = await sendOnce(method, targetUrl, headers, serializedBody, retryTimeoutMs);
+      }
+    }
+
+    if (outcome.ok) {
       sentCount += 1;
       lastSuccessAt = Date.now();
       lastError = null;
       return true;
-    } catch (err) {
-      failedCount += 1;
-      lastErrorAt = Date.now();
-      lastError = err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'network_error';
-      return false;
     }
+
+    failedCount += 1;
+    lastErrorAt = Date.now();
+    lastError = outcome.error || 'network_error';
+    return false;
   }
 
   async function drainSendQueue() {

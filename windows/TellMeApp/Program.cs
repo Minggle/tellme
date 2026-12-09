@@ -2229,6 +2229,35 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         };
     }
 
+    private void StopLocalCompanionProcesses()
+    {
+        try
+        {
+            if (!Uri.TryCreate(_config.HubUrl, UriKind.Absolute, out var uri)) return;
+            var host = uri.Host.ToLowerInvariant();
+            if (host != "127.0.0.1" && host != "localhost") return;
+
+            var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            var escapedDir = appDir.Replace("'", "''");
+            var psCmd =
+                "$dir = '" + escapedDir + "'; " +
+                "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { " +
+                "$_.CommandLine -and $_.CommandLine.IndexOf($dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and (" +
+                "$_.CommandLine -match 'src[/\\\\]server\\.mjs' -or $_.CommandLine -match 'win-notify-watcher\\.ps1') " +
+                "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+
+            using var p = Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{psCmd}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            p?.WaitForExit(2500);
+        }
+        catch { }
+    }
+
     private void ExitApp()
     {
         try { _cts.Cancel(); } catch { }
@@ -2247,6 +2276,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         if (_currentIconHandle != IntPtr.Zero) DestroyIcon(_currentIconHandle);
         try { _floatForm.Close(); _floatForm.Dispose(); } catch { }
         _popup.Close();
+        StopLocalCompanionProcesses();
         ExitThread();
     }
 }

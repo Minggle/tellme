@@ -262,6 +262,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         if let proc = managedHubProcess, proc.isRunning {
             proc.terminate()
         }
+        stopBundledHubProcesses(includeLegacy: false)
+    }
+
+    private func currentBundleVersion() -> String {
+        return (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func fetchLocalHubHealthVersion(healthURL: URL) async -> (reachable: Bool, version: String) {
+        var req = URLRequest(url: healthURL)
+        req.timeoutInterval = 1.0
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return (false, "")
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ver = json["version"] as? String {
+            return (true, ver.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return (true, "")
+    }
+
+    private func stopBundledHubProcesses(includeLegacy: Bool) {
+        if let proc = managedHubProcess, proc.isRunning {
+            proc.terminate()
+        }
+        managedHubProcess = nil
+
+        var patterns: [String] = []
+        if let resourceDir = Bundle.main.resourcePath {
+            let ownServer = (resourceDir as NSString).appendingPathComponent("hub/src/server.mjs")
+            patterns.append(ownServer)
+        }
+        if includeLegacy {
+            patterns.append("TellMe.app/Contents/Resources/hub/src/server.mjs")
+        }
+
+        for pattern in patterns {
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-f", pattern]
+            pkill.standardOutput = FileHandle.nullDevice
+            pkill.standardError = FileHandle.nullDevice
+            try? pkill.run()
+            pkill.waitUntilExit()
+        }
     }
 
     private func ensureBundledHubIfNeeded() {
@@ -276,15 +323,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             return
         }
         guard let healthURL = config.url(path: "/api/health") else { return }
+        let expectedVersion = currentBundleVersion()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var req = URLRequest(url: healthURL)
-            req.timeoutInterval = 1.0
-            if let (_, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode) {
-                return
+            let health = await self.fetchLocalHubHealthVersion(healthURL: healthURL)
+            if health.reachable {
+                if expectedVersion.isEmpty || health.version == expectedVersion {
+                    return
+                }
+                // Running Hub version differs from this app bundle; replace old bundled Hub cleanly
+                self.stopBundledHubProcesses(includeLegacy: true)
+                for _ in 0..<12 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    let check = await self.fetchLocalHubHealthVersion(healthURL: healthURL)
+                    if !check.reachable {
+                        break
+                    }
+                }
             }
             self.launchBundledHub(
                 serverScript: bundledServer,
@@ -299,6 +355,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         proc.executableURL = URL(fileURLWithPath: nodeBin)
         proc.arguments = [serverScript]
         proc.currentDirectoryURL = URL(fileURLWithPath: workDir)
+        var env = ProcessInfo.processInfo.environment
+        env["TELLME_PARENT_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
+        env["TELLME_BUNDLE_PATH"] = Bundle.main.bundlePath
+        proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {
@@ -735,8 +795,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         aboutItem.target = self
         menu.addItem(aboutItem)
 
+        let uninstallItem = NSMenuItem(
+            title: "卸载 TellMe…",
+            action: #selector(menuUninstallTellMe),
+            keyEquivalent: ""
+        )
+        uninstallItem.target = self
+        menu.addItem(uninstallItem)
+
         let quitItem = NSMenuItem(
-            title: "退出 TellMeBar",
+            title: "退出 TellMe",
             action: #selector(menuQuit),
             keyEquivalent: "q"
         )
@@ -794,6 +862,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     @objc private func menuQuit() {
+        NSApp.terminate(nil)
+    }
+
+    @objc private func menuUninstallTellMe() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确定要卸载 TellMe 吗？"
+        alert.informativeText = "将同时停止 TellMe 菜单栏与内置 Hub 后台服务、移除开机启动项，并将应用程序移入废纸篓。\n（~/.tellme/ 中的配置与历史数据将被保留）"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "卸载 TellMe")
+        let response = alert.runModal()
+        guard response == .alertSecondButtonReturn else { return }
+
+        let bundlePath = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let uid = getuid()
+        let script = """
+        sleep 0.4
+        kill -TERM "\(pid)" 2>/dev/null || true
+        pkill -f "TellMe.app/Contents/Resources/hub/src/server.mjs" 2>/dev/null || true
+        launchctl bootout "gui/\(uid)" "$HOME/Library/LaunchAgents/com.tellme.hub.plist" 2>/dev/null || true
+        launchctl bootout "gui/\(uid)" "$HOME/Library/LaunchAgents/com.tellme.menubar.plist" 2>/dev/null || true
+        rm -f "$HOME/Library/LaunchAgents/com.tellme.hub.plist" "$HOME/Library/LaunchAgents/com.tellme.menubar.plist" 2>/dev/null || true
+        sleep 0.4
+        if [ -d "$1" ]; then
+          if command -v osascript >/dev/null 2>&1; then
+            osascript -e 'on run argv' -e 'tell application "Finder" to delete POSIX file (item 1 of argv)' -e 'end run' "$1" >/dev/null 2>&1 || rm -rf "$1"
+          else
+            rm -rf "$1"
+          fi
+        fi
+        """
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", script, "tellme-uninstall", bundlePath]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        try? task.run()
         NSApp.terminate(nil)
     }
 
@@ -1674,6 +1781,21 @@ private final class AboutWindowController: NSObject {
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.moveItem(at: tmpUrl, to: dest)
 
+                self.statusLabel?.textColor = .systemBlue
+                self.statusLabel?.stringValue = "下载完成，正在停止旧版服务并覆盖安装…"
+
+                let targetApp = "/Applications/TellMe.app"
+                let canAutoReplace = FileManager.default.isWritableFile(atPath: "/Applications") &&
+                    (!FileManager.default.fileExists(atPath: targetApp) || FileManager.default.isWritableFile(atPath: targetApp))
+
+                if canAutoReplace, self.launchInPlaceDmgUpgrade(dmgPath: dest.path, targetAppPath: targetApp) {
+                    self.statusLabel?.textColor = .systemGreen
+                    self.statusLabel?.stringValue = "正在完成覆盖升级并自动重启 TellMe…"
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    NSApp.terminate(nil)
+                    return
+                }
+
                 self.progressBar?.stopAnimation(nil)
                 self.progressBar?.isHidden = true
                 self.statusLabel?.textColor = .systemGreen
@@ -1687,6 +1809,69 @@ private final class AboutWindowController: NSObject {
             }
             self.checkButton?.isEnabled = true
             self.installButton?.isEnabled = true
+        }
+    }
+
+    private func launchInPlaceDmgUpgrade(dmgPath: String, targetAppPath: String) -> Bool {
+        let mountPoint = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("tellme-update-\(UUID().uuidString)")
+        let pid = "\(ProcessInfo.processInfo.processIdentifier)"
+        let uid = "\(getuid())"
+        let script = """
+        set -e
+        DMG_PATH="$1"
+        TARGET_APP="$2"
+        MOUNT_POINT="$3"
+        OLD_PID="$4"
+        UID_NUM="$5"
+        STAGE_APP="${TARGET_APP}.new"
+
+        cleanup() {
+          hdiutil detach -force "$MOUNT_POINT" >/dev/null 2>&1 || true
+          rmdir "$MOUNT_POINT" >/dev/null 2>&1 || true
+          rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+        }
+        trap cleanup EXIT
+
+        mkdir -p "$MOUNT_POINT"
+        hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_POINT" "$DMG_PATH" >/dev/null 2>&1
+        if [ ! -d "$MOUNT_POINT/TellMe.app" ]; then
+          exit 1
+        fi
+
+        for _ in 1 2 3 4 5 6 7 8; do
+          if ! kill -0 "$OLD_PID" 2>/dev/null; then
+            break
+          fi
+          sleep 0.25
+        done
+        kill -TERM "$OLD_PID" 2>/dev/null || true
+        pkill -f "TellMe.app/Contents/Resources/hub/src/server.mjs" 2>/dev/null || true
+        launchctl bootout "gui/${UID_NUM}" "$HOME/Library/LaunchAgents/com.tellme.hub.plist" 2>/dev/null || true
+        sleep 0.4
+
+        rm -rf "$STAGE_APP"
+        ditto "$MOUNT_POINT/TellMe.app" "$STAGE_APP"
+        rm -rf "$TARGET_APP"
+        mv "$STAGE_APP" "$TARGET_APP"
+        xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+
+        hdiutil detach -force "$MOUNT_POINT" >/dev/null 2>&1 || true
+        rmdir "$MOUNT_POINT" >/dev/null 2>&1 || true
+        trap - EXIT
+
+        open -n "$TARGET_APP" >/dev/null 2>&1 || true
+        """
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", script, "tellme-upgrade", dmgPath, targetAppPath, mountPoint, pid, uid]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            return true
+        } catch {
+            return false
         }
     }
 }
