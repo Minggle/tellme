@@ -412,7 +412,14 @@ export function normalizeEvent(raw, defaults = {}) {
     raw.tool_name ?? raw.toolName ?? raw.data?.toolName ?? meta.toolName ?? '',
   ).trim();
 
-  if (metadataOnly || evLower === 'session/title' || evLower === 'metadata_only') {
+  if (
+    metadataOnly ||
+    evLower === 'session/title' ||
+    evLower === 'model/selection' ||
+    evLower === 'request/header' ||
+    evLower === 'request/context' ||
+    evLower === 'metadata_only'
+  ) {
     metadataOnly = true;
   } else if (tool === 'claude') {
     if (evLower === 'sessionstart') {

@@ -1050,7 +1050,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var s = (raw ?? "").Trim().ToLowerInvariant().Replace(' ', '-').Replace('_', '-');
         return s switch
         {
-            "" => "",
+            "" or "off" or "none" => "",
             "minimal" or "min" => "min",
             "low" => "low",
             "medium" or "med" => "med",
@@ -1068,14 +1068,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var effort = NormalizeEffortShort(rawEffort);
         if (string.IsNullOrEmpty(m) && string.IsNullOrEmpty(effort)) return "";
 
-        var slashIdx = m.IndexOf('/');
+        var slashIdx = m.LastIndexOf('/');
         if (slashIdx > 0 && slashIdx < m.Length - 1)
         {
-            var prefix = m[..slashIdx].ToLowerInvariant();
-            if (prefix is "models" or "google" or "anthropic" or "openai" or "deepseek")
-            {
-                m = m[(slashIdx + 1)..].Trim();
-            }
+            m = m[(slashIdx + 1)..].Trim();
         }
 
         var parenMatch = System.Text.RegularExpressions.Regex.Match(
@@ -1099,7 +1095,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
         }
 
         m = System.Text.RegularExpressions.Regex.Replace(m, @"-\d{8}$", "");
-        m = System.Text.RegularExpressions.Regex.Replace(m, @"-preview(?:-\d{2}-\d{2})?$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+        m = System.Text.RegularExpressions.Regex.Replace(m, @"-preview(?:-\d{2}-\d{2})?$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        m = System.Text.RegularExpressions.Regex.Replace(m, @"-free$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
 
         var lower = m.ToLowerInvariant();
         string shortModel;
@@ -1139,7 +1136,18 @@ internal sealed class TellMeTrayContext : ApplicationContext
             if (lower.Contains("reasoner") || lower.Contains("r1")) shortModel = "DS-R1";
             else if (lower.Contains("v3")) shortModel = "DS-V3";
             else if (lower.Contains("chat")) shortModel = "DS-Chat";
-            else shortModel = "DS";
+            else
+            {
+                var dsRest = System.Text.RegularExpressions.Regex.Replace(m, @"^deepseek[-_\s]*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                shortModel = string.IsNullOrEmpty(dsRest) ? "DS" : $"DS-{dsRest}";
+                if (shortModel.Length > 16) shortModel = shortModel[..15] + "…";
+            }
+        }
+        else if (lower.StartsWith("kimi"))
+        {
+            var rest = System.Text.RegularExpressions.Regex.Replace(m, @"^kimi[-_\s]*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                .Replace('-', ' ').Replace('_', ' ').Trim();
+            shortModel = string.IsNullOrEmpty(rest) ? "Kimi" : $"Kimi {rest.ToUpperInvariant()}";
         }
         else
         {

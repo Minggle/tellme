@@ -594,6 +594,85 @@ describe('adapters: codex-notify-wrapper.mjs & dsh-plugin', () => {
     assert.equal(hub.requests[1].body.event, 'turn/end');
     assert.equal(hub.requests[2].body.event, 'session/disposed');
   });
+
+  it('tracks DSH model/selection and request/header model + reasoningEffort and propagates them to turn events', async () => {
+    const hub = await startMockHub();
+    const handlers = new Map();
+    const fakeCtx = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+    };
+
+    dshPlugin.apply(fakeCtx, {
+      hubUrl: hub.url,
+      token: 'dsh-tok',
+      hostAlias: 'Win-DSH',
+      timeoutMs: 1000,
+    });
+
+    const onSessionEvent = handlers.get('session/event');
+    const session = { header: { id: 'dsh-m1', origin: 'user', cwd: 'E:\\My_Code_Space\\dsh', title: 'Fix Bug' } };
+
+    // 1. turn/start fires before request/header
+    onSessionEvent(session, { type: 'turn/start', data: { turn: 1 } });
+    // 2. request/header carries actual provider/model/reasoningEffort in header.config
+    onSessionEvent(session, {
+      type: 'request/header',
+      data: {
+        header: {
+          config: {
+            provider: 'magpie',
+            model: 'stepfun-cn/step-5-preview',
+            reasoningEffort: 'high',
+            maxTokens: 65536,
+          },
+        },
+      },
+    });
+    // Duplicate request/header with identical model/effort should be deduplicated
+    onSessionEvent(session, {
+      type: 'request/header',
+      data: {
+        header: {
+          config: {
+            provider: 'magpie',
+            model: 'stepfun-cn/step-5-preview',
+            reasoningEffort: 'high',
+          },
+        },
+      },
+    });
+    // 3. turn/end inherits cached model + reasoningEffort
+    onSessionEvent(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    // 4. model/selection switches to a different model with reasoningEffort "off" -> cleared to ""
+    onSessionEvent(session, {
+      type: 'model/selection',
+      data: {
+        provider: 'magpie',
+        model: 'opencode-zen-free/mimo-v2.6-flash-free',
+        reasoningEffort: 'off',
+      },
+    });
+
+    for (let i = 0; i < 30 && hub.requests.length < 4; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    assert.equal(hub.requests.length, 4);
+    assert.equal(hub.requests[0].body.event, 'turn/start');
+    assert.equal(hub.requests[1].body.event, 'request/header');
+    assert.equal(hub.requests[1].body.metadataOnly, true);
+    assert.equal(hub.requests[1].body.model, 'stepfun-cn/step-5-preview');
+    assert.equal(hub.requests[1].body.reasoningEffort, 'high');
+    assert.equal(hub.requests[2].body.event, 'turn/end');
+    assert.equal(hub.requests[2].body.model, 'stepfun-cn/step-5-preview');
+    assert.equal(hub.requests[2].body.reasoningEffort, 'high');
+    assert.equal(hub.requests[3].body.event, 'model/selection');
+    assert.equal(hub.requests[3].body.metadataOnly, true);
+    assert.equal(hub.requests[3].body.model, 'opencode-zen-free/mimo-v2.6-flash-free');
+    assert.equal(hub.requests[3].body.reasoningEffort, '');
+  });
 });
 
 describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and uninstall', () => {

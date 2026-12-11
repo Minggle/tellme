@@ -241,11 +241,19 @@ export class TellMeStore {
       const nextSummary = nonEmpty(event.summary) || (isNewTurnStarting ? '' : existing?.summary || '');
       const existingMeta = safeJsonParse(existing?.meta_json, {});
       const incomingMeta = event.meta && typeof event.meta === 'object' ? { ...event.meta } : {};
+      const modelChanged =
+        nonEmpty(incomingMeta.model) &&
+        nonEmpty(existingMeta.model) &&
+        incomingMeta.model !== existingMeta.model;
       if (!nonEmpty(incomingMeta.model) && nonEmpty(existingMeta.model)) {
         incomingMeta.model = existingMeta.model;
       }
       if (!nonEmpty(incomingMeta.reasoningEffort) && nonEmpty(existingMeta.reasoningEffort)) {
-        incomingMeta.reasoningEffort = existingMeta.reasoningEffort;
+        if (modelChanged) {
+          delete existingMeta.reasoningEffort;
+        } else {
+          incomingMeta.reasoningEffort = existingMeta.reasoningEffort;
+        }
       }
       const mergedMeta = {
         ...existingMeta,

@@ -10,6 +10,15 @@ const TRACKED_SESSION_EVENTS = new Set([
   'turn/end',
   'approval/asked',
   'approval/resolved',
+  'model/selection',
+  'request/header',
+  'request/context',
+]);
+
+const MODEL_METADATA_EVENTS = new Set([
+  'model/selection',
+  'request/header',
+  'request/context',
 ]);
 
 function readTellMeSettings(config = {}) {
@@ -107,7 +116,60 @@ function formatProjectSessionTitle(cwd, sessionTitle) {
   return project ? `【${project}】` : '';
 }
 
-function buildPayload(session, eventType, eventData = {}) {
+function normalizeEffortValue(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower === 'off' || lower === 'none') return '';
+  return s;
+}
+
+function extractModelFromEvent(session, eventType, eventData = {}, cached = null) {
+  const header = session?.header || {};
+  const reqConfig =
+    eventType === 'request/header' && eventData?.header?.config && typeof eventData.header.config === 'object'
+      ? eventData.header.config
+      : null;
+
+  let model = '';
+  let reasoningEffort = '';
+
+  if (reqConfig) {
+    model = String(reqConfig.model || '').trim();
+    reasoningEffort = normalizeEffortValue(
+      reqConfig.reasoningEffort ?? reqConfig.reasoning_effort ?? reqConfig.effort ?? '',
+    );
+  } else if (eventType === 'model/selection') {
+    model = String(eventData?.model || '').trim();
+    reasoningEffort = normalizeEffortValue(
+      eventData?.reasoningEffort ?? eventData?.reasoning_effort ?? eventData?.effort ?? '',
+    );
+  } else if (eventType === 'request/context') {
+    model = String(eventData?.model || '').trim();
+    reasoningEffort =
+      cached && (!model || cached.model === model) ? normalizeEffortValue(cached.reasoningEffort) : '';
+  } else {
+    model = String(
+      (typeof eventData?.model === 'string' ? eventData.model : '') ||
+        header.model ||
+        session?.model ||
+        cached?.model ||
+        '',
+    ).trim();
+    reasoningEffort = normalizeEffortValue(
+      eventData?.reasoningEffort ??
+        eventData?.reasoning_effort ??
+        header.reasoningEffort ??
+        header.reasoning_effort ??
+        cached?.reasoningEffort ??
+        '',
+    );
+  }
+
+  return { model, reasoningEffort };
+}
+
+function buildPayload(session, eventType, eventData = {}, cachedModel = null) {
   const header = session?.header || {};
   const sessionId = String(header.id || session?.id || '').trim();
   const cwd = String(header.cwd || session?.cwd || '').trim();
@@ -141,12 +203,11 @@ function buildPayload(session, eventType, eventData = {}) {
   }
 
   const title = formatProjectSessionTitle(cwd, rawTitle);
-  const model = String(eventData?.model || header.model || session?.model || '').trim();
-  const reasoningEffort = String(
-    eventData?.reasoningEffort || eventData?.reasoning_effort || header.reasoningEffort || '',
-  ).trim();
+  const { model, reasoningEffort } = extractModelFromEvent(session, eventType, eventData, cachedModel);
   if (model) meta.model = model;
   if (reasoningEffort) meta.reasoningEffort = reasoningEffort;
+
+  const isMetadataOnly = MODEL_METADATA_EVENTS.has(eventType);
 
   return {
     tool: 'deepseek_harness',
@@ -157,8 +218,9 @@ function buildPayload(session, eventType, eventData = {}) {
     summary,
     model,
     reasoningEffort,
+    ...(isMetadataOnly ? { metadataOnly: true } : {}),
     timestamp: Date.now(),
-    data: eventData,
+    data: isMetadataOnly ? {} : eventData,
     meta,
   };
 }
@@ -169,6 +231,7 @@ export function apply(ctx, config = {}) {
   }
 
   const includeSubagents = Boolean(config.includeSubagents);
+  const sessionModelState = new Map();
 
   ctx.on('session/event', (session, event) => {
     try {
@@ -178,7 +241,36 @@ export function apply(ctx, config = {}) {
       if (!includeSubagents && session.header?.origin === 'subagent') {
         return;
       }
-      const payload = buildPayload(session, event.type, event.data || {});
+      const sessionId = String(session.header?.id || session.id || '').trim();
+      const prevModel = sessionId ? sessionModelState.get(sessionId) || null : null;
+
+      if (MODEL_METADATA_EVENTS.has(event.type)) {
+        const nextModel = extractModelFromEvent(session, event.type, event.data || {}, prevModel);
+        if (!nextModel.model) {
+          return;
+        }
+        const unchanged =
+          prevModel &&
+          prevModel.model === nextModel.model &&
+          prevModel.reasoningEffort === nextModel.reasoningEffort;
+        if (sessionId) {
+          sessionModelState.set(sessionId, nextModel);
+        }
+        if (unchanged) {
+          return;
+        }
+        const payload = buildPayload(session, event.type, event.data || {}, nextModel);
+        void postToHub(payload, config);
+        return;
+      }
+
+      const payload = buildPayload(session, event.type, event.data || {}, prevModel);
+      if (sessionId && payload.model) {
+        sessionModelState.set(sessionId, {
+          model: payload.model,
+          reasoningEffort: payload.reasoningEffort,
+        });
+      }
       void postToHub(payload, config);
     } catch {
       // never throw into host session loop
@@ -191,7 +283,12 @@ export function apply(ctx, config = {}) {
       if (!includeSubagents && session.header?.origin === 'subagent') {
         return;
       }
-      const payload = buildPayload(session, 'session/disposed', {});
+      const sessionId = String(session.header?.id || session.id || '').trim();
+      const prevModel = sessionId ? sessionModelState.get(sessionId) || null : null;
+      if (sessionId) {
+        sessionModelState.delete(sessionId);
+      }
+      const payload = buildPayload(session, 'session/disposed', {}, prevModel);
       void postToHub(payload, config);
     } catch {
       // never throw into host session loop

@@ -14,7 +14,7 @@ import {
 } from '../src/notifier-hook.mjs';
 import { createStore } from '../src/store.mjs';
 import { createCodexSqliteWatcher, inspectRolloutTurnState } from '../src/watchers/codex-sqlite.mjs';
-import { createHerdrWatcher } from '../src/watchers/herdr.mjs';
+import { createHerdrWatcher, extractModelInfoFromPaneText } from '../src/watchers/herdr.mjs';
 import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
 
 const cleanups = [];
@@ -773,6 +773,97 @@ describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc
     assert.equal(s3.lastEventType, 'herdr_heartbeat');
     assert.equal(s3.startedAt, s1.startedAt);
     assert.ok(s3.updatedAt > s1.updatedAt);
+
+    store.close();
+  });
+
+  it('extracts model and reasoningEffort from Kimi Code and OpenCode pane status bars and preserves them on heartbeat', async () => {
+    const kimiPane = [
+      ' ╭──────────────────────────────────────────────────────╮',
+      ' │ >                                                    │',
+      ' ╰──────────────────────────────────────────────────────╯',
+      ' Never Ask  K3.1 PRO thinking: high  /home/python/sec_dev_ops   /web: use the Web UI',
+      '                                                                context: 72% (719k/1000k)',
+    ].join('\n');
+    assert.deepEqual(extractModelInfoFromPaneText(kimiPane, 'kimi_code'), {
+      model: 'K3.1 PRO',
+      reasoningEffort: 'high',
+    });
+
+    assert.deepEqual(
+      extractModelInfoFromPaneText(' YOLO  K2.5 thinking  ~/repo\n context: 12%', 'kimi_code'),
+      { model: 'K2.5', reasoningEffort: 'thinking' },
+    );
+
+    assert.deepEqual(
+      extractModelInfoFromPaneText(' Never Ask  K3.1 PRO thinking: off  /srv/app', 'kimi_code'),
+      { model: 'K3.1 PRO', reasoningEffort: '' },
+    );
+
+    assert.deepEqual(
+      extractModelInfoFromPaneText(' Ask  K3.1 PRO  /srv/app   /web: use the Web UI', 'kimi_code'),
+      { model: 'K3.1 PRO', reasoningEffort: '' },
+    );
+
+    assert.deepEqual(
+      extractModelInfoFromPaneText(' ┃  Build · MiMo-V2.6-Flash Free OpenCode\n ╹▀▀▀▀▀▀', 'opencode'),
+      { model: 'MiMo-V2.6-Flash', reasoningEffort: '' },
+    );
+
+    const store = createStore(':memory:');
+    const mockExec = async (_bin, args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') return { stdout: JSON.stringify({ result: { agents: [] } }) };
+      if (cmd === 'machine list --json') {
+        return {
+          stdout: JSON.stringify([{ id: 'test-server', label: 'test-server', os: 'linux', enabled: true }]),
+        };
+      }
+      if (cmd === '--machine test-server agent list') {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                {
+                  pane_id: 'wJ:p1',
+                  agent: 'kimi',
+                  name: 'complex-kimi',
+                  cwd: '/home/python/sec_dev_ops',
+                  agent_status: 'working',
+                  state_change_seq: 10,
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === '--machine test-server agent read wJ:p1 --lines 250') {
+        return { stdout: ` ❯ 部署验证\n${kimiPane}` };
+      }
+      return { stdout: '{}' };
+    };
+
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: 'herdr',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      runningKeepaliveMs: 30,
+      execFileAsync: mockExec,
+    });
+
+    await watcher.pollOnce();
+    const s1 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s1.meta.model, 'K3.1 PRO');
+    assert.equal(s1.meta.reasoningEffort, 'high');
+    assert.equal(s1.summary, '部署验证');
+
+    await new Promise((r) => setTimeout(r, 50));
+    await watcher.pollOnce();
+    const s2 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s2.lastEventType, 'herdr_heartbeat');
+    assert.equal(s2.meta.model, 'K3.1 PRO');
+    assert.equal(s2.meta.reasoningEffort, 'high');
 
     store.close();
   });

@@ -228,7 +228,7 @@ function getHostOsBadgeClass(osName) {
 
 function normalizeEffortShort(raw) {
   const s = String(raw || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-  if (!s) return '';
+  if (!s || s === 'off' || s === 'none') return '';
   if (s === 'minimal' || s === 'min') return 'min';
   if (s === 'low') return 'low';
   if (s === 'medium' || s === 'med') return 'med';
@@ -244,8 +244,11 @@ function formatModelBadge(rawModel, rawEffort = '') {
   let effort = normalizeEffortShort(rawEffort);
   if (!m && !effort) return '';
 
-  // Strip provider prefix like "models/" or "anthropic/"
-  m = m.replace(/^(?:models|google|anthropic|openai|deepseek)\//i, '').trim();
+  // Strip provider / gateway routing prefix like "models/", "anthropic/", "auto/", "xingchiapi-com-ops/"
+  const lastSlash = m.lastIndexOf('/');
+  if (lastSlash > 0 && lastSlash < m.length - 1) {
+    m = m.slice(lastSlash + 1).trim();
+  }
 
   // Extract trailing parenthesized effort, e.g. "Gemini 4 Neon (Medium)"
   const parenMatch = m.match(/\s*\((minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|thinking)\)\s*$/i);
@@ -261,8 +264,12 @@ function formatModelBadge(rawModel, rawEffort = '') {
     m = m.slice(0, suffixMatch.index).trim();
   }
 
-  // Strip date stamp suffixes like -20250929 or -preview-05-06
-  m = m.replace(/-\d{8}$/, '').replace(/-preview(?:-\d{2}-\d{2})?$/i, '').trim();
+  // Strip date stamp suffixes like -20250929, -preview-05-06, or -free
+  m = m
+    .replace(/-\d{8}$/, '')
+    .replace(/-preview(?:-\d{2}-\d{2})?$/i, '')
+    .replace(/-free$/i, '')
+    .trim();
 
   const lower = m.toLowerCase();
   let shortModel = '';

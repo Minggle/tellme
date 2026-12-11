@@ -129,6 +129,79 @@ export function extractLastUserPromptFromPaneText(rawText) {
   return '';
 }
 
+export function extractModelInfoFromPaneText(rawText, tool = '') {
+  if (!rawText || typeof rawText !== 'string') {
+    return { model: '', reasoningEffort: '' };
+  }
+  const cleanAnsi = rawText.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
+  const lines = cleanAnsi
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const tailLines = lines.slice(-18);
+
+  if (tool === 'kimi_code' || !tool) {
+    for (let i = tailLines.length - 1; i >= 0; i -= 1) {
+      const line = tailLines[i];
+      if (/^\s*[│┃╭╰─]/.test(line)) continue;
+      if (/^\s*context:\s*\d+%/i.test(line)) continue;
+
+      // Pattern 1: Kimi status bar with thinking indicator, e.g.
+      // " Never Ask  K3.1 PRO thinking: high  /home/python/sec_dev_ops   /web: ..."
+      // " YOLO  K2.5 thinking  ~/repo"
+      const thinkingMatch = line.match(
+        /(?:^|\s{2,})(?:(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)\s{2,})?([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s+thinking(?::\s*(minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|on|off|none))?(?=\s{2,}|\s+(?:\/|~\/|[A-Za-z]:\\)|$)/i,
+      );
+      if (thinkingMatch) {
+        const model = thinkingMatch[1].replace(/\s+/g, ' ').trim();
+        const rawEffort = String(thinkingMatch[2] || '').trim().toLowerCase();
+        let reasoningEffort = '';
+        if (!rawEffort || rawEffort === 'on') {
+          reasoningEffort = 'thinking';
+        } else if (rawEffort !== 'off' && rawEffort !== 'none') {
+          reasoningEffort = rawEffort;
+        }
+        if (model) {
+          return { model, reasoningEffort };
+        }
+      }
+
+      // Pattern 2: Kimi status bar without thinking keyword, e.g.
+      // " Never Ask  K3.1 PRO  /home/python/sec_dev_ops   /web: ..."
+      const plainMatch = line.match(
+        /^\s*(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)\s{2,}([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s{2,}(?:\/|~\/|[A-Za-z]:\\)/i,
+      );
+      if (plainMatch) {
+        const model = plainMatch[1].replace(/\s+/g, ' ').trim();
+        if (model) {
+          return { model, reasoningEffort: '' };
+        }
+      }
+    }
+  }
+
+  if (tool === 'opencode') {
+    for (let i = tailLines.length - 1; i >= 0; i -= 1) {
+      const line = tailLines[i];
+      // e.g. " ┃  Build · MiMo-V2.6-Flash Free OpenCode"
+      const ocMatch = line.match(/[│┃]\s+(?:Build|Plan|Agent)\s*[·•]\s*(.+?)\s*$/i);
+      if (ocMatch) {
+        let model = ocMatch[1].replace(/\s+/g, ' ').trim();
+        // Strip trailing provider/label suffixes like "Free OpenCode" or "OpenCode"
+        model = model
+          .replace(/\s+(?:OpenCode|OpenAI|Anthropic|Google|DeepSeek|Moonshot|Kimi)$/i, '')
+          .replace(/\s+Free$/i, '')
+          .trim();
+        if (model) {
+          return { model, reasoningEffort: '' };
+        }
+      }
+    }
+  }
+
+  return { model: '', reasoningEffort: '' };
+}
+
 function safeParseJson(text) {
   if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
@@ -194,8 +267,8 @@ export function createHerdrWatcher(options = {}) {
     }
   }
 
-  async function readHerdrPanePrompt(targetKey, isRemote, paneId) {
-    if (!paneId) return '';
+  async function readHerdrPaneInfo(targetKey, isRemote, paneId, tool) {
+    if (!paneId) return { summary: '', model: '', reasoningEffort: '' };
     try {
       const args = isRemote
         ? ['--machine', targetKey, 'agent', 'read', paneId, '--lines', '250']
@@ -205,9 +278,11 @@ export function createHerdrWatcher(options = {}) {
         windowsHide: true,
         maxBuffer: 2 * 1024 * 1024,
       });
-      return extractLastUserPromptFromPaneText(stdout);
+      const summary = extractLastUserPromptFromPaneText(stdout);
+      const { model, reasoningEffort } = extractModelInfoFromPaneText(stdout, tool);
+      return { summary, model, reasoningEffort };
     } catch {
-      return '';
+      return { summary: '', model: '', reasoningEffort: '' };
     }
   }
 
@@ -253,15 +328,30 @@ export function createHerdrWatcher(options = {}) {
         prev.stateSeq === stateSeq;
 
       let summary = prev?.summary || fallbackSummary;
-      if (!unchanged) {
-        const panePrompt = await readHerdrPanePrompt(targetKey, isRemote, paneId);
-        summary = panePrompt || fallbackSummary;
-      }
+      const explicitModel = String(agent?.model || agent?.agent_session?.model || '').trim();
+      const explicitEffort = String(
+        agent?.reasoning_effort || agent?.reasoningEffort || agent?.effort || '',
+      ).trim();
+      let model = explicitModel || prev?.model || '';
+      let reasoningEffort = explicitEffort || prev?.reasoningEffort || '';
 
       const needsKeepalive =
         unchanged &&
         mappedState.status === 'running' &&
         now - (Number(prev?.lastReportedAt) || 0) >= runningKeepaliveMs;
+
+      if (!unchanged || (needsKeepalive && !model)) {
+        const paneInfo = await readHerdrPaneInfo(targetKey, isRemote, paneId, tool);
+        if (!unchanged) {
+          summary = paneInfo.summary || fallbackSummary;
+        }
+        if (!explicitModel && paneInfo.model) {
+          model = paneInfo.model;
+          reasoningEffort = explicitEffort || paneInfo.reasoningEffort || '';
+        } else if (!explicitEffort && paneInfo.reasoningEffort) {
+          reasoningEffort = paneInfo.reasoningEffort;
+        }
+      }
 
       nextTracked.set(rawSessionId, {
         host: hostName,
@@ -274,6 +364,8 @@ export function createHerdrWatcher(options = {}) {
         status: mappedState.status,
         stateSeq,
         summary,
+        model,
+        reasoningEffort,
         lastReportedAt: !unchanged || needsKeepalive ? now : prev?.lastReportedAt || now,
       });
 
@@ -281,11 +373,6 @@ export function createHerdrWatcher(options = {}) {
       if (unchanged && !needsKeepalive) {
         continue;
       }
-
-      const model = String(agent?.model || agent?.agent_session?.model || '').trim();
-      const reasoningEffort = String(
-        agent?.reasoning_effort || agent?.reasoningEffort || agent?.effort || '',
-      ).trim();
 
       const res = store.ingestEvent(
         {
