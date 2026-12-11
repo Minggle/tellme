@@ -17,6 +17,7 @@ import { createCodexSqliteWatcher, inspectRolloutTurnState } from '../src/watche
 import {
   createHerdrWatcher,
   detectKimiPaneCompleted,
+  detectKimiPaneState,
   extractModelInfoFromPaneText,
 } from '../src/watchers/herdr.mjs';
 import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
@@ -970,6 +971,91 @@ describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc
     const s3 = store.listSessions({ host: 'test-server' })[0];
     assert.equal(s3.status, 'running');
     assert.equal(s3.lastEventType, 'herdr_working');
+
+    store.close();
+  });
+
+  it('reconciles stuck herdr working Kimi pane to error on quota/API Error and parses Never Ask plan status bar', async () => {
+    const quotaErrorPane = [
+      ' ❯ 只读握手测试：请仅执行 git status --short',
+      "   Error: [provider.api_error] You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends.",
+      '   If this persists, run `/export-debug-zip` and share the file with us for diagnosis.',
+      ' ╭──────────────────────────────────────────────────────╮',
+      ' │ >                                                    │',
+      ' ╰──────────────────────────────────────────────────────╯',
+      ' Never Ask plan  K2.8 Preview thinking: high  /home/python/sec_dev_ops  master',
+      '                                                                context: 1% (1.1k/1M)',
+    ].join('\n');
+
+    assert.deepEqual(extractModelInfoFromPaneText(quotaErrorPane, 'kimi_code'), {
+      model: 'K2.8 Preview',
+      reasoningEffort: 'high',
+    });
+    assert.deepEqual(
+      extractModelInfoFromPaneText(' Never Ask plan  K2.8 Preview  /home/python/sec_dev_ops  master', 'kimi_code'),
+      { model: 'K2.8 Preview', reasoningEffort: '' },
+    );
+
+    const detected = detectKimiPaneState(quotaErrorPane, 'kimi_code');
+    assert.equal(detected?.status, 'error');
+    assert.equal(detected?.event, 'herdr_error');
+    assert.match(detected?.summary || '', /\[provider\.api_error\].*usage limit/i);
+
+    const store = createStore(':memory:');
+    const mockExec = async (_bin, args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') return { stdout: JSON.stringify({ result: { agents: [] } }) };
+      if (cmd === 'machine list --json') {
+        return {
+          stdout: JSON.stringify([{ id: 'test-server', label: 'test-server', os: 'linux', enabled: true }]),
+        };
+      }
+      if (cmd === '--machine test-server agent list') {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                {
+                  pane_id: 'wM:p1',
+                  agent: 'kimi',
+                  name: 'complex-kimi',
+                  cwd: '/home/python/sec_dev_ops',
+                  agent_status: 'working',
+                  state_change_seq: 29,
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === '--machine test-server agent read wM:p1 --source visible') {
+        return { stdout: quotaErrorPane };
+      }
+      return { stdout: '{}' };
+    };
+
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: 'herdr',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      execFileAsync: mockExec,
+    });
+
+    const r1 = await watcher.pollOnce();
+    assert.equal(r1.ingested, 1);
+    const s1 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s1.status, 'error');
+    assert.equal(s1.unread, true);
+    assert.equal(s1.lastEventType, 'herdr_error');
+    assert.equal(s1.meta.model, 'K2.8 Preview');
+    assert.equal(s1.meta.reasoningEffort, 'high');
+    assert.match(s1.summary, /usage limit/i);
+
+    // Next poll with unchanged seq=29 must stay error and not flip back to running
+    const r2 = await watcher.pollOnce();
+    assert.equal(r2.ingested, 0);
+    assert.equal(store.listSessions({ host: 'test-server' })[0].status, 'error');
 
     store.close();
   });

@@ -148,9 +148,10 @@ export function extractModelInfoFromPaneText(rawText, tool = '') {
 
       // Pattern 1: Kimi status bar with thinking indicator, e.g.
       // " Never Ask  K3.1 PRO thinking: high  /home/python/sec_dev_ops   /web: ..."
+      // " Never Ask plan  K2.8 Preview thinking: high  /home/python/sec_dev_ops  master"
       // " YOLO  K2.5 thinking  ~/repo"
       const thinkingMatch = line.match(
-        /(?:^|\s{2,})(?:(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)\s{2,})?([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s+thinking(?::\s*(minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|on|off|none))?(?=\s{2,}|\s+(?:\/|~\/|[A-Za-z]:\\)|$)/i,
+        /(?:^|\s{2,})(?:(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)(?:\s+(?:plan|agent|auto|yolo|ask))?\s{2,})?([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s+thinking(?::\s*(minimal|min|low|medium|med|high|xhigh|extra[\s_-]?high|max|on|off|none))?(?=\s{2,}|\s+(?:\/|~\/|[A-Za-z]:\\)|$)/i,
       );
       if (thinkingMatch) {
         const model = thinkingMatch[1].replace(/\s+/g, ' ').trim();
@@ -168,8 +169,9 @@ export function extractModelInfoFromPaneText(rawText, tool = '') {
 
       // Pattern 2: Kimi status bar without thinking keyword, e.g.
       // " Never Ask  K3.1 PRO  /home/python/sec_dev_ops   /web: ..."
+      // " Never Ask plan  K2.8 Preview  /home/python/sec_dev_ops  master"
       const plainMatch = line.match(
-        /^\s*(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)\s{2,}([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s{2,}(?:\/|~\/|[A-Za-z]:\\)/i,
+        /^\s*(?:Never Ask|Ask|YOLO|Auto|Plan|Agent|Safe|Default)(?:\s+(?:plan|agent|auto|yolo|ask))?\s{2,}([A-Za-z0-9][A-Za-z0-9._+\- ]{1,32}?)\s{2,}(?:\/|~\/|[A-Za-z]:\\)/i,
       );
       if (plainMatch) {
         const model = plainMatch[1].replace(/\s+/g, ' ').trim();
@@ -202,33 +204,77 @@ export function extractModelInfoFromPaneText(rawText, tool = '') {
   return { model: '', reasoningEffort: '' };
 }
 
-export function detectKimiPaneCompleted(rawText, tool = '') {
+export function detectKimiPaneState(rawText, tool = '') {
   if (tool !== 'kimi_code' || !rawText || typeof rawText !== 'string') {
-    return false;
+    return null;
   }
   const cleanAnsi = rawText.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
   const lines = cleanAnsi
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0);
-  const tailLines = lines.slice(-15);
-  if (tailLines.length === 0) return false;
+  if (lines.length === 0) return null;
 
-  let doneIdx = -1;
+  // Locate the idle input box prompt near the bottom of the screen
   let promptIdx = -1;
-  for (let i = 0; i < tailLines.length; i += 1) {
-    const line = tailLines[i];
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i -= 1) {
+    if (/^\s*[│┃]\s*>\s*/.test(lines[i])) {
+      promptIdx = i;
+      break;
+    }
+  }
+  if (promptIdx < 0) return null;
+
+  // Check if Kimi is actively working/thinking/compacting in the visible tail above the prompt
+  const scanStart = Math.max(0, promptIdx - 15);
+  let doneIdx = -1;
+  for (let i = scanStart; i < promptIdx; i += 1) {
+    const line = lines[i];
     if (/\b(?:Working|Thinking|Compacting)\s*(?:\u2026|\.{3})|Press Ctrl\+B to run in background/i.test(line)) {
-      return false;
+      return null;
     }
     if (/^\s*Worked for\s+\S.*?\s*[·•]\s*done\b/i.test(line)) {
       doneIdx = i;
     }
-    if (/^\s*[│┃]\s*>\s*/.test(line)) {
-      promptIdx = i;
+  }
+  if (doneIdx >= 0) {
+    return { status: 'completed', event: 'herdr_done', summary: '' };
+  }
+
+  // Check for fatal turn error (e.g. quota exhausted / API error) after the last user prompt
+  let lastUserIdx = -1;
+  for (let i = promptIdx - 1; i >= Math.max(0, promptIdx - 25); i -= 1) {
+    if (/^\s*[❯›]\s+/.test(lines[i])) {
+      lastUserIdx = i;
+      break;
     }
   }
-  return doneIdx >= 0 && promptIdx > doneIdx;
+  const errScanStart = lastUserIdx >= 0 ? lastUserIdx + 1 : Math.max(0, promptIdx - 12);
+  let errorIdx = -1;
+  let errorSummary = '';
+  for (let i = errScanStart; i < promptIdx; i += 1) {
+    const line = lines[i];
+    if (/^\s*[╭╰│┃─]/.test(line)) continue;
+    const errMatch = line.match(/^\s*Error:\s*(.+?)\s*$/i);
+    if (errMatch) {
+      errorIdx = i;
+      const cleanErr = errMatch[1].replace(/\s+/g, ' ').trim();
+      errorSummary = cleanErr.length > 100 ? `Error: ${cleanErr.slice(0, 99)}…` : `Error: ${cleanErr}`;
+    } else if (errorIdx >= 0 && /^\s*[●•]\s+/.test(line)) {
+      // Assistant produced normal output after an earlier error; do not treat as fatal turn error
+      errorIdx = -1;
+      errorSummary = '';
+    }
+  }
+  if (errorIdx >= 0) {
+    return { status: 'error', event: 'herdr_error', summary: errorSummary };
+  }
+
+  return null;
+}
+
+export function detectKimiPaneCompleted(rawText, tool = '') {
+  return detectKimiPaneState(rawText, tool)?.status === 'completed';
 }
 
 function safeParseJson(text) {
@@ -298,7 +344,7 @@ export function createHerdrWatcher(options = {}) {
   }
 
   async function readHerdrPaneInfo(targetKey, isRemote, paneId, tool, { preferVisible = false } = {}) {
-    if (!paneId) return { summary: '', model: '', reasoningEffort: '', paneCompleted: false };
+    if (!paneId) return { summary: '', model: '', reasoningEffort: '', paneState: null };
     const prefix = isRemote ? ['--machine', targetKey, 'agent', 'read', paneId] : ['agent', 'read', paneId];
     const attempts = preferVisible
       ? [[...prefix, '--source', 'visible']]
@@ -316,13 +362,13 @@ export function createHerdrWatcher(options = {}) {
         });
         const summary = extractLastUserPromptFromPaneText(stdout);
         const { model, reasoningEffort } = extractModelInfoFromPaneText(stdout, tool);
-        const paneCompleted = detectKimiPaneCompleted(stdout, tool);
-        return { summary, model, reasoningEffort, paneCompleted };
+        const paneState = detectKimiPaneState(stdout, tool);
+        return { summary, model, reasoningEffort, paneState };
       } catch {
         // try next fallback source (e.g. --source visible when alternate screen cannot scroll)
       }
     }
-    return { summary: '', model: '', reasoningEffort: '', paneCompleted: false };
+    return { summary: '', model: '', reasoningEffort: '', paneState: null };
   }
 
   async function processTargetAgents({ targetKey, hostName, hostOsName, isRemote, agents }) {
@@ -362,17 +408,17 @@ export function createHerdrWatcher(options = {}) {
       const prev = prevTracked.get(rawSessionId);
       const rawHerdrStatus = mappedState.status;
       let effectiveState = mappedState;
-      let reconciledDoneSeq = prev?.reconciledDoneSeq ?? null;
+      let reconciledState = prev?.reconciledState ?? null;
 
-      // Preserve prior screen-reconciled completion while herdr's state_change_seq hasn't advanced
+      // Preserve prior screen-reconciled terminal state (completed/error) while herdr's state_change_seq hasn't advanced
       if (
         rawHerdrStatus === 'running' &&
-        reconciledDoneSeq !== null &&
-        reconciledDoneSeq === stateSeq
+        reconciledState !== null &&
+        reconciledState.seq === stateSeq
       ) {
-        effectiveState = { status: 'completed', event: 'herdr_done' };
-      } else if (rawHerdrStatus !== 'running' || reconciledDoneSeq !== stateSeq) {
-        reconciledDoneSeq = null;
+        effectiveState = { status: reconciledState.status, event: reconciledState.event };
+      } else if (rawHerdrStatus !== 'running' || reconciledState?.seq !== stateSeq) {
+        reconciledState = null;
       }
 
       const baseUnchanged =
@@ -415,9 +461,19 @@ export function createHerdrWatcher(options = {}) {
         } else if (!explicitEffort && paneInfo.reasoningEffort) {
           reasoningEffort = paneInfo.reasoningEffort;
         }
-        if (effectiveState.status === 'running' && paneInfo.paneCompleted) {
-          effectiveState = { status: 'completed', event: 'herdr_done' };
-          reconciledDoneSeq = stateSeq;
+        if (effectiveState.status === 'running' && paneInfo.paneState) {
+          effectiveState = {
+            status: paneInfo.paneState.status,
+            event: paneInfo.paneState.event,
+          };
+          if (paneInfo.paneState.summary) {
+            summary = paneInfo.paneState.summary;
+          }
+          reconciledState = {
+            seq: stateSeq,
+            status: effectiveState.status,
+            event: effectiveState.event,
+          };
         }
       }
 
@@ -444,7 +500,7 @@ export function createHerdrWatcher(options = {}) {
         cwd,
         status: effectiveState.status,
         rawHerdrStatus,
-        reconciledDoneSeq,
+        reconciledState,
         stateSeq,
         summary,
         model,
