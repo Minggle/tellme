@@ -3,7 +3,7 @@
 
 Option Explicit
 
-Dim fso, shell, windowsDir, appDir, serverPath, trayExePath, trayPsPath, watcherPath
+Dim fso, shell, windowsDir, appDir, serverPath, trayClientExePath, trayExePath, trayPsPath, watcherPath
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
@@ -11,10 +11,11 @@ windowsDir = fso.GetParentFolderName(WScript.ScriptFullName)
 appDir = fso.GetParentFolderName(windowsDir)
 shell.CurrentDirectory = appDir
 
-serverPath  = appDir & "\src\server.mjs"
-trayExePath = appDir & "\TellMe.exe"
-trayPsPath  = windowsDir & "\TellMeTray.ps1"
-watcherPath = windowsDir & "\win-notify-watcher.ps1"
+serverPath        = appDir & "\src\server.mjs"
+trayClientExePath = appDir & "\client\TellMe.exe"
+trayExePath       = appDir & "\TellMe.exe"
+trayPsPath        = windowsDir & "\TellMeTray.ps1"
+watcherPath       = windowsDir & "\win-notify-watcher.ps1"
 
 Function QuoteArg(s)
   QuoteArg = """" & Replace(s, """", """""") & """"
@@ -35,8 +36,10 @@ If fso.FileExists(watcherPath) Then
   On Error GoTo 0
 End If
 
-' 3) Start TellMe Tray & Desktop Floating Widget (prefer native TellMe.exe, fallback to TellMeTray.ps1)
-If fso.FileExists(trayExePath) Then
+' 3) Start TellMe Tray & Desktop Floating Widget (prefer native client\TellMe.exe, fallback to legacy TellMe.exe / TellMeTray.ps1)
+If fso.FileExists(trayClientExePath) Then
+  shell.Run QuoteArg(trayClientExePath), 1, False
+ElseIf fso.FileExists(trayExePath) Then
   shell.Run QuoteArg(trayExePath), 1, False
 ElseIf fso.FileExists(trayPsPath) Then
   shell.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File " & QuoteArg(trayPsPath), 0, False

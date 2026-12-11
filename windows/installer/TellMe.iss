@@ -25,7 +25,7 @@ SetupIconFile=..\TellMeApp\app.ico
 UninstallDisplayIcon={app}\windows\TellMeApp\app.ico
 ChangesAssociations=yes
 UninstallDisplayName={#MyAppName}
-Compression=lzma2/normal
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
@@ -95,9 +95,13 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "autostart"; Description: "开机自动启动全部服务（Hub 后端 + 桌面悬浮条 + 通知监听）"; GroupDescription: "附加选项："
 Name: "installadapters"; Description: "自动安装本机 AI 工具适配器（Claude / Antigravity / Codex，自动备份原配置）"; GroupDescription: "附加选项："
 
+[InstallDelete]
+; Remove legacy root-level single-file TellMe.exe when upgrading from older versions
+Type: files; Name: "{app}\TellMe.exe"
+
 [Files]
-; Native .NET 8 single-file tray & floating widget client
-Source: "..\TellMeApp\publish\TellMe.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Native .NET 8 non-single-file tray & floating widget client (compressed uniformly by Inno Setup LZMA2)
+Source: "..\TellMeApp\publish-installer\*"; DestDir: "{app}\client"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Root metadata & docs
 Source: "..\..\package.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

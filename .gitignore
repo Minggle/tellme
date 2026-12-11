@@ -19,6 +19,10 @@ config.json
 menubar/TellMeBar.app/
 *.app/
 *.dSYM/
+windows/TellMeApp/bin/
+windows/TellMeApp/obj/
+windows/TellMeApp/publish/
+windows/TellMeApp/publish-installer/
 
 # Android build outputs
 android/.gradle/

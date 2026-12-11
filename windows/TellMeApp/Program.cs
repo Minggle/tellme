@@ -2323,6 +2323,13 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             if (host != "127.0.0.1" && host != "localhost") return;
 
             var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            var parentDir = Path.GetDirectoryName(appDir);
+            if (!File.Exists(Path.Combine(appDir, "src", "server.mjs")) &&
+                !string.IsNullOrWhiteSpace(parentDir) &&
+                File.Exists(Path.Combine(parentDir, "src", "server.mjs")))
+            {
+                appDir = parentDir;
+            }
             var escapedDir = appDir.Replace("'", "''");
             var psCmd =
                 "$dir = '" + escapedDir + "'; " +
