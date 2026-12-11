@@ -202,6 +202,35 @@ export function extractModelInfoFromPaneText(rawText, tool = '') {
   return { model: '', reasoningEffort: '' };
 }
 
+export function detectKimiPaneCompleted(rawText, tool = '') {
+  if (tool !== 'kimi_code' || !rawText || typeof rawText !== 'string') {
+    return false;
+  }
+  const cleanAnsi = rawText.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
+  const lines = cleanAnsi
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const tailLines = lines.slice(-15);
+  if (tailLines.length === 0) return false;
+
+  let doneIdx = -1;
+  let promptIdx = -1;
+  for (let i = 0; i < tailLines.length; i += 1) {
+    const line = tailLines[i];
+    if (/\b(?:Working|Thinking|Compacting)\s*(?:\u2026|\.{3})|Press Ctrl\+B to run in background/i.test(line)) {
+      return false;
+    }
+    if (/^\s*Worked for\s+\S.*?\s*[·•]\s*done\b/i.test(line)) {
+      doneIdx = i;
+    }
+    if (/^\s*[│┃]\s*>\s*/.test(line)) {
+      promptIdx = i;
+    }
+  }
+  return doneIdx >= 0 && promptIdx > doneIdx;
+}
+
 function safeParseJson(text) {
   if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
@@ -221,6 +250,7 @@ export function createHerdrWatcher(options = {}) {
     pollMs = Number(options.pollMs || config?.watchers?.herdrPollMs) || 4000,
     timeoutMs = Number(options.timeoutMs) || 6000,
     runningKeepaliveMs = Number(options.runningKeepaliveMs) || 5 * 60 * 1000,
+    runningPaneCheckMs = Number(options.runningPaneCheckMs) || 15 * 1000,
     localHost = options.host || config?.hostAlias || os.hostname(),
     localHostOs = options.hostOs || config?.os || process.platform,
     includeLocalHooked = Boolean(options.includeLocalHooked),
@@ -267,23 +297,32 @@ export function createHerdrWatcher(options = {}) {
     }
   }
 
-  async function readHerdrPaneInfo(targetKey, isRemote, paneId, tool) {
-    if (!paneId) return { summary: '', model: '', reasoningEffort: '' };
-    try {
-      const args = isRemote
-        ? ['--machine', targetKey, 'agent', 'read', paneId, '--lines', '250']
-        : ['agent', 'read', paneId, '--lines', '250'];
-      const { stdout } = await execFileAsync(herdrBin, args, {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      const summary = extractLastUserPromptFromPaneText(stdout);
-      const { model, reasoningEffort } = extractModelInfoFromPaneText(stdout, tool);
-      return { summary, model, reasoningEffort };
-    } catch {
-      return { summary: '', model: '', reasoningEffort: '' };
+  async function readHerdrPaneInfo(targetKey, isRemote, paneId, tool, { preferVisible = false } = {}) {
+    if (!paneId) return { summary: '', model: '', reasoningEffort: '', paneCompleted: false };
+    const prefix = isRemote ? ['--machine', targetKey, 'agent', 'read', paneId] : ['agent', 'read', paneId];
+    const attempts = preferVisible
+      ? [[...prefix, '--source', 'visible']]
+      : [
+          [...prefix, '--lines', '250'],
+          [...prefix, '--source', 'visible'],
+        ];
+
+    for (const args of attempts) {
+      try {
+        const { stdout } = await execFileAsync(herdrBin, args, {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        const summary = extractLastUserPromptFromPaneText(stdout);
+        const { model, reasoningEffort } = extractModelInfoFromPaneText(stdout, tool);
+        const paneCompleted = detectKimiPaneCompleted(stdout, tool);
+        return { summary, model, reasoningEffort, paneCompleted };
+      } catch {
+        // try next fallback source (e.g. --source visible when alternate screen cannot scroll)
+      }
     }
+    return { summary: '', model: '', reasoningEffort: '', paneCompleted: false };
   }
 
   async function processTargetAgents({ targetKey, hostName, hostOsName, isRemote, agents }) {
@@ -321,9 +360,24 @@ export function createHerdrWatcher(options = {}) {
       ).trim();
 
       const prev = prevTracked.get(rawSessionId);
-      const unchanged =
+      const rawHerdrStatus = mappedState.status;
+      let effectiveState = mappedState;
+      let reconciledDoneSeq = prev?.reconciledDoneSeq ?? null;
+
+      // Preserve prior screen-reconciled completion while herdr's state_change_seq hasn't advanced
+      if (
+        rawHerdrStatus === 'running' &&
+        reconciledDoneSeq !== null &&
+        reconciledDoneSeq === stateSeq
+      ) {
+        effectiveState = { status: 'completed', event: 'herdr_done' };
+      } else if (rawHerdrStatus !== 'running' || reconciledDoneSeq !== stateSeq) {
+        reconciledDoneSeq = null;
+      }
+
+      const baseUnchanged =
         prev &&
-        prev.status === mappedState.status &&
+        prev.status === effectiveState.status &&
         prev.title === title &&
         prev.stateSeq === stateSeq;
 
@@ -334,15 +388,25 @@ export function createHerdrWatcher(options = {}) {
       ).trim();
       let model = explicitModel || prev?.model || '';
       let reasoningEffort = explicitEffort || prev?.reasoningEffort || '';
+      let lastPaneCheckAt = prev?.lastPaneCheckAt || 0;
 
       const needsKeepalive =
-        unchanged &&
-        mappedState.status === 'running' &&
+        baseUnchanged &&
+        effectiveState.status === 'running' &&
         now - (Number(prev?.lastReportedAt) || 0) >= runningKeepaliveMs;
 
-      if (!unchanged || (needsKeepalive && !model)) {
-        const paneInfo = await readHerdrPaneInfo(targetKey, isRemote, paneId, tool);
-        if (!unchanged) {
+      const needsRunningPaneCheck =
+        baseUnchanged &&
+        effectiveState.status === 'running' &&
+        tool === 'kimi_code' &&
+        now - lastPaneCheckAt >= runningPaneCheckMs;
+
+      if (!baseUnchanged || needsRunningPaneCheck || (needsKeepalive && !model)) {
+        const paneInfo = await readHerdrPaneInfo(targetKey, isRemote, paneId, tool, {
+          preferVisible: rawHerdrStatus === 'running',
+        });
+        lastPaneCheckAt = now;
+        if (!baseUnchanged) {
           summary = paneInfo.summary || fallbackSummary;
         }
         if (!explicitModel && paneInfo.model) {
@@ -351,7 +415,24 @@ export function createHerdrWatcher(options = {}) {
         } else if (!explicitEffort && paneInfo.reasoningEffort) {
           reasoningEffort = paneInfo.reasoningEffort;
         }
+        if (effectiveState.status === 'running' && paneInfo.paneCompleted) {
+          effectiveState = { status: 'completed', event: 'herdr_done' };
+          reconciledDoneSeq = stateSeq;
+        }
       }
+
+      const modelChanged = Boolean(
+        prev && (model !== (prev.model || '') || reasoningEffort !== (prev.reasoningEffort || '')),
+      );
+      const unchanged =
+        baseUnchanged &&
+        effectiveState.status === prev?.status &&
+        !modelChanged;
+
+      const emitKeepalive =
+        unchanged &&
+        effectiveState.status === 'running' &&
+        needsKeepalive;
 
       nextTracked.set(rawSessionId, {
         host: hostName,
@@ -361,16 +442,19 @@ export function createHerdrWatcher(options = {}) {
         paneId,
         title,
         cwd,
-        status: mappedState.status,
+        status: effectiveState.status,
+        rawHerdrStatus,
+        reconciledDoneSeq,
         stateSeq,
         summary,
         model,
         reasoningEffort,
-        lastReportedAt: !unchanged || needsKeepalive ? now : prev?.lastReportedAt || now,
+        lastPaneCheckAt,
+        lastReportedAt: !unchanged || emitKeepalive ? now : prev?.lastReportedAt || now,
       });
 
       // Avoid emitting duplicate idle/running events if nothing changed (except periodic keepalive while running)
-      if (unchanged && !needsKeepalive) {
+      if (unchanged && !emitKeepalive) {
         continue;
       }
 
@@ -380,8 +464,8 @@ export function createHerdrWatcher(options = {}) {
           host: hostName,
           hostOs: hostOsName,
           sessionId: rawSessionId,
-          event: needsKeepalive ? 'herdr_heartbeat' : mappedState.event,
-          status: mappedState.status,
+          event: emitKeepalive ? 'herdr_heartbeat' : effectiveState.event,
+          status: effectiveState.status,
           title,
           summary,
           cwd,

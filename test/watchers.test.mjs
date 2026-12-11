@@ -14,7 +14,11 @@ import {
 } from '../src/notifier-hook.mjs';
 import { createStore } from '../src/store.mjs';
 import { createCodexSqliteWatcher, inspectRolloutTurnState } from '../src/watchers/codex-sqlite.mjs';
-import { createHerdrWatcher, extractModelInfoFromPaneText } from '../src/watchers/herdr.mjs';
+import {
+  createHerdrWatcher,
+  detectKimiPaneCompleted,
+  extractModelInfoFromPaneText,
+} from '../src/watchers/herdr.mjs';
 import { createMacosNotifyWatcher, decodeNotificationData } from '../src/watchers/macos-notify.mjs';
 
 const cleanups = [];
@@ -837,8 +841,11 @@ describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc
           }),
         };
       }
+      if (cmd === '--machine test-server agent read wJ:p1 --source visible') {
+        return { stdout: ` ❯ 部署验证\n  🌓 Working… · Press Ctrl+B to run in background\n${kimiPane}` };
+      }
       if (cmd === '--machine test-server agent read wJ:p1 --lines 250') {
-        return { stdout: ` ❯ 部署验证\n${kimiPane}` };
+        throw new Error('agent_not_idle');
       }
       return { stdout: '{}' };
     };
@@ -864,6 +871,105 @@ describe('watchers: herdr (local & remote SSH machines: Kimi Code, OpenCode, etc
     assert.equal(s2.lastEventType, 'herdr_heartbeat');
     assert.equal(s2.meta.model, 'K3.1 PRO');
     assert.equal(s2.meta.reasoningEffort, 'high');
+
+    store.close();
+  });
+
+  it('reconciles stuck herdr working Kimi pane to completed when visible screen shows Worked for ... done', async () => {
+    const workingPane = [
+      '  🌓 Working… · Press Ctrl+B to run in background',
+      ' ╭──────────────────────────────────────────────────────╮',
+      ' │ >                                                    │',
+      ' ╰──────────────────────────────────────────────────────╯',
+      ' Never Ask  K3.1 PRO thinking: high  /home/python/sec_dev_ops  master',
+    ].join('\n');
+
+    const donePane = [
+      ' ● Compaction complete (770346 → 30707 tokens)',
+      '  Worked for 6m 39s · done 9:02 AM',
+      '  ▸ main · 1 update · 泛域名裸根域冒烟验收完成 · ctrl+n to expand',
+      ' ╭──────────────────────────────────────────────────────╮',
+      ' │ >                                                    │',
+      ' ╰──────────────────────────────────────────────────────╯',
+      ' Never Ask  K3.1 PRO thinking: high  /home/python/sec_dev_ops  master',
+    ].join('\n');
+
+    assert.equal(detectKimiPaneCompleted(workingPane, 'kimi_code'), false);
+    assert.equal(detectKimiPaneCompleted(donePane, 'kimi_code'), true);
+    assert.equal(detectKimiPaneCompleted(donePane, 'opencode'), false);
+
+    let phase = 1; // 1: working, 2: stuck working in herdr but done on screen, 3: new turn seq=82 working
+    const store = createStore(':memory:');
+    const mockExec = async (_bin, args) => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') return { stdout: JSON.stringify({ result: { agents: [] } }) };
+      if (cmd === 'machine list --json') {
+        return {
+          stdout: JSON.stringify([{ id: 'test-server', label: 'test-server', os: 'linux', enabled: true }]),
+        };
+      }
+      if (cmd === '--machine test-server agent list') {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                {
+                  pane_id: 'wJ:p1',
+                  agent: 'kimi',
+                  name: 'complex-kimi',
+                  cwd: '/home/python/sec_dev_ops',
+                  agent_status: 'working',
+                  state_change_seq: phase === 3 ? 82 : 81,
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === '--machine test-server agent read wJ:p1 --source visible') {
+        return { stdout: phase === 2 ? donePane : workingPane };
+      }
+      return { stdout: '{}' };
+    };
+
+    const watcher = createHerdrWatcher({
+      store,
+      herdrBin: 'herdr',
+      host: 'Minggle-Work',
+      hostOs: 'win32',
+      runningPaneCheckMs: 25,
+      execFileAsync: mockExec,
+    });
+
+    // Phase 1: actively working
+    await watcher.pollOnce();
+    const s1 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s1.status, 'running');
+    assert.equal(s1.meta.model, 'K3.1 PRO');
+    assert.equal(s1.meta.reasoningEffort, 'high');
+
+    // Phase 2: herdr stuck at working seq=81, but visible screen shows Worked for ... done
+    phase = 2;
+    await new Promise((r) => setTimeout(r, 40));
+    const r2 = await watcher.pollOnce();
+    assert.equal(r2.ingested, 1);
+    const s2 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s2.status, 'completed');
+    assert.equal(s2.unread, true);
+    assert.equal(s2.lastEventType, 'herdr_done');
+
+    // Subsequent poll with same seq=81 must NOT oscillate back to running
+    const r2b = await watcher.pollOnce();
+    assert.equal(r2b.ingested, 0);
+    assert.equal(store.listSessions({ host: 'test-server' })[0].status, 'completed');
+
+    // Phase 3: new turn starts (seq=82, screen shows Working…)
+    phase = 3;
+    const r3 = await watcher.pollOnce();
+    assert.equal(r3.ingested, 1);
+    const s3 = store.listSessions({ host: 'test-server' })[0];
+    assert.equal(s3.status, 'running');
+    assert.equal(s3.lastEventType, 'herdr_working');
 
     store.close();
   });
