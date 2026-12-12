@@ -8,7 +8,7 @@ APP_BUNDLE="${DIST_DIR}/TellMe.app"
 DMG_PATH="${DIST_DIR}/TellMe-macOS.dmg"
 INSTALL_TO_APPS="${1:-}"
 APP_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.0.8}"
+APP_VERSION="${APP_VERSION:-0.0.9}"
 BUILD_DATE="$(date '+%Y-%m-%d %H:%M')"
 
 mkdir -p "${DIST_DIR}"

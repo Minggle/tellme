@@ -1315,11 +1315,19 @@ export function createTellMeServer(options = {}) {
     return cutIdx >= 0 ? content.slice(0, cutIdx) : content;
   }
 
-  function isChildTranscriptActive(childLog, now) {
+  function isChildTranscriptActive(childLog, now, maxQuietMs = 120_000) {
     try {
-      if (!fs.existsSync(childLog)) return false;
-      const { stat, tail } = readTranscriptTail(childLog, 32768);
-      if (now - stat.mtimeMs >= 120_000) return false;
+      let target = childLog;
+      if (!fs.existsSync(target)) {
+        const fullLog = childLog.replace(/transcript\.jsonl$/, 'transcript_full.jsonl');
+        if (fullLog !== target && fs.existsSync(fullLog)) {
+          target = fullLog;
+        } else {
+          return false;
+        }
+      }
+      const { stat, tail } = readTranscriptTail(target, 32768);
+      if (now - stat.mtimeMs >= maxQuietMs) return false;
       const last = parseLastTranscriptEntry(tail);
       if (isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
         return false;
@@ -1330,12 +1338,86 @@ export function createTellMeServer(options = {}) {
     }
   }
 
-  function transcriptHasPendingBackgroundTask(filePath) {
+  function collectKnownChildConversations(filePath, tailChildIds) {
+    const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
+    if (!brainMatch) return { brainRoot: '', selfConvId: '', children: new Map() };
+    const brainRoot = brainMatch[1];
+    const selfConvId = String(brainMatch[2] || '').toLowerCase();
+    const convDir = path.join(brainRoot, brainMatch[2]);
+    const children = new Map();
+    const addChild = (cid, maxQuietMs = 120_000) => {
+      if (!cid || typeof cid !== 'string') return;
+      const norm = cid.trim().toLowerCase();
+      if (!norm || norm === selfConvId) return;
+      const prev = children.get(norm) || 0;
+      if (maxQuietMs > prev) children.set(norm, maxQuietMs);
+    };
+
+    for (const cid of tailChildIds) {
+      addChild(cid, 120_000);
+    }
+
+    // 1) Swarm roster: authoritative list of all workers even after transcript > 128KB
+    const membersPath = path.join(convDir, '.system_generated', 'swarm', 'members.json');
+    try {
+      if (fs.existsSync(membersPath)) {
+        const parsed = JSON.parse(fs.readFileSync(membersPath, 'utf8'));
+        const members = parsed?.members && typeof parsed.members === 'object' ? Object.values(parsed.members) : [];
+        for (const m of members) {
+          if (!m || typeof m !== 'object') continue;
+          if (m.killed === true) continue;
+          if (String(m.role || '').toLowerCase() === 'coordinator') continue;
+          const cid = m.conversation_id || m.conversationId;
+          const isWorking =
+            String(m.wake_mode || '').toLowerCase() === 'working' &&
+            String(m.phase || '').toUpperCase() === 'RUNNING';
+          // Working swarm workers may run long build/test commands silently for several minutes
+          addChild(cid, isWorking ? 10 * 60 * 1000 : 120_000);
+        }
+      }
+    } catch {
+      // ignore malformed swarm/members.json
+    }
+
+    // 2) Subagent descriptors: covers invoke_subagent children even after transcript > 128KB
+    const subagentsDir = path.join(convDir, '.system_generated', 'subagents');
+    try {
+      if (fs.existsSync(subagentsDir)) {
+        const files = fs.readdirSync(subagentsDir);
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(subagentsDir, f), 'utf8'));
+            const state = String(parsed?.state || '').toUpperCase();
+            if (
+              state.includes('DONE') ||
+              state.includes('KILLED') ||
+              state.includes('FAILED') ||
+              state.includes('CANCEL') ||
+              state.includes('STOPPED')
+            ) {
+              continue;
+            }
+            const cid = parsed?.conversationId || parsed?.conversation_id || f.slice(0, -5);
+            addChild(cid, 120_000);
+          } catch {
+            // ignore unreadable subagent descriptor
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable subagents dir
+    }
+
+    return { brainRoot, selfConvId, children };
+  }
+
+  function inspectPendingBackgroundActivity(filePath) {
     try {
       const { tail } = readTranscriptTail(filePath, 131072);
-      if (!tail) return false;
+      if (!tail) return { hasPendingTask: false, hasActiveChild: false };
       if (isCanceledTranscriptEntry(parseLastTranscriptEntry(tail))) {
-        return false;
+        return { hasPendingTask: false, hasActiveChild: false };
       }
       const now = Date.now();
       const BG_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
@@ -1404,26 +1486,22 @@ export function createTellMeServer(options = {}) {
           }
         }
       }
-      if (activeTasks.size > 0) return true;
 
-      if (childConvIds.size > 0) {
-        const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
-        if (brainMatch) {
-          const brainRoot = brainMatch[1];
-          const selfConvId = String(brainMatch[2] || '').toLowerCase();
-          const now = Date.now();
-          for (const cid of childConvIds) {
-            if (cid.toLowerCase() === selfConvId) continue;
-            const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-            if (isChildTranscriptActive(childLog, now)) {
-              return true;
-            }
+      let hasActiveChild = false;
+      const { brainRoot, children } = collectKnownChildConversations(filePath, childConvIds);
+      if (brainRoot && children.size > 0) {
+        for (const [cid, maxQuietMs] of children.entries()) {
+          const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+          if (isChildTranscriptActive(childLog, now, maxQuietMs)) {
+            hasActiveChild = true;
+            break;
           }
         }
       }
-      return false;
+
+      return { hasPendingTask: activeTasks.size > 0, hasActiveChild };
     } catch {
-      return false;
+      return { hasPendingTask: false, hasActiveChild: false };
     }
   }
 
@@ -1750,6 +1828,47 @@ export function createTellMeServer(options = {}) {
               }
             }
 
+            // 1.5) Recover Antigravity/agy sessions previously marked idle by stale_reconcile if a Swarm worker or subagent is still active
+            if (
+              s.status === 'idle' &&
+              s.lastEventType === 'stale_reconcile' &&
+              (s.tool === 'antigravity' || s.tool === 'agy')
+            ) {
+              try {
+                const { tail } = readTranscriptTail(targetPath, 32768);
+                const last = parseLastTranscriptEntry(tail);
+                if (
+                  !isCanceledTranscriptEntry(last) &&
+                  !isCompletedPlannerResponse(last) &&
+                  inspectPendingBackgroundActivity(targetPath).hasActiveChild
+                ) {
+                  const res = store.ingestEvent(
+                    {
+                      tool: s.tool,
+                      host: s.host,
+                      hostOs: s.hostOs,
+                      sessionId: s.rawSessionId,
+                      event: 'running_heartbeat',
+                      status: 'running',
+                      title: s.title,
+                      summary: s.summary,
+                      cwd: s.cwd,
+                      transcriptPath: s.transcriptPath,
+                      timestamp: now,
+                    },
+                    { host: s.host, hostOs: s.hostOs },
+                  );
+                  if (res) {
+                    upstreamForwarder.forwardSessionResult(res);
+                    changed += 1;
+                  }
+                }
+              } catch {
+                // ignore recovery errors
+              }
+              continue;
+            }
+
             if (s.status !== 'running') continue;
 
             // 2) Reconcile stale running sessions (while protecting active background tasks & Swarm workers)
@@ -1757,8 +1876,11 @@ export function createTellMeServer(options = {}) {
             try {
               const { stat, tail } = readTranscriptTail(targetPath, 32768);
               const quietMs = now - stat.mtimeMs;
-              const hasBg = transcriptHasPendingBackgroundTask(targetPath);
-              if (hasBg) {
+              const { hasPendingTask, hasActiveChild } = inspectPendingBackgroundActivity(targetPath);
+              if (hasActiveChild) {
+                // Active Swarm worker or subagent verified live on disk — never mark coordinator stale
+                isStale = false;
+              } else if (hasPendingTask) {
                 const startedAt = Number(s.startedAt) || 0;
                 const elapsedSinceStart = startedAt > 0 ? now - startedAt : idleSinceUpdate;
                 const staleByQuietAndRuntime =

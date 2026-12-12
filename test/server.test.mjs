@@ -1144,4 +1144,197 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(hub.store.getSession(timerRes.session.id).status, 'idle');
     assert.equal(hub.store.getSession(bgStart.session.id).status, 'idle');
   });
+
+  it('keeps long-running Swarm coordinator running via swarm/members.json even after >128KB transcript and >30m quiet, and recovers from stale_reconcile', async () => {
+    const dataDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const brainRoot = path.join(dataDir, 'brain');
+    const coordId = '82b07deb-9934-4c28-abdd-395c3d2142a1';
+    const workerId = 'b45e4dd9-9fc0-4229-986a-4f5dd74b0e37';
+    const coordLogDir = path.join(brainRoot, coordId, '.system_generated', 'logs');
+    const swarmDir = path.join(brainRoot, coordId, '.system_generated', 'swarm');
+    const workerLogDir = path.join(brainRoot, workerId, '.system_generated', 'logs');
+    fs.mkdirSync(coordLogDir, { recursive: true });
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.mkdirSync(workerLogDir, { recursive: true });
+
+    const coordLog = path.join(coordLogDir, 'transcript.jsonl');
+    const workerLog = path.join(workerLogDir, 'transcript.jsonl');
+    const membersPath = path.join(swarmDir, 'members.json');
+
+    // Coordinator transcript > 128KB with no "status":"added" in the tail 128KB
+    const filler = JSON.stringify({
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'board message payload '.repeat(200),
+    });
+    const coordLines = [];
+    for (let i = 0; i < 40; i += 1) coordLines.push(filler);
+    coordLines.push(
+      JSON.stringify({
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Waiting for a message that calls on you by name, or on @all posted after #57.',
+      }),
+    );
+    fs.writeFileSync(coordLog, coordLines.join('\n') + '\n', 'utf8');
+
+    const now = Date.now();
+    // Coordinator has been quiet for 35 minutes (> 30m)
+    const thirtyFiveMinAgo = new Date(now - 35 * 60 * 1000);
+    fs.utimesSync(coordLog, thirtyFiveMinAgo, thirtyFiveMinAgo);
+
+    // Swarm members.json lists the working verifier worker
+    fs.writeFileSync(
+      membersPath,
+      JSON.stringify({
+        title: 'Swarm Task',
+        members: {
+          coordinator: {
+            conversation_id: coordId,
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            killed: false,
+          },
+          verifier: {
+            conversation_id: workerId,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            killed: false,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // Worker is running a slow build command (quiet for 4 minutes, within 10m working grace)
+    fs.writeFileSync(
+      workerLog,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '正在执行完整 pnpm build',
+        tool_calls: [{ name: 'run_command' }],
+      }) + '\n',
+      'utf8',
+    );
+    const fourMinAgo = new Date(now - 4 * 60 * 1000);
+    fs.utimesSync(workerLog, fourMinAgo, fourMinAgo);
+
+    const startRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: coordId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【cuoTi】Swarm Task',
+      transcriptPath: coordLog,
+      timestamp: now - 35 * 60 * 1000,
+    });
+
+    // 1) Active working swarm worker protects coordinator from stale_reconcile even after >30m quiet
+    hub.reconcileStaleRunningSessions();
+    let cur = hub.store.getSession(startRes.session.id);
+    assert.equal(cur.status, 'running');
+    assert.equal(cur.lastEventType, 'running_heartbeat');
+
+    // 2) If coordinator was previously marked idle by stale_reconcile, active worker recovers it to running
+    hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: coordId,
+      event: 'stale_reconcile',
+      status: 'idle',
+      title: '【cuoTi】Swarm Task',
+      transcriptPath: coordLog,
+      timestamp: Date.now() + 1,
+    });
+    assert.equal(hub.store.getSession(startRes.session.id).status, 'idle');
+
+    // Wait 2ms so Date.now() in reconcileStaleRunningSessions is strictly newer than stale_reconcile timestamp
+    await new Promise((r) => setTimeout(r, 5));
+    hub.reconcileStaleRunningSessions();
+    cur = hub.store.getSession(startRes.session.id);
+    assert.equal(cur.status, 'running');
+    assert.equal(cur.lastEventType, 'running_heartbeat');
+
+    // 3) Once worker finishes (completed planner response without tool_calls), coordinator reconciles to idle
+    fs.writeFileSync(
+      workerLog,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '全部验证完成',
+      }) + '\n',
+      'utf8',
+    );
+    // Backdate updatedAt > 90s so stale check triggers
+    hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: coordId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【cuoTi】Swarm Task',
+      transcriptPath: coordLog,
+      timestamp: now - 120_000,
+    });
+    // Force updatedAt back in store by writing a fresh session? Wait: monotonic timestamp keeps max updatedAt,
+    // so verify with a second coordinator session whose worker has already completed.
+    const doneCoordId = '11111111-2222-3333-4444-555555555555';
+    const doneCoordDir = path.join(brainRoot, doneCoordId, '.system_generated', 'logs');
+    const doneSwarmDir = path.join(brainRoot, doneCoordId, '.system_generated', 'swarm');
+    fs.mkdirSync(doneCoordDir, { recursive: true });
+    fs.mkdirSync(doneSwarmDir, { recursive: true });
+    const doneCoordLog = path.join(doneCoordDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      doneCoordLog,
+      JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Waiting for workers' }) + '\n',
+      'utf8',
+    );
+    fs.utimesSync(doneCoordLog, fourMinAgo, fourMinAgo);
+    fs.writeFileSync(
+      path.join(doneSwarmDir, 'members.json'),
+      JSON.stringify({
+        members: {
+          verifier: {
+            conversation_id: workerId,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            killed: false,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const doneStart = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: doneCoordId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【cuoTi】Finished Swarm',
+      transcriptPath: doneCoordLog,
+      timestamp: now - 120_000,
+    });
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(doneStart.session.id).status, 'idle');
+    assert.equal(hub.store.getSession(doneStart.session.id).lastEventType, 'stale_reconcile');
+  });
 });

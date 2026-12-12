@@ -8,9 +8,9 @@
     <AssemblyName>TellMe</AssemblyName>
     <RootNamespace>TellMeApp</RootNamespace>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
-    <Version>0.0.8</Version>
-    <AssemblyVersion>0.0.8.0</AssemblyVersion>
-    <FileVersion>0.0.8.0</FileVersion>
+    <Version>0.0.9</Version>
+    <AssemblyVersion>0.0.9.0</AssemblyVersion>
+    <FileVersion>0.0.9.0</FileVersion>
     <Product>TellMe</Product>
     <Description>TellMe AI Session Monitor &amp; Notification Hub Client for Windows</Description>
     <PublishSingleFile>true</PublishSingleFile>
