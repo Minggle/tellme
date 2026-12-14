@@ -1337,4 +1337,62 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(hub.store.getSession(doneStart.session.id).status, 'idle');
     assert.equal(hub.store.getSession(doneStart.session.id).lastEventType, 'stale_reconcile');
   });
+
+  it('reconcileStaleRunningSessions keeps session running after NotificationTimeoutSeconds "still running" SYSTEM_MESSAGE', async () => {
+    const dataDir = makeTempDir('tellme-still-running-');
+    const hub = createTellMeServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      hostAlias: 'Minggle-Work',
+      disableWatchers: true,
+      startRelay: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    const transcriptPath = path.join(dataDir, 'still-running-transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content:
+            'Created At: 2026-12-14T09:07:09+08:00\nTool is running as a background task with task id: conv-sr/task-98\nTask Description: herdr --machine test-server agent wait complex-kimi --timeout 600000',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content:
+            '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:09:20Z sender=conv-sr/task-98 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: herdr --machine test-server agent wait complex-kimi --timeout 600000\n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '继续等待其完成。',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const twoMinAgo = new Date(now - 120_000);
+    fs.utimesSync(transcriptPath, twoMinAgo, twoMinAgo);
+
+    const started = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      sessionId: 'conv-sr',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【SecDevOps】AI接口模型名称配置选项',
+      transcriptPath,
+      timestamp: now - 120_000,
+    });
+
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(started.session.id).status, 'running');
+  });
 });

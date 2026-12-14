@@ -460,10 +460,20 @@ export function hasPendingBackgroundTask(transcriptPath) {
       }
 
       if (entry.type === 'SYSTEM_MESSAGE' && activeTasks.size > 0) {
-        const senderMatches = entry.content.matchAll(/\bsender=([^\s"'\\]+)/g);
-        for (const m of senderMatches) {
-          if (m[1] && activeTasks.has(m[1]) && !recurringCronTasks.has(m[1])) {
-            activeTasks.delete(m[1]);
+        const msgBlocks = entry.content.split(/(?=\[Message\]\s)/);
+        for (const block of msgBlocks) {
+          if (
+            /\bcontent=(?:Background (?:command|task) is still running\b|[^\n]*\bis still running after\b)/i.test(
+              block,
+            )
+          ) {
+            continue;
+          }
+          const senderMatches = block.matchAll(/\bsender=([^\s"'\\]+)/g);
+          for (const m of senderMatches) {
+            if (m[1] && activeTasks.has(m[1]) && !recurringCronTasks.has(m[1])) {
+              activeTasks.delete(m[1]);
+            }
           }
         }
       }

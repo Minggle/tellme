@@ -949,4 +949,73 @@ describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and un
     fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
     assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
+
+  it('hasPendingBackgroundTask keeps background command pending after NotificationTimeoutSeconds "still running" SYSTEM_MESSAGE', () => {
+    const tmpDir = makeTempDir('tellme-bg-still-running-');
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+
+    const lines = [
+      JSON.stringify({
+        step_index: 98,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content:
+          'Created At: 2026-12-14T09:07:09+08:00\nTool is running as a background task with task id: conv-bg/task-98\nTask Description: herdr --machine test-server agent wait complex-kimi --timeout 600000',
+      }),
+      JSON.stringify({
+        step_index: 100,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:09:20Z sender=conv-bg/task-98 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: herdr --machine test-server agent wait complex-kimi --timeout 600000\n</SYSTEM_MESSAGE>',
+      }),
+      JSON.stringify({
+        step_index: 103,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '继续等待其完成。',
+      }),
+    ];
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    // A mixed batch with one still-running notice and one completed one-shot timer clears only the timer
+    lines.push(
+      JSON.stringify({
+        step_index: 104,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content:
+          'Tool is running as a background task with task id: conv-bg/task-99\nTask Description: Timer: 1m, Prompt: ping',
+      }),
+      JSON.stringify({
+        step_index: 105,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:10:20Z sender=conv-bg/task-99 priority=MESSAGE_PRIORITY_HIGH content=ping\n[Message] timestamp=2026-12-14T01:10:21Z sender=conv-bg/task-98 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 240s: herdr\n</SYSTEM_MESSAGE>',
+      }),
+    );
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    // Once task-98 actually finishes, it is cleared
+    lines.push(
+      JSON.stringify({
+        step_index: 106,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:17:12Z sender=conv-bg/task-98 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-bg/task-98" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>',
+      }),
+    );
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+  });
 });
