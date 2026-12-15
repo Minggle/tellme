@@ -1018,4 +1018,112 @@ describe('adapters: install-adapters.mjs lossless merge, backup, quoting, and un
     fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
     assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
+
+  it('hasPendingBackgroundTask clears TimerCondition timers on matching sender and ignores expired one-shot timers', () => {
+    const tmpDir = makeTempDir('tellme-timer-cond-');
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+    const now = Date.now();
+    const tenSecAgoIso = new Date(now - 10_000).toISOString();
+
+    const condLines = [
+      JSON.stringify({
+        step_index: 261,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: tenSecAgoIso,
+        content:
+          'Tool is running as a background task with task id: conv-cond/task-261\nTask Description: git pull --ff-only',
+      }),
+      JSON.stringify({
+        step_index: 262,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tenSecAgoIso,
+        tool_calls: [
+          {
+            name: 'schedule',
+            args: {
+              DurationSeconds: '120',
+              Prompt: '"check git pull"',
+              TimerCondition: '"conv-cond/task-261"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 263,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: tenSecAgoIso,
+        content:
+          'Tool is running as a background task with task id: conv-cond/task-263\nTask Description: Timer: 2m, Prompt: check git pull',
+      }),
+    ];
+    fs.writeFileSync(transcriptPath, `${condLines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), true);
+
+    condLines.push(
+      JSON.stringify({
+        step_index: 265,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T11:25:44Z sender=conv-cond/task-261 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-cond/task-261" finished\n</SYSTEM_MESSAGE>',
+      }),
+      JSON.stringify({
+        step_index: 266,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '升级完成。',
+      }),
+    );
+    fs.writeFileSync(transcriptPath, `${condLines.join('\n')}\n`, 'utf8');
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    const expiredIso = new Date(now - 5 * 60 * 1000).toISOString();
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 300,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: expiredIso,
+        content:
+          'Tool is running as a background task with task id: conv-exp/task-300\nTask Description: Timer: 2m, Prompt: check',
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: tenSecAgoIso,
+          content:
+            'Tool is running as a background task with task id: conv-rst/task-1\nTask Description: long build',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content:
+            '[Notice] All your subagents and background tasks have been stopped due to server restart.',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(hasPendingBackgroundTask(transcriptPath), false);
+  });
 });

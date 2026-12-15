@@ -400,6 +400,50 @@ function isChildTranscriptActive(childLog, now) {
   }
 }
 
+function unquoteTranscriptArg(val) {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === 'string') return parsed.trim();
+      } catch {
+        return trimmed.slice(1, -1).trim();
+      }
+    }
+    return trimmed;
+  }
+  return String(val).trim();
+}
+
+function parseTimerDurationMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw * 1000;
+  }
+  if (typeof raw !== 'string') return NaN;
+  const text = raw.trim();
+  if (!text) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const secs = Number(text);
+    return Number.isFinite(secs) && secs > 0 ? secs * 1000 : NaN;
+  }
+  let totalMs = 0;
+  let matched = false;
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi)) {
+    const val = Number(m[1]);
+    const unit = m[2].toLowerCase();
+    if (!Number.isFinite(val)) continue;
+    matched = true;
+    if (unit === 'ms') totalMs += val;
+    else if (unit === 's') totalMs += val * 1000;
+    else if (unit === 'm') totalMs += val * 60 * 1000;
+    else if (unit === 'h') totalMs += val * 60 * 60 * 1000;
+    else if (unit === 'd') totalMs += val * 24 * 60 * 60 * 1000;
+  }
+  return matched && totalMs > 0 ? totalMs : NaN;
+}
+
 export function hasPendingBackgroundTask(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return false;
   const target = transcriptPath.endsWith('transcript_full.jsonl')
@@ -428,8 +472,11 @@ export function hasPendingBackgroundTask(transcriptPath) {
     const lines = tail.split(/\r?\n/);
     const now = Date.now();
     const BG_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+    const TIMER_EXPIRY_GRACE_MS = 30 * 1000;
     const activeTasks = new Set();
     const recurringCronTasks = new Set();
+    const timerConditions = new Map();
+    const pendingScheduleTimers = [];
     const childConvIds = new Set();
     for (const line of lines) {
       const trimmed = line?.trim();
@@ -440,12 +487,31 @@ export function hasPendingBackgroundTask(transcriptPath) {
       } catch {
         continue;
       }
-      if (!entry || typeof entry.content !== 'string') continue;
+      if (!entry) continue;
+
+      if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+        for (const tc of entry.tool_calls) {
+          if (tc?.name !== 'schedule' || !tc.args || typeof tc.args !== 'object') continue;
+          const cronExpr = unquoteTranscriptArg(tc.args.CronExpression ?? tc.args.cronExpression);
+          if (cronExpr) continue;
+          const durRaw = unquoteTranscriptArg(tc.args.DurationSeconds ?? tc.args.durationSeconds);
+          const condRaw = unquoteTranscriptArg(tc.args.TimerCondition ?? tc.args.timerCondition);
+          pendingScheduleTimers.push({
+            durationMs: parseTimerDurationMs(durRaw),
+            condition: condRaw ? condRaw.trim() : '',
+          });
+        }
+      }
+
+      if (typeof entry.content !== 'string') continue;
 
       if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
-        if (entry.content.includes('All your background tasks have been stopped')) {
+        if (/All your (?:subagents and )?background tasks have been stopped/i.test(entry.content)) {
           activeTasks.clear();
           recurringCronTasks.clear();
+          timerConditions.clear();
+          pendingScheduleTimers.length = 0;
+          childConvIds.clear();
           continue;
         }
         const doneMatches = entry.content.matchAll(
@@ -455,24 +521,31 @@ export function hasPendingBackgroundTask(transcriptPath) {
           if (m[1]) {
             activeTasks.delete(m[1]);
             recurringCronTasks.delete(m[1]);
+            timerConditions.delete(m[1]);
           }
         }
       }
 
-      if (entry.type === 'SYSTEM_MESSAGE' && activeTasks.size > 0) {
+      if (entry.type === 'SYSTEM_MESSAGE' && (activeTasks.size > 0 || timerConditions.size > 0)) {
         const msgBlocks = entry.content.split(/(?=\[Message\]\s)/);
         for (const block of msgBlocks) {
-          if (
+          const isStillRunningNotice =
             /\bcontent=(?:Background (?:command|task) is still running\b|[^\n]*\bis still running after\b)/i.test(
               block,
-            )
-          ) {
-            continue;
-          }
+            );
           const senderMatches = block.matchAll(/\bsender=([^\s"'\\]+)/g);
           for (const m of senderMatches) {
-            if (m[1] && activeTasks.has(m[1]) && !recurringCronTasks.has(m[1])) {
-              activeTasks.delete(m[1]);
+            const sender = m[1];
+            if (!sender) continue;
+            for (const [timerTaskId, cond] of timerConditions.entries()) {
+              if (cond === 'any' || cond === sender) {
+                activeTasks.delete(timerTaskId);
+                timerConditions.delete(timerTaskId);
+              }
+            }
+            if (!isStillRunningNotice && activeTasks.has(sender) && !recurringCronTasks.has(sender)) {
+              activeTasks.delete(sender);
+              timerConditions.delete(sender);
             }
           }
         }
@@ -485,12 +558,32 @@ export function hasPendingBackgroundTask(transcriptPath) {
         const isStaleHistoricalTask = Number.isFinite(entryTs) && now - entryTs > BG_TASK_MAX_AGE_MS;
         if (!isStaleHistoricalTask) {
           const startedMatches = header.matchAll(
-            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(Cron:))?/g,
+            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(?:(Cron:)|Timer:\s*([^,\r\n]+)))?/g,
           );
           for (const m of startedMatches) {
-            if (m[1]) {
-              activeTasks.add(m[1]);
-              if (m[2]) recurringCronTasks.add(m[1]);
+            const taskId = m[1];
+            if (!taskId) continue;
+            const isCron = Boolean(m[2]);
+            const timerDesc = m[3] ? m[3].trim() : '';
+            if (timerDesc) {
+              const callMeta = pendingScheduleTimers.length > 0 ? pendingScheduleTimers.shift() : null;
+              const parsedDescMs = parseTimerDurationMs(timerDesc);
+              const durationMs = Number.isFinite(parsedDescMs)
+                ? parsedDescMs
+                : callMeta?.durationMs ?? NaN;
+              const isExpiredTimer =
+                Number.isFinite(entryTs) &&
+                Number.isFinite(durationMs) &&
+                now > entryTs + durationMs + TIMER_EXPIRY_GRACE_MS;
+              if (isExpiredTimer) continue;
+              activeTasks.add(taskId);
+              const cond = callMeta?.condition || '';
+              if (cond && cond.toLowerCase() !== 'never') {
+                timerConditions.set(taskId, cond);
+              }
+            } else {
+              activeTasks.add(taskId);
+              if (isCron) recurringCronTasks.add(taskId);
             }
           }
         }

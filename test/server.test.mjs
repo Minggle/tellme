@@ -1395,4 +1395,90 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     hub.reconcileStaleRunningSessions();
     assert.equal(hub.store.getSession(started.session.id).status, 'running');
   });
+
+  it('reconciles Antigravity session after TimerCondition timer is silently cancelled by target task', async () => {
+    const dataDir = makeTempDir('tellme-reconcile-timercond-');
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Mac-Mini',
+      dataDir,
+      configPath: path.join(dataDir, 'config.json'),
+      dbPath: path.join(dataDir, 'tellme.db'),
+      token: 'timercond-token',
+      allowLoopbackWithoutToken: true,
+      startWatchers: false,
+      startReconciler: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    const createdIso = new Date(now - 30_000).toISOString();
+    const transcriptPath = path.join(dataDir, 'timer-cond-transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: createdIso,
+          content:
+            'Tool is running as a background task with task id: conv-tc/task-261\nTask Description: git pull',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: createdIso,
+          tool_calls: [
+            {
+              name: 'schedule',
+              args: {
+                DurationSeconds: '120',
+                Prompt: '"check git pull"',
+                TimerCondition: '"conv-tc/task-261"',
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'RUNNING',
+          created_at: createdIso,
+          content:
+            'Tool is running as a background task with task id: conv-tc/task-263\nTask Description: Timer: 2m, Prompt: check git pull',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content:
+            '[Message] timestamp=2026-12-15T11:25:44Z sender=conv-tc/task-261 content=Task id "conv-tc/task-261" finished',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '升级完成。',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const twentySecAgo = new Date(now - 20_000);
+    fs.utimesSync(transcriptPath, twentySecAgo, twentySecAgo);
+
+    const res = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-tc',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【agy】agy-powertools',
+      transcriptPath,
+      timestamp: now - 20_000,
+    });
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(res.session.id).status, 'idle');
+    assert.equal(hub.store.getSession(res.session.id).lastEventType, 'stale_reconcile');
+  });
 });
