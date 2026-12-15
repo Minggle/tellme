@@ -55,13 +55,20 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.widget.TextViewCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Authenticator
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
+import java.net.Proxy
+import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -100,13 +107,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val updateHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+    private fun buildUpdateHttpClient(proxyRaw: String): OkHttpClient {
+        val builder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
-            .build()
+
+        val trimmed = proxyRaw.trim()
+        if (trimmed.isEmpty()) {
+            return builder.build()
+        }
+
+        val normalized = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+        val uri = try {
+            URI(normalized)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("代理地址格式无效，支持 http://、https://、socks5:// 等格式")
+        }
+        val scheme = (uri.scheme ?: "").lowercase(Locale.US)
+        val host = uri.host?.trim().orEmpty()
+        if (host.isEmpty()) {
+            throw IllegalArgumentException("代理地址缺少主机名")
+        }
+        val proxyType = when (scheme) {
+            "http", "https" -> Proxy.Type.HTTP
+            "socks", "socks4", "socks4a", "socks5", "socks5h" -> Proxy.Type.SOCKS
+            else -> throw IllegalArgumentException("不支持的代理协议：$scheme（仅支持 http / https / socks）")
+        }
+        val port = if (uri.port > 0) {
+            uri.port
+        } else {
+            when (scheme) {
+                "https" -> 443
+                "http" -> 80
+                else -> 1080
+            }
+        }
+
+        builder.proxy(Proxy(proxyType, InetSocketAddress.createUnresolved(host, port)))
+
+        val userInfo = uri.rawUserInfo
+        if (!userInfo.isNullOrEmpty()) {
+            val sep = userInfo.indexOf(':')
+            val user = URLDecoder.decode(if (sep >= 0) userInfo.substring(0, sep) else userInfo, "UTF-8")
+            val pass = if (sep >= 0) URLDecoder.decode(userInfo.substring(sep + 1), "UTF-8") else ""
+            if (proxyType == Proxy.Type.HTTP) {
+                val credential = Credentials.basic(user, pass)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) return@proxyAuthenticator null
+                    response.request.newBuilder().header("Proxy-Authorization", credential).build()
+                }
+            } else {
+                Authenticator.setDefault(object : Authenticator() {
+                    override fun getPasswordAuthentication(): PasswordAuthentication? {
+                        return if (requestingHost.equals(host, ignoreCase = true) && requestingPort == port) {
+                            PasswordAuthentication(user, pass.toCharArray())
+                        } else {
+                            null
+                        }
+                    }
+                })
+            }
+        }
+
+        return builder.build()
     }
 
     private val unknownSourcesLauncher =
@@ -1194,6 +1259,52 @@ class MainActivity : AppCompatActivity() {
             openExternalUrl(repoUrl)
         })
 
+        val configCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#E5E5EA"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        val proxyLabel = TextView(this).apply {
+            text = "代理地址（可选，支持 http / https / socks5）"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#6E6E73"))
+        }
+        val proxyInput = EditText(this).apply {
+            setText(prefs.updateProxyUrl)
+            hint = "http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+            textSize = 12.5f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val tokenLabel = TextView(this).apply {
+            text = "GitHub Key（可选，提升 API 限额）"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#6E6E73"))
+            setPadding(0, dp(6), 0, 0)
+        }
+        val tokenInput = EditText(this).apply {
+            setText(prefs.updateGithubToken)
+            hint = "ghp_... / github_pat_..."
+            textSize = 12.5f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        configCard.addView(proxyLabel)
+        configCard.addView(proxyInput)
+        configCard.addView(tokenLabel)
+        configCard.addView(tokenInput)
+
         val updateCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -1293,6 +1404,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(headerRow)
         container.addView(subView)
         container.addView(infoCard)
+        container.addView(configCard)
         container.addView(updateCard)
         container.addView(btnRow)
 
@@ -1303,22 +1415,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         fun runUpdateCheck() {
+            val proxyUrl = proxyInput.text?.toString()?.trim().orEmpty()
+            val githubToken = tokenInput.text?.toString()?.trim().orEmpty()
+            prefs.updateProxyUrl = proxyUrl
+            prefs.updateGithubToken = githubToken
+
             btnCheck.isEnabled = false
             setInstallBtnState(false)
             progressBar.visibility = View.GONE
             releaseNotesView.visibility = View.GONE
             statusView.setTextColor(Color.parseColor("#6E6E73"))
-            statusView.text = "正在连接 GitHub 检查最新版本…"
+            statusView.text = if (proxyUrl.isEmpty()) {
+                "正在连接 GitHub 检查最新版本…"
+            } else {
+                "正在通过代理连接 GitHub 检查最新版本…"
+            }
 
             Thread {
                 try {
-                    val req = Request.Builder()
+                    val client = buildUpdateHttpClient(proxyUrl)
+                    val reqBuilder = Request.Builder()
                         .url(LATEST_RELEASE_API)
                         .header("User-Agent", "TellMe-Android/$currentVersion")
                         .header("Accept", "application/vnd.github+json")
-                        .build()
-                    val bodyStr = updateHttpClient.newCall(req).execute().use { resp ->
+                    if (githubToken.isNotEmpty()) {
+                        reqBuilder.header("Authorization", "Bearer $githubToken")
+                    }
+                    val bodyStr = client.newCall(reqBuilder.build()).execute().use { resp ->
                         if (!resp.isSuccessful) {
+                            if (resp.code == 403 || resp.code == 429) {
+                                throw IllegalStateException("GitHub API 限流 (HTTP ${resp.code})，建议填写 GitHub Key")
+                            }
+                            if (resp.code == 401) {
+                                throw IllegalStateException("GitHub Key 无效或已过期 (HTTP 401)")
+                            }
                             throw IllegalStateException("GitHub API 返回 HTTP ${resp.code}")
                         }
                         resp.body?.string().orEmpty()
@@ -1400,6 +1530,11 @@ class MainActivity : AppCompatActivity() {
         btnBrowser.setOnClickListener { openExternalUrl(releaseHtmlUrl) }
 
         btnInstall.setOnClickListener {
+            val proxyUrl = proxyInput.text?.toString()?.trim().orEmpty()
+            val githubToken = tokenInput.text?.toString()?.trim().orEmpty()
+            prefs.updateProxyUrl = proxyUrl
+            prefs.updateGithubToken = githubToken
+
             val dlUrl = apkDownloadUrl
             if (dlUrl.isEmpty()) {
                 openExternalUrl(releaseHtmlUrl)
@@ -1411,10 +1546,15 @@ class MainActivity : AppCompatActivity() {
             progressBar.visibility = View.VISIBLE
             progressBar.isIndeterminate = true
             statusView.setTextColor(Color.parseColor("#007AFF"))
-            statusView.text = "正在下载 TellMe-Android${if (latestTag.isNotEmpty()) "-$latestTag" else ""}.apk…"
+            statusView.text = if (proxyUrl.isEmpty()) {
+                "正在下载 TellMe-Android${if (latestTag.isNotEmpty()) "-$latestTag" else ""}.apk…"
+            } else {
+                "正在通过代理下载 TellMe-Android${if (latestTag.isNotEmpty()) "-$latestTag" else ""}.apk…"
+            }
 
             Thread {
                 try {
+                    val client = buildUpdateHttpClient(proxyUrl)
                     val req = Request.Builder()
                         .url(dlUrl)
                         .header("User-Agent", "TellMe-Android/$currentVersion")
@@ -1422,7 +1562,7 @@ class MainActivity : AppCompatActivity() {
                     val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
                     val apkFile = File(updatesDir, "TellMe-Android-latest.apk")
 
-                    updateHttpClient.newCall(req).execute().use { resp ->
+                    client.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             throw IllegalStateException("下载失败 (HTTP ${resp.code})")
                         }

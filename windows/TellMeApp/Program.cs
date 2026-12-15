@@ -595,8 +595,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private readonly ApplePillButton _btnMute;
     private readonly ApplePillButton _btnWeb;
     private readonly ApplePillButton _btnPin;
-    private readonly ToolStripMenuItem _miStartup;
-    private readonly ToolStripMenuItem _miFloat;
+    private readonly ToolStripMenuItem _miPin;
     private readonly System.Windows.Forms.Timer _uiTimer;
     private readonly System.Windows.Forms.Timer _floatHoverTimer;
     private readonly System.Windows.Forms.Timer _floatLeaveTimer;
@@ -779,38 +778,36 @@ internal sealed class TellMeTrayContext : ApplicationContext
             }
         };
 
-        // Tray context menu (clean text-only style, no icon gutter)
+        // Tray context menu (clean 4-item menu: Pin, Settings, About, Exit)
         var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
-        menu.Items.Add("打开紧凑面板", null, (_, _) => ShowPopup());
-        _miFloat = new ToolStripMenuItem("显示桌面悬浮条") { Checked = true };
-        _miFloat.Click += (_, _) =>
+        _miPin = new ToolStripMenuItem("钉住弹窗") { Checked = _pinned };
+        _miPin.Click += (_, _) =>
         {
-            _miFloat.Checked = !_miFloat.Checked;
-            if (_miFloat.Checked) _floatForm.Show(); else _floatForm.Hide();
+            _pinned = !_pinned;
+            _btnPin.Active = _pinned;
+            _miPin.Checked = _pinned;
+            _miPin.Text = _pinned ? "取消钉住弹窗" : "钉住弹窗";
+            if (_pinned && !_popup.Visible)
+            {
+                ShowPopup();
+            }
+            else if (!_pinned && _popup.Visible)
+            {
+                _popup.Hide();
+            }
         };
-        menu.Items.Add(_miFloat);
-        menu.Items.Add("重置悬浮条位置", null, (_, _) =>
-        {
-            var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
-            _floatForm.Location = new Point(wa.Right - _floatForm.Width - 20, wa.Bottom - _floatForm.Height - 24);
-            _miFloat.Checked = true;
-            _floatForm.Show();
-        });
-        menu.Items.Add("手机扫码对接 (Web / APK)", null, (_, _) =>
-            OpenSafeHttpUrl(_config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" })));
-        menu.Items.Add("在浏览器打开完整看板", null, (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/")));
-        menu.Items.Add("发送测试通知", null, (_, _) => ShowTestNotification());
-        menu.Items.Add("连接设置 (Hub 地址 / Token)", null, (_, _) => ShowSettingsDialog());
-        _miStartup = new ToolStripMenuItem("开机自动启动") { Checked = IsAutoStartEnabled() };
-        _miStartup.Click += (_, _) => ToggleAutoStart();
-        menu.Items.Add(_miStartup);
-        menu.Items.Add("全部标为已读", null, async (_, _) => await MarkAllReadAsync());
-        menu.Items.Add("切换全局静音", null, async (_, _) => await ToggleMuteAsync());
-        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_miPin);
+        menu.Items.Add("设置…", null, (_, _) => ShowSettingsDialog());
         menu.Items.Add("关于 TellMe / 检查更新", null, (_, _) => ShowAboutDialog());
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出 TellMe", null, (_, _) => ExitApp());
 
-        menu.Opening += (_, _) => _menuOpen = true;
+        menu.Opening += (_, _) =>
+        {
+            _menuOpen = true;
+            _miPin.Checked = _pinned;
+            _miPin.Text = _pinned ? "取消钉住弹窗" : "钉住弹窗";
+        };
         menu.Closed += (_, _) => _menuOpen = false;
 
         _notifyIcon.ContextMenuStrip = menu;
@@ -1595,33 +1592,287 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
     private void ShowSettingsDialog()
     {
+        var savedUpdate = LoadUpdateSettings();
+        var contentWidth = S(460);
+
+        using var baseFont = new Font("Microsoft YaHei UI", 9.5f);
+        using var sectionFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
         using var dlg = new Form
         {
-            Text = "TellMe 连接设置",
-            Size = new Size(420, 210),
+            Text = "TellMe 设置",
+            AutoScaleMode = AutoScaleMode.None,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             TopMost = true,
+            BackColor = Color.White,
+            Font = baseFont,
         };
-        var lblUrl = new Label { Text = "Hub 地址（如 http://100.64.0.10:3789）：", Location = new Point(16, 16), AutoSize = true };
-        var txtUrl = new TextBox { Text = _config.HubUrl, Location = new Point(16, 38), Width = 370 };
-        var lblTok = new Label { Text = "TELLME_TOKEN（无鉴权可留空）：", Location = new Point(16, 74), AutoSize = true };
-        var txtTok = new TextBox { Text = _config.Token, Location = new Point(16, 96), Width = 370, UseSystemPasswordChar = true };
-        var btnSave = new Button { Text = "保存并重连", DialogResult = DialogResult.OK, Location = new Point(216, 134), Width = 92 };
-        var btnCancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(314, 134), Width = 72 };
-        dlg.Controls.AddRange(new Control[] { lblUrl, txtUrl, lblTok, txtTok, btnSave, btnCancel });
-        dlg.AcceptButton = btnSave;
-        dlg.CancelButton = btnCancel;
+        try { dlg.Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? Application.ExecutablePath); } catch { }
 
-        if (dlg.ShowDialog() == DialogResult.OK)
+        var root = new TableLayoutPanel
         {
+            Location = Point.Empty,
+            ColumnCount = 1,
+            RowCount = 9,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(S(20), S(16), S(20), S(16)),
+            Margin = new Padding(0),
+            BackColor = Color.White,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, contentWidth));
+
+        Label MakeSectionLabel(string text) => new()
+        {
+            Text = text,
+            Font = sectionFont,
+            ForeColor = Color.FromArgb(29, 29, 31),
+            AutoSize = true,
+            Margin = new Padding(0, S(6), 0, S(6)),
+        };
+
+        Label MakeKeyLabel(string text) => new()
+        {
+            Text = text,
+            ForeColor = Color.FromArgb(99, 102, 106),
+            AutoSize = true,
+            Margin = new Padding(0, S(5), S(8), S(5)),
+            Anchor = AnchorStyles.Left,
+        };
+
+        Panel MakeDivider() => new()
+        {
+            Height = 1,
+            Width = contentWidth,
+            BackColor = Color.FromArgb(229, 229, 234),
+            Margin = new Padding(0, S(8), 0, S(6)),
+        };
+
+        // 1) Connection & Update settings
+        var cfgTable = new TableLayoutPanel
+        {
+            ColumnCount = 2,
+            RowCount = 4,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+            BackColor = Color.White,
+        };
+        cfgTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        cfgTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+        var txtUrl = new TextBox
+        {
+            Text = _config.HubUrl,
+            PlaceholderText = "如 http://127.0.0.1:3789",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, S(3), 0, S(3)),
+        };
+        var txtTok = new TextBox
+        {
+            Text = _config.Token,
+            PlaceholderText = "无鉴权可留空",
+            UseSystemPasswordChar = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, S(3), 0, S(3)),
+        };
+        var txtProxy = new TextBox
+        {
+            Text = savedUpdate.ProxyUrl,
+            PlaceholderText = "可选，支持 http:// https:// socks5://127.0.0.1:1080",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, S(3), 0, S(3)),
+        };
+        var txtGithubToken = new TextBox
+        {
+            Text = savedUpdate.GithubToken,
+            PlaceholderText = "可选，ghp_... / github_pat_...（提升 API 限额）",
+            UseSystemPasswordChar = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, S(3), 0, S(3)),
+        };
+
+        cfgTable.Controls.Add(MakeKeyLabel("Hub 地址："), 0, 0);
+        cfgTable.Controls.Add(txtUrl, 1, 0);
+        cfgTable.Controls.Add(MakeKeyLabel("TELLME_TOKEN："), 0, 1);
+        cfgTable.Controls.Add(txtTok, 1, 1);
+        cfgTable.Controls.Add(MakeKeyLabel("更新代理地址："), 0, 2);
+        cfgTable.Controls.Add(txtProxy, 1, 2);
+        cfgTable.Controls.Add(MakeKeyLabel("GitHub Key："), 0, 3);
+        cfgTable.Controls.Add(txtGithubToken, 1, 3);
+
+        // 2) Toggles
+        var toggleFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Margin = new Padding(0, S(2), 0, S(2)),
+            BackColor = Color.White,
+        };
+        var chkFloat = new CheckBox
+        {
+            Text = "显示桌面悬浮条",
+            Checked = _floatForm.Visible,
+            AutoSize = true,
+            Margin = new Padding(0, S(2), S(18), S(2)),
+        };
+        chkFloat.CheckedChanged += (_, _) =>
+        {
+            if (chkFloat.Checked) _floatForm.Show();
+            else _floatForm.Hide();
+        };
+        var chkStartup = new CheckBox
+        {
+            Text = "开机自动启动",
+            Checked = IsAutoStartEnabled(),
+            AutoSize = true,
+            Margin = new Padding(0, S(2), S(18), S(2)),
+        };
+        chkStartup.CheckedChanged += (_, _) => SetAutoStart(chkStartup.Checked);
+        var chkMute = new CheckBox
+        {
+            Text = "全局静音通知",
+            Checked = _muted,
+            AutoSize = true,
+            Margin = new Padding(0, S(2), 0, S(2)),
+        };
+        chkMute.Click += async (_, _) =>
+        {
+            await ToggleMuteAsync();
+            chkMute.Checked = _muted;
+        };
+        toggleFlow.Controls.Add(chkFloat);
+        toggleFlow.Controls.Add(chkStartup);
+        toggleFlow.Controls.Add(chkMute);
+
+        // 3) Quick Actions
+        var actionGrid = new TableLayoutPanel
+        {
+            ColumnCount = 2,
+            RowCount = 3,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0, S(2), 0, S(4)),
+            Padding = new Padding(0),
+            BackColor = Color.White,
+        };
+        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+
+        Button MakeActionBtn(string text, EventHandler onClick)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Height = S(32),
+                FlatStyle = FlatStyle.System,
+                Margin = new Padding(S(3)),
+            };
+            b.Click += onClick;
+            return b;
+        }
+
+        actionGrid.Controls.Add(MakeActionBtn("打开紧凑面板", (_, _) => ShowPopup()), 0, 0);
+        actionGrid.Controls.Add(MakeActionBtn("重置悬浮条位置", (_, _) =>
+        {
+            var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
+            _floatForm.Location = new Point(wa.Right - _floatForm.Width - 20, wa.Bottom - _floatForm.Height - 24);
+            _floatForm.Show();
+            chkFloat.Checked = true;
+        }), 1, 0);
+        actionGrid.Controls.Add(MakeActionBtn("在浏览器打开完整看板", (_, _) => OpenSafeHttpUrl(_config.BuildUrl("/"))), 0, 1);
+        actionGrid.Controls.Add(MakeActionBtn("手机扫码对接 (Web / APK)", (_, _) =>
+            OpenSafeHttpUrl(_config.BuildUrl("/", new Dictionary<string, string> { ["mode"] = "menubar", ["tab"] = "pair" }))), 1, 1);
+        actionGrid.Controls.Add(MakeActionBtn("发送测试通知", (_, _) => ShowTestNotification()), 0, 2);
+        actionGrid.Controls.Add(MakeActionBtn("全部标为已读", async (_, _) => await MarkAllReadAsync()), 1, 2);
+
+        // 4) Bottom bar
+        var btnBar = new TableLayoutPanel
+        {
+            ColumnCount = 3,
+            RowCount = 1,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(contentWidth, 0),
+            Margin = new Padding(0, S(10), 0, 0),
+            BackColor = Color.White,
+        };
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        var lblSaved = new Label
+        {
+            Text = "",
+            ForeColor = Color.FromArgb(22, 163, 74),
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, S(8), 0, 0),
+        };
+        var btnSave = new Button
+        {
+            Text = "保存配置",
+            AutoSize = true,
+            MinimumSize = new Size(S(96), S(34)),
+            Padding = new Padding(S(10), 0, S(10), 0),
+            FlatStyle = FlatStyle.System,
+            Margin = new Padding(0, 0, S(8), 0),
+        };
+        var btnClose = new Button
+        {
+            Text = "关闭",
+            DialogResult = DialogResult.Cancel,
+            AutoSize = true,
+            MinimumSize = new Size(S(78), S(34)),
+            Padding = new Padding(S(10), 0, S(10), 0),
+            FlatStyle = FlatStyle.System,
+            Margin = new Padding(0),
+        };
+        btnSave.Click += (_, _) =>
+        {
+            var hubChanged = !string.Equals(_config.HubUrl, txtUrl.Text.Trim(), StringComparison.Ordinal) ||
+                             !string.Equals(_config.Token, txtTok.Text.Trim(), StringComparison.Ordinal);
             _config.HubUrl = txtUrl.Text;
             _config.Token = txtTok.Text;
             _config.Save();
-            RestartSseWorker();
-        }
+            SaveUpdateSettings(txtProxy.Text, txtGithubToken.Text);
+            if (hubChanged)
+            {
+                RestartSseWorker();
+            }
+            lblSaved.Text = hubChanged ? "配置已保存并重新连接 Hub" : "配置已保存";
+        };
+        dlg.FormClosing += (_, _) => SaveUpdateSettings(txtProxy.Text, txtGithubToken.Text);
+
+        btnBar.Controls.Add(lblSaved, 0, 0);
+        btnBar.Controls.Add(btnSave, 1, 0);
+        btnBar.Controls.Add(btnClose, 2, 0);
+
+        root.Controls.Add(MakeSectionLabel("连接与更新配置"), 0, 0);
+        root.Controls.Add(cfgTable, 0, 1);
+        root.Controls.Add(MakeDivider(), 0, 2);
+        root.Controls.Add(MakeSectionLabel("通用开关"), 0, 3);
+        root.Controls.Add(toggleFlow, 0, 4);
+        root.Controls.Add(MakeDivider(), 0, 5);
+        root.Controls.Add(MakeSectionLabel("工具与操作"), 0, 6);
+        root.Controls.Add(actionGrid, 0, 7);
+        root.Controls.Add(btnBar, 0, 8);
+
+        dlg.Controls.Add(root);
+        dlg.AcceptButton = btnSave;
+        dlg.CancelButton = btnClose;
+        dlg.ShowDialog();
     }
 
     private const string RepoUrl = "https://github.com/Minggle/tellme";
@@ -1634,7 +1885,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         {
             return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
-        return "0.0.11";
+        return "0.0.12";
     }
 
     private static string GetAppBuildTimeString()
@@ -1673,6 +1924,98 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             if (pa[i] != pb[i]) return pa[i].CompareTo(pb[i]);
         }
         return 0;
+    }
+
+    private const string UpdateSettingsRegKey = @"Software\TellMe";
+
+    private static (string ProxyUrl, string GithubToken) LoadUpdateSettings()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(UpdateSettingsRegKey, false);
+            var proxy = (key?.GetValue("UpdateProxyUrl") as string)?.Trim() ?? "";
+            var token = (key?.GetValue("UpdateGitHubToken") as string)?.Trim() ?? "";
+            return (proxy, token);
+        }
+        catch
+        {
+            return ("", "");
+        }
+    }
+
+    private static void SaveUpdateSettings(string proxyUrl, string githubToken)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(UpdateSettingsRegKey);
+            key?.SetValue("UpdateProxyUrl", proxyUrl.Trim(), RegistryValueKind.String);
+            key?.SetValue("UpdateGitHubToken", githubToken.Trim(), RegistryValueKind.String);
+        }
+        catch { }
+    }
+
+    private static HttpClient CreateUpdateHttpClient(
+        TimeSpan timeout,
+        string proxyRaw,
+        string githubToken,
+        string userAgent,
+        bool includeGithubAuth)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        };
+
+        var trimmed = (proxyRaw ?? "").Trim();
+        if (!string.IsNullOrEmpty(trimmed))
+        {
+            var normalized = trimmed;
+            if (normalized.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = "socks5://" + normalized.Substring("socks://".Length);
+            }
+            else if (!normalized.Contains("://", StringComparison.Ordinal))
+            {
+                normalized = "http://" + normalized;
+            }
+
+            if (!Uri.TryCreate(normalized, UriKind.Absolute, out var proxyUri) ||
+                string.IsNullOrWhiteSpace(proxyUri.Host))
+            {
+                handler.Dispose();
+                throw new InvalidOperationException("代理地址格式无效，支持 http://、https://、socks5:// 等格式");
+            }
+
+            var scheme = proxyUri.Scheme.ToLowerInvariant();
+            if (scheme is not ("http" or "https" or "socks4" or "socks4a" or "socks5" or "socks5h"))
+            {
+                handler.Dispose();
+                throw new InvalidOperationException($"不支持的代理协议：{scheme}（仅支持 http / https / socks）");
+            }
+
+            var webProxy = new System.Net.WebProxy(proxyUri);
+            if (!string.IsNullOrEmpty(proxyUri.UserInfo))
+            {
+                var sep = proxyUri.UserInfo.IndexOf(':');
+                var user = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo[..sep]) : Uri.UnescapeDataString(proxyUri.UserInfo);
+                var pass = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo[(sep + 1)..]) : "";
+                webProxy.Credentials = new System.Net.NetworkCredential(user, pass);
+            }
+            handler.Proxy = webProxy;
+            handler.UseProxy = true;
+        }
+
+        var client = new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = timeout,
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent);
+        if (includeGithubAuth && !string.IsNullOrWhiteSpace(githubToken))
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", githubToken.Trim());
+        }
+        return client;
     }
 
     private void ShowAboutDialog()
@@ -1806,7 +2149,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
         var lblStatus = new Label
         {
-            Text = "点击「检查更新」获取 GitHub 最新版本信息。",
+            Text = "点击「检查更新」获取 GitHub 最新版本信息（可在「设置」中配置代理与 GitHub Key）。",
             ForeColor = Color.FromArgb(71, 85, 105),
             AutoSize = true,
             MaximumSize = new Size(statusInnerWidth, 0),
@@ -1878,17 +2221,35 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
         btnCheck.Click += async (_, _) =>
         {
+            var cfg = LoadUpdateSettings();
+            var proxyVal = cfg.ProxyUrl;
+            var tokenVal = cfg.GithubToken;
+
             btnCheck.Enabled = false;
             btnInstall.Enabled = false;
             lblStatus.ForeColor = Color.FromArgb(71, 85, 105);
-            lblStatus.Text = "正在连接 GitHub 检查最新版本…";
+            lblStatus.Text = string.IsNullOrEmpty(proxyVal)
+                ? "正在连接 GitHub 检查最新版本…"
+                : "正在通过代理连接 GitHub 检查最新版本…";
             try
             {
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-                client.DefaultRequestHeaders.UserAgent.ParseAdd($"TellMe-Windows/{currentVersion}");
+                using var client = CreateUpdateHttpClient(
+                    TimeSpan.FromSeconds(15),
+                    proxyVal,
+                    tokenVal,
+                    $"TellMe-Windows/{currentVersion}",
+                    includeGithubAuth: true);
                 client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
                 var resp = await client.GetAsync(LatestReleaseApiUrl);
-                resp.EnsureSuccessStatusCode();
+                if (!resp.IsSuccessStatusCode)
+                {
+                    var code = (int)resp.StatusCode;
+                    if (code == 403 || code == 429)
+                        throw new HttpRequestException($"GitHub API 限流 (HTTP {code})，可在「设置」中填写 GitHub Key");
+                    if (code == 401)
+                        throw new HttpRequestException("GitHub Key 无效或已过期 (HTTP 401)");
+                    resp.EnsureSuccessStatusCode();
+                }
                 var json = await resp.Content.ReadAsStringAsync();
                 var root = JsonNode.Parse(json)?.AsObject();
                 latestTag = root?["tag_name"]?.GetValue<string>()?.Trim() ?? "";
@@ -1954,6 +2315,10 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
         btnInstall.Click += async (_, _) =>
         {
+            var cfg = LoadUpdateSettings();
+            var proxyVal = cfg.ProxyUrl;
+            var tokenVal = cfg.GithubToken;
+
             if (string.IsNullOrWhiteSpace(setupDownloadUrl))
             {
                 OpenSafeHttpUrl(releasePageUrl ?? RepoUrl);
@@ -1964,13 +2329,19 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             progressBar.Visible = true;
             progressBar.Value = 0;
             lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
-            lblStatus.Text = "正在下载最新安装包…";
+            lblStatus.Text = string.IsNullOrEmpty(proxyVal)
+                ? "正在下载最新安装包…"
+                : "正在通过代理下载最新安装包…";
             try
             {
                 var safeTag = string.IsNullOrWhiteSpace(latestTag) ? "latest" : latestTag.Replace("/", "_").Replace("\\", "_");
                 var targetFile = Path.Combine(Path.GetTempPath(), $"TellMe-Setup-{safeTag}.exe");
-                using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-                client.DefaultRequestHeaders.UserAgent.ParseAdd($"TellMe-Windows/{currentVersion}");
+                using var client = CreateUpdateHttpClient(
+                    TimeSpan.FromMinutes(5),
+                    proxyVal,
+                    tokenVal,
+                    $"TellMe-Windows/{currentVersion}",
+                    includeGithubAuth: false);
                 using var resp = await client.GetAsync(setupDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
                 resp.EnsureSuccessStatusCode();
                 var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
@@ -2038,21 +2409,19 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         catch { return false; }
     }
 
-    private void ToggleAutoStart()
+    private static void SetAutoStart(bool enabled)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunRegKey, true) ?? Registry.CurrentUser.CreateSubKey(RunRegKey);
-            if (IsAutoStartEnabled())
+            if (!enabled)
             {
                 key?.DeleteValue(RunValueName, false);
-                _miStartup.Checked = false;
             }
             else
             {
                 var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
                 key?.SetValue(RunValueName, $"\"{exePath}\"");
-                _miStartup.Checked = true;
             }
         }
         catch { }

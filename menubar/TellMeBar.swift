@@ -726,66 +726,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         pinItem.target = self
         menu.addItem(pinItem)
 
-        let refreshItem = NSMenuItem(
-            title: "刷新看板与连接",
-            action: #selector(menuRefresh),
-            keyEquivalent: "r"
+        let settingsItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(menuOpenSettings),
+            keyEquivalent: ","
         )
-        refreshItem.target = self
-        menu.addItem(refreshItem)
-
-        let openWebItem = NSMenuItem(
-            title: "在浏览器打开完整看板",
-            action: #selector(menuOpenInBrowser),
-            keyEquivalent: "o"
-        )
-        openWebItem.target = self
-        menu.addItem(openWebItem)
-
-        let pairItem = NSMenuItem(
-            title: "手机扫码对接",
-            action: #selector(menuOpenPairTab),
-            keyEquivalent: ""
-        )
-        pairItem.target = self
-        menu.addItem(pairItem)
-
-        let testNotifyItem = NSMenuItem(
-            title: "发送测试通知",
-            action: #selector(menuSendTestNotification),
-            keyEquivalent: ""
-        )
-        testNotifyItem.target = self
-        menu.addItem(testNotifyItem)
-
-        if bundledInstallerScriptPath() != nil {
-            let installAdaptersItem = NSMenuItem(
-                title: "安装/修复 AI 工具适配器",
-                action: #selector(menuInstallAdapters),
-                keyEquivalent: ""
-            )
-            installAdaptersItem.target = self
-            menu.addItem(installAdaptersItem)
-
-            let launchAtLoginItem = NSMenuItem(
-                title: "开机自动启动",
-                action: #selector(menuToggleLaunchAtLogin),
-                keyEquivalent: ""
-            )
-            launchAtLoginItem.target = self
-            launchAtLoginItem.state = isLaunchAtLoginEnabled() ? .on : .off
-            menu.addItem(launchAtLoginItem)
-        }
-
-        let muteItem = NSMenuItem(
-            title: isMuted ? "取消静音通知" : "全局静音通知",
-            action: #selector(menuToggleMute),
-            keyEquivalent: "m"
-        )
-        muteItem.target = self
-        menu.addItem(muteItem)
-
-        menu.addItem(.separator())
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
         let aboutItem = NSMenuItem(
             title: "关于 TellMe / 检查更新",
@@ -795,13 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         aboutItem.target = self
         menu.addItem(aboutItem)
 
-        let uninstallItem = NSMenuItem(
-            title: "卸载 TellMe…",
-            action: #selector(menuUninstallTellMe),
-            keyEquivalent: ""
-        )
-        uninstallItem.target = self
-        menu.addItem(uninstallItem)
+        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
             title: "退出 TellMe",
@@ -817,6 +758,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     private var aboutController: AboutWindowController?
+    private var settingsController: SettingsWindowController?
+
+    @objc private func menuOpenSettings() {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(
+                hasBundledInstaller: { [weak self] in self?.bundledInstallerScriptPath() != nil },
+                isLaunchAtLogin: { [weak self] in self?.isLaunchAtLoginEnabled() ?? false },
+                onToggleLaunchAtLogin: { [weak self] in self?.menuToggleLaunchAtLogin() },
+                isMuted: { [weak self] in self?.isMuted ?? false },
+                onToggleMute: { [weak self] in self?.menuToggleMute() },
+                onRefresh: { [weak self] in self?.menuRefresh() },
+                onOpenBrowser: { [weak self] in self?.menuOpenInBrowser() },
+                onOpenPair: { [weak self] in self?.menuOpenPairTab() },
+                onTestNotify: { [weak self] in self?.menuSendTestNotification() },
+                onInstallAdapters: { [weak self] in self?.menuInstallAdapters() },
+                onUninstall: { [weak self] in self?.menuUninstallTellMe() }
+            )
+        }
+        settingsController?.show()
+    }
 
     @objc private func menuOpenAbout() {
         if aboutController == nil {
@@ -1522,6 +1483,275 @@ private final class ToastCloseButton: NSView {
     }
 }
 
+private enum UpdateConfigStore {
+    static let proxyDefaultsKey = "tellme.update.proxyUrl"
+    static let githubTokenDefaultsKey = "tellme.update.githubToken"
+
+    static func loadProxyUrl() -> String {
+        (UserDefaults.standard.string(forKey: proxyDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func loadGithubToken() -> String {
+        (UserDefaults.standard.string(forKey: githubTokenDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func save(proxyUrl: String, githubToken: String) {
+        UserDefaults.standard.set(proxyUrl.trimmingCharacters(in: .whitespacesAndNewlines), forKey: proxyDefaultsKey)
+        UserDefaults.standard.set(githubToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: githubTokenDefaultsKey)
+    }
+}
+
+@MainActor
+private final class SettingsWindowController: NSObject {
+    private let hasBundledInstaller: () -> Bool
+    private let isLaunchAtLogin: () -> Bool
+    private let onToggleLaunchAtLogin: () -> Void
+    private let isMuted: () -> Bool
+    private let onToggleMute: () -> Void
+    private let onRefresh: () -> Void
+    private let onOpenBrowser: () -> Void
+    private let onOpenPair: () -> Void
+    private let onTestNotify: () -> Void
+    private let onInstallAdapters: () -> Void
+    private let onUninstall: () -> Void
+
+    private var window: NSWindow?
+    private var proxyField: NSTextField?
+    private var githubTokenField: NSSecureTextField?
+    private var launchAtLoginCheck: NSButton?
+    private var muteCheck: NSButton?
+    private var savedHintLabel: NSTextField?
+
+    init(
+        hasBundledInstaller: @escaping () -> Bool,
+        isLaunchAtLogin: @escaping () -> Bool,
+        onToggleLaunchAtLogin: @escaping () -> Void,
+        isMuted: @escaping () -> Bool,
+        onToggleMute: @escaping () -> Void,
+        onRefresh: @escaping () -> Void,
+        onOpenBrowser: @escaping () -> Void,
+        onOpenPair: @escaping () -> Void,
+        onTestNotify: @escaping () -> Void,
+        onInstallAdapters: @escaping () -> Void,
+        onUninstall: @escaping () -> Void
+    ) {
+        self.hasBundledInstaller = hasBundledInstaller
+        self.isLaunchAtLogin = isLaunchAtLogin
+        self.onToggleLaunchAtLogin = onToggleLaunchAtLogin
+        self.isMuted = isMuted
+        self.onToggleMute = onToggleMute
+        self.onRefresh = onRefresh
+        self.onOpenBrowser = onOpenBrowser
+        self.onOpenPair = onOpenPair
+        self.onTestNotify = onTestNotify
+        self.onInstallAdapters = onInstallAdapters
+        self.onUninstall = onUninstall
+        super.init()
+    }
+
+    func show() {
+        if let existing = window {
+            syncFields()
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let bundled = hasBundledInstaller()
+        let winHeight: CGFloat = bundled ? 414 : 380
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 472, height: winHeight),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "TellMe 设置"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.level = .floating
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 472, height: winHeight))
+        win.contentView = content
+
+        var y = winHeight - 36
+
+        let netHeader = NSTextField(labelWithString: "更新与网络配置")
+        netHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        netHeader.frame = NSRect(x: 24, y: y, width: 424, height: 20)
+        content.addSubview(netHeader)
+        y -= 32
+
+        let proxyLabel = NSTextField(labelWithString: "代理地址：")
+        proxyLabel.font = NSFont.systemFont(ofSize: 12)
+        proxyLabel.frame = NSRect(x: 24, y: y + 2, width: 88, height: 20)
+        content.addSubview(proxyLabel)
+
+        let proxyInput = NSTextField(string: UpdateConfigStore.loadProxyUrl())
+        proxyInput.placeholderString = "可选，支持 http:// https:// socks5://127.0.0.1:1080"
+        proxyInput.font = NSFont.systemFont(ofSize: 12)
+        proxyInput.frame = NSRect(x: 114, y: y, width: 334, height: 24)
+        content.addSubview(proxyInput)
+        proxyField = proxyInput
+        y -= 34
+
+        let tokenLabel = NSTextField(labelWithString: "GitHub Key：")
+        tokenLabel.font = NSFont.systemFont(ofSize: 12)
+        tokenLabel.frame = NSRect(x: 24, y: y + 2, width: 88, height: 20)
+        content.addSubview(tokenLabel)
+
+        let tokenInput = NSSecureTextField(string: UpdateConfigStore.loadGithubToken())
+        tokenInput.placeholderString = "可选，ghp_... / github_pat_...（提升 API 限额）"
+        tokenInput.font = NSFont.systemFont(ofSize: 12)
+        tokenInput.frame = NSRect(x: 114, y: y, width: 334, height: 24)
+        content.addSubview(tokenInput)
+        githubTokenField = tokenInput
+        y -= 24
+
+        let proxyHint = NSTextField(labelWithString: "用于「关于 TellMe / 检查更新」与下载安装包；留空则使用系统默认网络。")
+        proxyHint.font = NSFont.systemFont(ofSize: 11)
+        proxyHint.textColor = .secondaryLabelColor
+        proxyHint.frame = NSRect(x: 24, y: y, width: 424, height: 16)
+        content.addSubview(proxyHint)
+        y -= 16
+
+        let sep1 = NSBox(frame: NSRect(x: 24, y: y, width: 424, height: 1))
+        sep1.boxType = .separator
+        content.addSubview(sep1)
+        y -= 28
+
+        let prefHeader = NSTextField(labelWithString: "通用开关")
+        prefHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        prefHeader.frame = NSRect(x: 24, y: y, width: 424, height: 20)
+        content.addSubview(prefHeader)
+        y -= 28
+
+        if bundled {
+            let startupBtn = NSButton(checkboxWithTitle: "开机自动启动", target: self, action: #selector(handleToggleStartup))
+            startupBtn.font = NSFont.systemFont(ofSize: 12.5)
+            startupBtn.frame = NSRect(x: 24, y: y, width: 200, height: 20)
+            content.addSubview(startupBtn)
+            launchAtLoginCheck = startupBtn
+
+            let muteBtn = NSButton(checkboxWithTitle: "全局静音通知", target: self, action: #selector(handleToggleMute))
+            muteBtn.font = NSFont.systemFont(ofSize: 12.5)
+            muteBtn.frame = NSRect(x: 236, y: y, width: 200, height: 20)
+            content.addSubview(muteBtn)
+            muteCheck = muteBtn
+        } else {
+            let muteBtn = NSButton(checkboxWithTitle: "全局静音通知", target: self, action: #selector(handleToggleMute))
+            muteBtn.font = NSFont.systemFont(ofSize: 12.5)
+            muteBtn.frame = NSRect(x: 24, y: y, width: 200, height: 20)
+            content.addSubview(muteBtn)
+            muteCheck = muteBtn
+        }
+        y -= 16
+
+        let sep2 = NSBox(frame: NSRect(x: 24, y: y, width: 424, height: 1))
+        sep2.boxType = .separator
+        content.addSubview(sep2)
+        y -= 28
+
+        let actionsHeader = NSTextField(labelWithString: "工具与操作")
+        actionsHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        actionsHeader.frame = NSRect(x: 24, y: y, width: 424, height: 20)
+        content.addSubview(actionsHeader)
+        y -= 36
+
+        func makeActionBtn(_ title: String, _ x: CGFloat, _ rowY: CGFloat, _ w: CGFloat, _ action: Selector) -> NSButton {
+            let btn = NSButton(title: title, target: self, action: action)
+            btn.bezelStyle = .rounded
+            btn.font = NSFont.systemFont(ofSize: 12)
+            btn.frame = NSRect(x: x, y: rowY, width: w, height: 28)
+            content.addSubview(btn)
+            return btn
+        }
+
+        _ = makeActionBtn("刷新看板与连接", 24, y, 206, #selector(handleRefresh))
+        _ = makeActionBtn("在浏览器打开完整看板", 242, y, 206, #selector(handleOpenBrowser))
+        y -= 36
+
+        _ = makeActionBtn("手机扫码对接", 24, y, 206, #selector(handleOpenPair))
+        _ = makeActionBtn("发送测试通知", 242, y, 206, #selector(handleTestNotify))
+        y -= 36
+
+        if bundled {
+            _ = makeActionBtn("安装/修复 AI 工具适配器", 24, y, 206, #selector(handleInstallAdapters))
+            let uninstallBtn = makeActionBtn("卸载 TellMe…", 242, y, 206, #selector(handleUninstall))
+            uninstallBtn.contentTintColor = .systemRed
+            y -= 34
+        } else {
+            let uninstallBtn = makeActionBtn("卸载 TellMe…", 24, y, 206, #selector(handleUninstall))
+            uninstallBtn.contentTintColor = .systemRed
+            y -= 34
+        }
+
+        let hint = NSTextField(labelWithString: "")
+        hint.font = NSFont.systemFont(ofSize: 11.5)
+        hint.textColor = .systemGreen
+        hint.frame = NSRect(x: 24, y: 22, width: 240, height: 20)
+        content.addSubview(hint)
+        savedHintLabel = hint
+
+        let btnSave = NSButton(title: "保存配置", target: self, action: #selector(handleSave))
+        btnSave.bezelStyle = .rounded
+        btnSave.keyEquivalent = "\r"
+        btnSave.frame = NSRect(x: 274, y: 18, width: 92, height: 30)
+        content.addSubview(btnSave)
+
+        let btnClose = NSButton(title: "关闭", target: self, action: #selector(handleClose))
+        btnClose.bezelStyle = .rounded
+        btnClose.frame = NSRect(x: 372, y: 18, width: 76, height: 30)
+        content.addSubview(btnClose)
+
+        window = win
+        syncFields()
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    private func syncFields() {
+        proxyField?.stringValue = UpdateConfigStore.loadProxyUrl()
+        githubTokenField?.stringValue = UpdateConfigStore.loadGithubToken()
+        launchAtLoginCheck?.state = isLaunchAtLogin() ? .on : .off
+        muteCheck?.state = isMuted() ? .on : .off
+        savedHintLabel?.stringValue = ""
+    }
+
+    @objc private func handleSave() {
+        UpdateConfigStore.save(
+            proxyUrl: proxyField?.stringValue ?? "",
+            githubToken: githubTokenField?.stringValue ?? ""
+        )
+        savedHintLabel?.stringValue = "配置已保存"
+    }
+
+    @objc private func handleClose() {
+        UpdateConfigStore.save(
+            proxyUrl: proxyField?.stringValue ?? "",
+            githubToken: githubTokenField?.stringValue ?? ""
+        )
+        window?.close()
+    }
+
+    @objc private func handleToggleStartup() {
+        onToggleLaunchAtLogin()
+        launchAtLoginCheck?.state = isLaunchAtLogin() ? .on : .off
+    }
+
+    @objc private func handleToggleMute() {
+        onToggleMute()
+    }
+
+    @objc private func handleRefresh() { onRefresh() }
+    @objc private func handleOpenBrowser() { onOpenBrowser() }
+    @objc private func handleOpenPair() { onOpenPair() }
+    @objc private func handleTestNotify() { onTestNotify() }
+    @objc private func handleInstallAdapters() { onInstallAdapters() }
+    @objc private func handleUninstall() { onUninstall() }
+}
+
 @MainActor
 private final class AboutWindowController: NSObject {
     private let repoUrlString = "https://github.com/Minggle/tellme"
@@ -1541,7 +1771,7 @@ private final class AboutWindowController: NSObject {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.0.11"
+        return "0.0.12"
     }
 
     private var buildTimeString: String {
@@ -1556,6 +1786,61 @@ private final class AboutWindowController: NSObject {
             return fmt.string(from: mod)
         }
         return "2026-12-08"
+    }
+
+    private func makeUpdateSession(proxyRaw: String, timeout: TimeInterval) throws -> (session: URLSession, shouldInvalidate: Bool) {
+        let trimmed = proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return (URLSession.shared, false)
+        }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let comps = URLComponents(string: normalized),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            throw NSError(
+                domain: "TellMeUpdate",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "代理地址格式无效，请在「设置」中检查（支持 http://、https://、socks5://）"]
+            )
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = max(timeout, 180)
+        var proxyDict: [AnyHashable: Any] = [:]
+
+        switch scheme {
+        case "http", "https":
+            let port = comps.port ?? (scheme == "https" ? 443 : 80)
+            proxyDict["HTTPEnable"] = 1
+            proxyDict["HTTPProxy"] = host
+            proxyDict["HTTPPort"] = port
+            proxyDict["HTTPSEnable"] = 1
+            proxyDict["HTTPSProxy"] = host
+            proxyDict["HTTPSPort"] = port
+            if let user = comps.user, !user.isEmpty {
+                proxyDict["HTTPProxyUsername"] = user
+                proxyDict["HTTPProxyPassword"] = comps.password ?? ""
+            }
+        case "socks", "socks4", "socks4a", "socks5", "socks5h":
+            let port = comps.port ?? 1080
+            proxyDict["SOCKSEnable"] = 1
+            proxyDict["SOCKSProxy"] = host
+            proxyDict["SOCKSPort"] = port
+            if let user = comps.user, !user.isEmpty {
+                proxyDict["SOCKSUser"] = user
+                proxyDict["SOCKSPass"] = comps.password ?? ""
+            }
+        default:
+            throw NSError(
+                domain: "TellMeUpdate",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "不支持的代理协议：\(scheme)（仅支持 http / https / socks）"]
+            )
+        }
+
+        config.connectionProxyDictionary = proxyDict
+        return (URLSession(configuration: config), true)
     }
 
     func show() {
@@ -1613,7 +1898,7 @@ private final class AboutWindowController: NSObject {
         repoBtn.frame = NSRect(x: 112, y: 135, width: 304, height: 22)
         content.addSubview(repoBtn)
 
-        let status = NSTextField(wrappingLabelWithString: "点击「检查更新」获取 GitHub 最新版本信息。")
+        let status = NSTextField(wrappingLabelWithString: "点击「检查更新」获取 GitHub 最新版本信息（可在「设置」中配置代理与 GitHub Key）。")
         status.font = NSFont.systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
         status.frame = NSRect(x: 24, y: 80, width: 392, height: 42)
@@ -1682,20 +1967,51 @@ private final class AboutWindowController: NSObject {
 
     @objc private func checkForUpdates() {
         guard let url = URL(string: latestReleaseApi) else { return }
+        let proxyUrl = UpdateConfigStore.loadProxyUrl()
+        let githubToken = UpdateConfigStore.loadGithubToken()
         checkButton?.isEnabled = false
         installButton?.isEnabled = false
         statusLabel?.textColor = .secondaryLabelColor
-        statusLabel?.stringValue = "正在连接 GitHub 检查最新版本…"
+        statusLabel?.stringValue = proxyUrl.isEmpty
+            ? "正在连接 GitHub 检查最新版本…"
+            : "正在通过代理连接 GitHub 检查最新版本…"
 
         let curVer = currentVersion
         Task {
             do {
-                var req = URLRequest(url: url, timeoutInterval: 12)
+                let (session, shouldInvalidate) = try self.makeUpdateSession(proxyRaw: proxyUrl, timeout: 15)
+                defer { if shouldInvalidate { session.finishTasksAndInvalidate() } }
+
+                var req = URLRequest(url: url, timeoutInterval: 15)
                 req.setValue("TellMe-macOS/\(curVer)", forHTTPHeaderField: "User-Agent")
                 req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                let (data, response) = try await URLSession.shared.data(for: req)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                if !githubToken.isEmpty {
+                    req.setValue("Bearer \(githubToken)", forHTTPHeaderField: "Authorization")
+                }
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    if http.statusCode == 403 || http.statusCode == 429 {
+                        throw NSError(
+                            domain: "TellMeUpdate",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "GitHub API 限流 (HTTP \(http.statusCode))，可在「设置」中填写 GitHub Key"]
+                        )
+                    }
+                    if http.statusCode == 401 {
+                        throw NSError(
+                            domain: "TellMeUpdate",
+                            code: 401,
+                            userInfo: [NSLocalizedDescriptionKey: "GitHub Key 无效或已过期 (HTTP 401)"]
+                        )
+                    }
+                    throw NSError(
+                        domain: "TellMeUpdate",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "GitHub API 返回 HTTP \(http.statusCode)"]
+                    )
                 }
                 guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     throw URLError(.cannotParseResponse)
@@ -1751,6 +2067,7 @@ private final class AboutWindowController: NSObject {
     }
 
     @objc private func installUpdate() {
+        let proxyUrl = UpdateConfigStore.loadProxyUrl()
         guard !dmgDownloadUrl.isEmpty, let url = URL(string: dmgDownloadUrl) else {
             if let fallback = URL(string: releaseHtmlUrl) {
                 NSWorkspace.shared.open(fallback)
@@ -1763,15 +2080,20 @@ private final class AboutWindowController: NSObject {
         progressBar?.isHidden = false
         progressBar?.startAnimation(nil)
         statusLabel?.textColor = .systemBlue
-        statusLabel?.stringValue = "正在下载 TellMe-macOS.dmg…"
+        statusLabel?.stringValue = proxyUrl.isEmpty
+            ? "正在下载 TellMe-macOS.dmg…"
+            : "正在通过代理下载 TellMe-macOS.dmg…"
 
         let curVer = currentVersion
         let safeTag = latestTag.isEmpty ? "latest" : latestTag.replacingOccurrences(of: "/", with: "_")
         Task {
             do {
+                let (session, shouldInvalidate) = try self.makeUpdateSession(proxyRaw: proxyUrl, timeout: 180)
+                defer { if shouldInvalidate { session.finishTasksAndInvalidate() } }
+
                 var req = URLRequest(url: url, timeoutInterval: 180)
                 req.setValue("TellMe-macOS/\(curVer)", forHTTPHeaderField: "User-Agent")
-                let (tmpUrl, response) = try await URLSession.shared.download(for: req)
+                let (tmpUrl, response) = try await session.download(for: req)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
                 }

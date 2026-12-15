@@ -28,6 +28,14 @@ class TellMePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_BOOT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOT, value).apply()
 
+    var updateProxyUrl: String
+        get() = prefs.getString(KEY_UPDATE_PROXY_URL, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_UPDATE_PROXY_URL, value.trim()).apply()
+
+    var updateGithubToken: String
+        get() = prefs.getString(KEY_UPDATE_GITHUB_TOKEN, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_UPDATE_GITHUB_TOKEN, value.trim()).apply()
+
     fun isConfigured(): Boolean = hubUrl.startsWith("http://") || hubUrl.startsWith("https://")
 
     fun isRelayMode(): Boolean = isRelayUrl(hubUrl)
@@ -64,6 +72,8 @@ class TellMePrefs(context: Context) {
         private const val KEY_BG_ENABLED = "bg_enabled"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_AUTO_BOOT = "auto_boot"
+        private const val KEY_UPDATE_PROXY_URL = "update_proxy_url"
+        private const val KEY_UPDATE_GITHUB_TOKEN = "update_github_token"
 
         private val RELAY_PATH_REGEX = Regex("^(https?://[^/]+)/c/([A-Za-z0-9_-]{16,128})(?:/.*)?$")
 
