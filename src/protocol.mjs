@@ -486,7 +486,26 @@ export function normalizeEvent(raw, defaults = {}) {
     ) {
       status = 'waiting_input';
     } else if (evLower === 'stop' || evLower === 'turnend' || evLower === 'turn_end') {
-      status = 'completed';
+      const termReason = String(
+        raw.terminationReason ?? raw.termination_reason ?? meta.terminationReason ?? '',
+      )
+        .trim()
+        .toUpperCase()
+        .replace(/^EXECUTOR_TERMINATION_REASON_/, '');
+      const errText = String(raw.error ?? raw.errorMessage ?? raw.error_message ?? meta.error ?? '').trim();
+      if (
+        termReason === 'ERROR' ||
+        termReason === 'MAX_TOKEN_BUDGET_EXCEEDED' ||
+        termReason === 'MAX_INVOCATIONS' ||
+        termReason === 'MAX_FORCED_INVOCATIONS' ||
+        Boolean(errText)
+      ) {
+        status = 'error';
+      } else if (termReason === 'USER_CANCELED') {
+        status = 'idle';
+      } else {
+        status = rawStatus || 'completed';
+      }
     } else if (evLower === 'error') {
       status = 'error';
     }

@@ -625,6 +625,47 @@ export function hasPendingBackgroundTask(transcriptPath) {
   }
 }
 
+export function normalizeAntigravityTerminationReason(raw) {
+  const text = String(raw || '').trim().toUpperCase();
+  if (!text) return '';
+  return text.replace(/^EXECUTOR_TERMINATION_REASON_/, '');
+}
+
+const QUOTA_ERROR_RE =
+  /RESOURCE_EXHAUSTED|baseline quota|individual quota|quota\b[^\n]{0,40}\b(?:reached|exceeded|limit|exhausted)|ai credit overages|\bcode\s*429\b/i;
+
+export function formatAntigravityErrorSummary(errorText = '', terminationReason = '') {
+  const err = String(errorText || '').replace(/\s+/g, ' ').trim();
+  const reason = normalizeAntigravityTerminationReason(terminationReason);
+
+  if (QUOTA_ERROR_RE.test(err)) {
+    const resetMatch =
+      err.match(/Resets?\s+in\s+([^.,;\n]+)/i) ||
+      err.match(/refresh(?:es)?\s+on\s+([^.,;\n]+)/i);
+    if (resetMatch && resetMatch[1]) {
+      return `已达模型额度上限（${cleanTitleText(resetMatch[1], 32)}后刷新）`;
+    }
+    return '已达模型额度上限，请刷新或切换模型';
+  }
+  if (reason === 'MAX_TOKEN_BUDGET_EXCEEDED') {
+    return '已达 Token 预算上限';
+  }
+  if (reason === 'MAX_INVOCATIONS' || reason === 'MAX_FORCED_INVOCATIONS') {
+    return '已达最大调用次数上限';
+  }
+  if (err) {
+    return `执行异常：${cleanTitleText(err, 72)}`;
+  }
+  return '执行异常，请检查 Antigravity';
+}
+
+const ERROR_TERMINATION_REASONS = new Set([
+  'ERROR',
+  'MAX_TOKEN_BUDGET_EXCEEDED',
+  'MAX_INVOCATIONS',
+  'MAX_FORCED_INVOCATIONS',
+]);
+
 export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionName = '') {
   const data = stdinData && typeof stdinData === 'object' && !Array.isArray(stdinData) ? stdinData : {};
   const transcriptPath = String(
@@ -638,7 +679,8 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
   const sessionId = String(
     data.conversationId || data.conversation_id || data.sessionId || data.session_id || '',
   ).trim();
-  const event = resolveAntigravityEvent(argv, data);
+  let event = resolveAntigravityEvent(argv, data);
+  let status = data.status;
   const tool = detectAntigravityTool(data);
   const sessionName =
     cleanTitleText(resolvedSessionName) ||
@@ -647,8 +689,13 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
     readFirstUserInput(transcriptPath);
   const title = formatProjectSessionTitle(cwd, sessionName);
 
+  const terminationReason = normalizeAntigravityTerminationReason(
+    data.terminationReason ?? data.termination_reason ?? '',
+  );
+  const hookError = String(data.error ?? data.errorMessage ?? data.error_message ?? '').trim();
+
   const rawSummary = cleanTitleText(data.summary ?? data.message ?? '', 80);
-  const summary = rawSummary || readLastTurnSummary(transcriptPath);
+  let summary = rawSummary || readLastTurnSummary(transcriptPath);
   const transcriptModel = readLastModelInfo(transcriptPath);
   const model = String(data.model ?? data.modelName ?? data.model_name ?? data.meta?.model ?? transcriptModel.model ?? '').trim();
   const reasoningEffort = String(
@@ -664,11 +711,24 @@ export function mapAntigravityHook(stdinData = {}, argv = [], resolvedSessionNam
   const meta = data.meta && typeof data.meta === 'object' ? { ...data.meta } : {};
   if (model) meta.model = model;
   if (reasoningEffort) meta.reasoningEffort = reasoningEffort;
+  if (terminationReason) meta.terminationReason = terminationReason;
+  if (hookError) meta.error = cleanTitleText(hookError, 200);
+
+  if (String(event || '').toLowerCase() === 'stop') {
+    if (ERROR_TERMINATION_REASONS.has(terminationReason) || hookError) {
+      event = 'Error';
+      status = 'error';
+      summary = formatAntigravityErrorSummary(hookError, terminationReason);
+    } else if (terminationReason === 'USER_CANCELED') {
+      event = 'session_canceled';
+      status = 'idle';
+    }
+  }
 
   return {
     tool,
     event,
-    status: data.status,
+    status,
     sessionId,
     transcriptPath,
     cwd,
@@ -698,7 +758,8 @@ async function runCli() {
       : initial;
     if (
       String(payload.event || '').toLowerCase() === 'stop' &&
-      hasPendingBackgroundTask(payload.transcriptPath)
+      (parsed.fullyIdle === false ||
+        (parsed.fullyIdle !== true && hasPendingBackgroundTask(payload.transcriptPath)))
     ) {
       payload.event = 'PreInvocation';
       payload.status = 'running';

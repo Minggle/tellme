@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, it } from 'node:test';
 import { encodeQrMatrix, generateQrSvg } from '../public/qrcode.js';
+import { loadConfig } from '../src/config.mjs';
 import { sendNativeNotification } from '../src/platform.mjs';
 import { createTellMeServer } from '../src/server.mjs';
 
@@ -1480,5 +1482,175 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     hub.reconcileStaleRunningSessions();
     assert.equal(hub.store.getSession(res.session.id).status, 'idle');
     assert.equal(hub.store.getSession(res.session.id).lastEventType, 'stale_reconcile');
+  });
+
+  it('detects Antigravity quota/model error when Stop hook does not fire (via conversation_summaries.db gap or SYSTEM_MESSAGE 429) and ignores low-quota warnings', async () => {
+    const dataDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const agyRoot = path.join(dataDir, 'antigravity');
+    const summariesDbPath = path.join(agyRoot, 'conversation_summaries.db');
+    fs.mkdirSync(agyRoot, { recursive: true });
+    const sdb = new DatabaseSync(summariesDbPath);
+    sdb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        killed INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const notifications = [];
+    const hub = createTellMeServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostAlias: 'Minggle-Work',
+      dataDir,
+      antigravitySummariesDbPath: summariesDbPath,
+      startWatchers: false,
+      startUpstreamPull: false,
+      nativeNotifications: true,
+      forceNativeNotifyInTest: true,
+      execFileAsync: async (cmd, args) => {
+        notifications.push({ cmd, args });
+        return { stdout: '', stderr: '' };
+      },
+    });
+    await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const now = Date.now();
+    const tenSecAgo = new Date(now - 10_000);
+    const twentySecAgo = new Date(now - 20_000);
+
+    // Case 1: Model quota banner creates an unlogged error step -> DB status IDLE & step_count > last.step_index + 1
+    const gapConvId = 'conv-quota-gap';
+    const gapTranscript = path.join(agyRoot, 'brain', gapConvId, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(gapTranscript), { recursive: true });
+    fs.writeFileSync(
+      gapTranscript,
+      JSON.stringify({
+        step_index: 38,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: tenSecAgo.toISOString(),
+        content: 'Created file.',
+      }) + '\n',
+      'utf8',
+    );
+    fs.utimesSync(gapTranscript, tenSecAgo, tenSecAgo);
+    sdb
+      .prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)')
+      .run(gapConvId, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 40, tenSecAgo.toISOString());
+
+    const gapRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      sessionId: gapConvId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【SecDevOps】Quota Gap Session',
+      transcriptPath: gapTranscript,
+      timestamp: now - 10_000,
+    });
+
+    // Case 2: SYSTEM_MESSAGE explicitly reports RESOURCE_EXHAUSTED (code 429) and session stays quiet >= 15s
+    const msgConvId = 'conv-quota-429';
+    const msgTranscript = path.join(agyRoot, 'brain', msgConvId, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(msgTranscript), { recursive: true });
+    fs.writeFileSync(
+      msgTranscript,
+      JSON.stringify({
+        step_index: 40,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: twentySecAgo.toISOString(),
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=system content=The subagent encountered an error: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h23m34s.\n</SYSTEM_MESSAGE>',
+      }) + '\n',
+      'utf8',
+    );
+    fs.utimesSync(msgTranscript, twentySecAgo, twentySecAgo);
+
+    const msgRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      sessionId: msgConvId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【SecDevOps】Quota 429 Session',
+      transcriptPath: msgTranscript,
+      timestamp: now - 20_000,
+    });
+
+    // Case 3: Advisory low-quota warning (2% remaining) while DB status is still RUNNING must NOT trigger error
+    const warnConvId = 'conv-low-quota-warn';
+    const warnTranscript = path.join(agyRoot, 'brain', warnConvId, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(warnTranscript), { recursive: true });
+    fs.writeFileSync(
+      warnTranscript,
+      JSON.stringify({
+        step_index: 18,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: tenSecAgo.toISOString(),
+        content:
+          '<SYSTEM_MESSAGE>\n[quota] model gemini-4-neon-medium is low on quota (2% remaining, resets at 2026-12-17T05:33:23Z)\n</SYSTEM_MESSAGE>',
+      }) + '\n',
+      'utf8',
+    );
+    fs.utimesSync(warnTranscript, tenSecAgo, tenSecAgo);
+    sdb
+      .prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)')
+      .run(warnConvId, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 20, tenSecAgo.toISOString());
+
+    const warnRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Minggle-Work',
+      sessionId: warnConvId,
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【SecDevOps】Low Quota Warn Session',
+      transcriptPath: warnTranscript,
+      timestamp: now - 10_000,
+    });
+
+    sdb.close();
+
+    hub.reconcileStaleRunningSessions();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const gapAfter = hub.store.getSession(gapRes.session.id);
+    assert.equal(gapAfter.status, 'error');
+    assert.equal(gapAfter.unread, true);
+    assert.equal(gapAfter.lastEventType, 'antigravity_error_detected');
+    assert.match(gapAfter.summary, /额度上限|模型调用异常/);
+
+    const msgAfter = hub.store.getSession(msgRes.session.id);
+    assert.equal(msgAfter.status, 'error');
+    assert.equal(msgAfter.unread, true);
+    assert.match(msgAfter.summary, /已达模型额度上限.*2h23m34s/);
+
+    const warnAfter = hub.store.getSession(warnRes.session.id);
+    assert.equal(warnAfter.status, 'running');
+    assert.equal(warnAfter.unread, false);
+
+    assert.ok(notifications.length >= 2, 'Expected native notifications for detected quota/model errors');
+  });
+
+  it('loads config.json with UTF-8 BOM cleanly without falling back to defaults', () => {
+    const tmpDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const cfgPath = path.join(tmpDir, 'config.json');
+    fs.writeFileSync(cfgPath, '\uFEFF{"hostAlias":"BOM-Host","listenPort":4123}\n', 'utf8');
+    const loaded = loadConfig({ configPath: cfgPath });
+    assert.equal(loaded.hostAlias, 'BOM-Host');
+    assert.equal(loaded.listenPort, 4123);
   });
 });

@@ -472,6 +472,99 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
     );
     assert.equal(hasPendingBackgroundTask(transcriptPath), false);
   });
+
+  it('maps Antigravity Stop hook errors (including quota 429) to error without downgrading to running on pending bg tasks', async () => {
+    const hub = await startMockHub();
+    const tmpDir = makeTempDir();
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: nowIso,
+        content:
+          'Tool is running as a background task with task id: conv-quota/task-1\nTask Description: long build',
+      }) + '\n',
+      'utf8',
+    );
+
+    // 1. Unit check: quota error on Stop
+    const mappedErr = mapAntigravityHook(
+      {
+        conversationId: 'conv-quota',
+        cwd: '/tmp/proj',
+        transcriptPath,
+        terminationReason: 'ERROR',
+        error: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h23m34s.',
+      },
+      ['Stop'],
+      'Quota Task',
+    );
+    assert.equal(mappedErr.event, 'Error');
+    assert.equal(mappedErr.status, 'error');
+    assert.match(mappedErr.summary, /已达模型额度上限.*2h23m34s/);
+
+    // 2. Unit check: USER_CANCELED on Stop
+    const mappedCancel = mapAntigravityHook(
+      {
+        conversationId: 'conv-cancel',
+        cwd: '/tmp/proj',
+        transcriptPath,
+        terminationReason: 'USER_CANCELED',
+      },
+      ['Stop'],
+      'Cancel Task',
+    );
+    assert.equal(mappedCancel.event, 'session_canceled');
+    assert.equal(mappedCancel.status, 'idle');
+
+    // 3. CLI check: Stop with ERROR must NOT be rewritten to PreInvocation/running despite pending bg task
+    const res = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['Stop'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'conv-quota',
+          cwd: '/tmp/proj',
+          transcriptPath,
+          terminationReason: 'ERROR',
+          error: 'Your plan baseline quota will refresh on 2026/12/17 13:33:23. Enable AI Credit overages.',
+        }),
+        env: { TELLME_URL: hub.url, TELLME_TOKEN: 'tok-q' },
+      },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(res.stdout.trim(), '{}');
+    assert.equal(hub.requests.length, 1);
+    assert.equal(hub.requests[0].body.event, 'Error');
+    assert.equal(hub.requests[0].body.status, 'error');
+    assert.match(hub.requests[0].body.summary, /已达模型额度上限/);
+
+    // 4. CLI check: Stop with fullyIdle=true should stay Stop (not rewritten to running)
+    const resIdle = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['Stop'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'conv-quota',
+          cwd: '/tmp/proj',
+          transcriptPath,
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+        }),
+        env: { TELLME_URL: hub.url, TELLME_TOKEN: 'tok-q' },
+      },
+    );
+    assert.equal(resIdle.code, 0);
+    assert.equal(hub.requests.length, 2);
+    assert.equal(hub.requests[1].body.event, 'Stop');
+  });
 });
 
 describe('adapters: codex-notify-wrapper.mjs & dsh-plugin', () => {

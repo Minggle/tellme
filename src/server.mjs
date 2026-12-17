@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getConfigPath, getDbPath, loadConfig, saveConfig } from './config.mjs';
 import { dispatchRemoteNotification } from './notifier-hook.mjs';
@@ -1285,6 +1286,153 @@ export function createTellMeServer(options = {}) {
     return false;
   }
 
+  const ANTIGRAVITY_QUOTA_ERROR_RE =
+    /RESOURCE_EXHAUSTED|baseline quota|individual quota|quota\b[^\n]{0,40}\b(?:reached|exceeded|limit|exhausted)|ai credit overages|\bcode\s*429\b/i;
+
+  function formatDetectedQuotaSummary(text) {
+    const compact = String(text || '').replace(/\s+/g, ' ').trim();
+    const resetMatch =
+      compact.match(/Resets?\s+in\s+([^.,;\n]+)/i) ||
+      compact.match(/refresh(?:es)?\s+on\s+([^.,;\n]+)/i);
+    if (resetMatch && resetMatch[1]) {
+      const hint = resetMatch[1].trim().slice(0, 32);
+      return `已达模型额度上限（${hint}后刷新）`;
+    }
+    return '已达模型额度上限，请刷新或切换模型';
+  }
+
+  function readAntigravityConversationSummary(sessionId, transcriptPath = '') {
+    if (!sessionId || typeof sessionId !== 'string') return null;
+    const candidates = [];
+    if (options.antigravitySummariesDbPath) {
+      candidates.push(options.antigravitySummariesDbPath);
+    }
+    if (transcriptPath && typeof transcriptPath === 'string') {
+      const rootMatch = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
+      if (rootMatch) {
+        candidates.push(path.join(rootMatch[1], 'conversation_summaries.db'));
+      }
+      const brainMatch = transcriptPath.match(/^(.*)[/\\]brain[/\\]/i);
+      if (brainMatch) {
+        candidates.push(path.join(brainMatch[1], 'conversation_summaries.db'));
+      }
+    }
+    const home = os.homedir();
+    if (home && !options.antigravitySummariesDbPath) {
+      candidates.push(path.join(home, '.gemini', 'antigravity', 'conversation_summaries.db'));
+      candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db'));
+      candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'conversation_summaries.db'));
+    }
+
+    const seen = new Set();
+    for (const dbPath of candidates) {
+      if (!dbPath || seen.has(dbPath)) continue;
+      seen.add(dbPath);
+      try {
+        if (!fs.existsSync(dbPath)) continue;
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const row = db
+            .prepare(
+              'SELECT status, not_fully_idle, killed, step_count, last_modified_time FROM conversation_summaries WHERE conversation_id = ?',
+            )
+            .get(sessionId);
+          if (row) return row;
+        } finally {
+          db.close();
+        }
+      } catch {
+        // ignore unreadable or locked summary db
+      }
+    }
+    return null;
+  }
+
+  function detectAntigravitySessionError(filePath, session, now) {
+    try {
+      const { stat, tail } = readTranscriptTail(filePath, 65536);
+      const quietMs = now - stat.mtimeMs;
+      const idleSinceUpdate = now - (Number(session?.updatedAt) || 0);
+      if (quietMs < 5_000 || idleSinceUpdate < 5_000) return null;
+
+      const startedAt = Number(session?.startedAt) || 0;
+      if (startedAt > 0 && stat.mtimeMs + 2000 < startedAt) return null;
+
+      const entries = parseTranscriptEntries(tail);
+      if (entries.length === 0) return null;
+
+      const last = entries[entries.length - 1];
+      if (!last || isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
+        return null;
+      }
+
+      // Check recent entries in the current turn (after the latest USER_INPUT / PLANNER_RESPONSE)
+      // for explicit quota exhaustion errors (e.g. RESOURCE_EXHAUSTED / code 429).
+      let explicitQuotaError = null;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        if (!entry) continue;
+        if (entry.type === 'USER_INPUT' || entry.type === 'PLANNER_RESPONSE') {
+          break;
+        }
+        const entryTs = entry.created_at ? Date.parse(entry.created_at) : NaN;
+        if (startedAt > 0 && Number.isFinite(entryTs) && entryTs + 2000 < startedAt) {
+          break;
+        }
+        const rawText = [entry.error, entry.content].filter((v) => typeof v === 'string' && v).join('\n');
+        if (!rawText) continue;
+        // Skip advisory low-quota warnings like "[quota] model ... is low on quota (2% remaining)"
+        if (/\bis low on quota\b/i.test(rawText) && !ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText)) {
+          continue;
+        }
+        const isHardQuotaError =
+          (entry.type === 'SYSTEM_MESSAGE' && ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText)) ||
+          (String(entry.status || '').trim().toUpperCase() === 'ERROR' &&
+            ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText));
+        if (isHardQuotaError) {
+          explicitQuotaError = {
+            kind: 'quota',
+            summary: formatDetectedQuotaSummary(rawText),
+          };
+          break;
+        }
+      }
+
+      const dbRow = readAntigravityConversationSummary(session?.rawSessionId, session?.transcriptPath || filePath);
+      const dbStatus = String(dbRow?.status || '').trim().toUpperCase();
+
+      if (explicitQuotaError) {
+        if (dbStatus === 'CASCADE_RUN_STATUS_RUNNING' && quietMs < 15_000) {
+          return null;
+        }
+        if (dbStatus === 'CASCADE_RUN_STATUS_IDLE' || quietMs >= 15_000) {
+          return explicitQuotaError;
+        }
+      }
+
+      // Antigravity writes model error / quota limit banners as a step that increments
+      // conversation_summaries.step_count and transitions status to CASCADE_RUN_STATUS_IDLE
+      // without appending the error step to transcript.jsonl.
+      if (dbRow && dbStatus === 'CASCADE_RUN_STATUS_IDLE') {
+        const stepCount = Number(dbRow.step_count);
+        if (
+          typeof last.step_index === 'number' &&
+          Number.isFinite(stepCount) &&
+          stepCount > last.step_index + 1
+        ) {
+          return {
+            kind: 'model_error',
+            summary: '模型调用异常或已达额度上限，请检查 Antigravity',
+          };
+        }
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   function detectTranscriptCanceled(filePath, session, now) {
     try {
       const { stat, tail } = readTranscriptTail(filePath, 32768);
@@ -1882,6 +2030,37 @@ export function createTellMeServer(options = {}) {
               if (res) upstreamForwarder.forwardSessionResult(res);
               changed += 1;
               continue;
+            }
+
+            // 0.5) Detect Antigravity/agy quota limit or model error termination (may not fire Stop hook)
+            if (
+              s.status === 'running' &&
+              (s.tool === 'antigravity' || s.tool === 'agy')
+            ) {
+              const detectedError = detectAntigravitySessionError(targetPath, s, now);
+              if (detectedError) {
+                const res = store.ingestEvent(
+                  {
+                    tool: s.tool,
+                    host: s.host,
+                    hostOs: s.hostOs,
+                    sessionId: s.rawSessionId,
+                    event: 'antigravity_error_detected',
+                    status: 'error',
+                    title: s.title,
+                    summary: detectedError.summary,
+                    cwd: s.cwd,
+                    transcriptPath: s.transcriptPath,
+                    timestamp: now,
+                    meta: { errorKind: detectedError.kind },
+                  },
+                  { host: s.host, hostOs: s.hostOs },
+                );
+                if (res) {
+                  handleIngestedResult(res);
+                }
+                continue;
+              }
             }
 
             // 1) Detect pending Antigravity tool permission / ask_question approval

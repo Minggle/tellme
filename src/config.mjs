@@ -135,7 +135,7 @@ function deepMerge(base, ...sources) {
 function readConfigFileSafe(configPath) {
   if (!configPath || !fs.existsSync(configPath)) return {};
   try {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
     if (!raw.trim()) return {};
     const parsed = JSON.parse(raw);
     if (!isPlainObject(parsed)) {
