@@ -96,11 +96,12 @@ Name: "autostart"; Description: "开机自动启动全部服务（Hub 后端 + �
 Name: "installadapters"; Description: "自动安装本机 AI 工具适配器（Claude / Antigravity / Codex，自动备份原配置）"; GroupDescription: "附加选项："
 
 [InstallDelete]
-; Remove legacy root-level single-file TellMe.exe when upgrading from older versions
+; Remove legacy root-level single-file TellMe.exe and old .NET 8 self-contained runtime files when upgrading
 Type: files; Name: "{app}\TellMe.exe"
+Type: filesandordirs; Name: "{app}\client"
 
 [Files]
-; Native .NET 8 non-single-file tray & floating widget client (compressed uniformly by Inno Setup LZMA2)
+; Lightweight .NET Framework 4.8 tray & floating widget client (uses built-in Windows runtime, compressed by Inno Setup LZMA2)
 Source: "..\TellMeApp\publish-installer\*"; DestDir: "{app}\client"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Root metadata & docs
 Source: "..\..\package.json"; DestDir: "{app}"; Flags: ignoreversion

@@ -31,7 +31,15 @@ internal static class Program
             return;
         }
 
-        ApplicationConfiguration.Initialize();
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)12288; } catch { }
+        }
+        catch { }
+
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new TellMeTrayContext());
     }
 
@@ -45,12 +53,12 @@ internal static class Program
 
             var query = uri.Query.TrimStart('?');
             string sessionId = "";
-            foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var part in query.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 var idx = part.IndexOf('=');
                 if (idx <= 0) continue;
-                var k = Uri.UnescapeDataString(part[..idx]);
-                var v = Uri.UnescapeDataString(part[(idx + 1)..]);
+                var k = Uri.UnescapeDataString(part.Substring(0, idx));
+                var v = Uri.UnescapeDataString(part.Substring(idx + 1));
                 if (string.Equals(k, "id", StringComparison.OrdinalIgnoreCase))
                 {
                     sessionId = v.Trim();
@@ -1068,7 +1076,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         var slashIdx = m.LastIndexOf('/');
         if (slashIdx > 0 && slashIdx < m.Length - 1)
         {
-            m = m[(slashIdx + 1)..].Trim();
+            m = m.Substring(slashIdx + 1).Trim();
         }
 
         var parenMatch = System.Text.RegularExpressions.Regex.Match(
@@ -1078,7 +1086,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         if (parenMatch.Success)
         {
             if (string.IsNullOrEmpty(effort)) effort = NormalizeEffortShort(parenMatch.Groups[1].Value);
-            m = m[..parenMatch.Index].Trim();
+            m = m.Substring(0, parenMatch.Index).Trim();
         }
 
         var suffixMatch = System.Text.RegularExpressions.Regex.Match(
@@ -1088,7 +1096,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         if (suffixMatch.Success)
         {
             if (string.IsNullOrEmpty(effort)) effort = NormalizeEffortShort(suffixMatch.Groups[1].Value);
-            m = m[..suffixMatch.Index].Trim();
+            m = m.Substring(0, suffixMatch.Index).Trim();
         }
 
         m = System.Text.RegularExpressions.Regex.Replace(m, @"-\d{8}$", "");
@@ -1112,7 +1120,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
             var fm = System.Text.RegularExpressions.Regex.Match(lower, @"(opus|sonnet|haiku)[\s_-]*(\d+(?:[.-]\d+)?)?");
             if (fm.Success)
             {
-                var fam = char.ToUpperInvariant(fm.Groups[1].Value[0]) + fm.Groups[1].Value[1..];
+                var fam = char.ToUpperInvariant(fm.Groups[1].Value[0]) + fm.Groups[1].Value.Substring(1);
                 var ver = fm.Groups[2].Value.Replace('-', '.');
                 shortModel = string.IsNullOrEmpty(ver) ? fam : $"{fam} {ver}";
             }
@@ -1137,7 +1145,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
             {
                 var dsRest = System.Text.RegularExpressions.Regex.Replace(m, @"^deepseek[-_\s]*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 shortModel = string.IsNullOrEmpty(dsRest) ? "DS" : $"DS-{dsRest}";
-                if (shortModel.Length > 16) shortModel = shortModel[..15] + "…";
+                if (shortModel.Length > 16) shortModel = shortModel.Substring(0, 15) + "…";
             }
         }
         else if (lower.StartsWith("kimi"))
@@ -1148,7 +1156,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         }
         else
         {
-            shortModel = m.Length > 16 ? m[..15] + "…" : m;
+            shortModel = m.Length > 16 ? m.Substring(0, 15) + "…" : m;
         }
 
         return string.IsNullOrEmpty(effort) ? shortModel : (string.IsNullOrEmpty(shortModel) ? effort : $"{shortModel} {effort}");
@@ -1162,7 +1170,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         if (!string.IsNullOrEmpty(trimmedCwd))
         {
             var parts = trimmedCwd.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length > 0) project = parts[^1];
+            if (parts.Length > 0) project = parts[parts.Length - 1];
         }
         if (!string.IsNullOrEmpty(project))
         {
@@ -1225,7 +1233,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
         UpdateFloatPillLayout();
 
         var tip = $"TellMe ({connText}){muteText} - {stateText}";
-        _notifyIcon.Text = tip.Length > 63 ? tip[..60] + "..." : tip;
+        _notifyIcon.Text = tip.Length > 63 ? tip.Substring(0, 60) + "..." : tip;
     }
 
     private void PaintHeaderDots(Graphics g)
@@ -1500,7 +1508,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
                     nKey?.SetValue("ShowInActionCenter", 1, RegistryValueKind.DWord);
                 }
 
-                var exePath = Environment.ProcessPath;
+                var exePath = Application.ExecutablePath;
                 if (!string.IsNullOrWhiteSpace(exePath))
                 {
                     using var proto = Registry.CurrentUser.CreateSubKey(@"Software\Classes\tellme");
@@ -1611,7 +1619,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             BackColor = Color.White,
             Font = baseFont,
         };
-        try { dlg.Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? Application.ExecutablePath); } catch { }
+        try { dlg.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         var root = new TableLayoutPanel
         {
@@ -1892,7 +1900,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
     {
         try
         {
-            var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+            var exePath = Application.ExecutablePath;
             if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
             {
                 return File.GetLastWriteTime(exePath).ToString("yyyy-MM-dd HH:mm");
@@ -1908,8 +1916,8 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         {
             var cleaned = (v ?? "").Trim().TrimStart('v', 'V');
             var dash = cleaned.IndexOf('-');
-            if (dash >= 0) cleaned = cleaned[..dash];
-            var segs = cleaned.Split('.', StringSplitOptions.RemoveEmptyEntries);
+            if (dash >= 0) cleaned = cleaned.Substring(0, dash);
+            var segs = cleaned.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
             var nums = new int[3];
             for (int i = 0; i < Math.Min(3, segs.Length); i++)
             {
@@ -1954,52 +1962,57 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         catch { }
     }
 
+    private static (Uri? ProxyUri, bool IsSocks) ParseUpdateProxy(string proxyRaw)
+    {
+        var trimmed = (proxyRaw ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed)) return (null, false);
+
+        var normalized = trimmed;
+        if (normalized.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = "socks5://" + normalized.Substring("socks://".Length);
+        }
+        else if (normalized.IndexOf("://", StringComparison.Ordinal) < 0)
+        {
+            normalized = "http://" + normalized;
+        }
+
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var proxyUri) ||
+            string.IsNullOrWhiteSpace(proxyUri.Host))
+        {
+            throw new InvalidOperationException("代理地址格式无效，支持 http://、https://、socks5:// 等格式");
+        }
+
+        var scheme = proxyUri.Scheme.ToLowerInvariant();
+        if (scheme is not ("http" or "https" or "socks4" or "socks4a" or "socks5" or "socks5h"))
+        {
+            throw new InvalidOperationException($"不支持的代理协议：{scheme}（仅支持 http / https / socks）");
+        }
+
+        var isSocks = scheme.StartsWith("socks", StringComparison.Ordinal);
+        return (proxyUri, isSocks);
+    }
+
     private static HttpClient CreateUpdateHttpClient(
         TimeSpan timeout,
-        string proxyRaw,
+        Uri? proxyUri,
         string githubToken,
         string userAgent,
         bool includeGithubAuth)
     {
-        var handler = new SocketsHttpHandler
+        var handler = new HttpClientHandler
         {
-            AutomaticDecompression = System.Net.DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate,
         };
 
-        var trimmed = (proxyRaw ?? "").Trim();
-        if (!string.IsNullOrEmpty(trimmed))
+        if (proxyUri is not null)
         {
-            var normalized = trimmed;
-            if (normalized.StartsWith("socks://", StringComparison.OrdinalIgnoreCase))
-            {
-                normalized = "socks5://" + normalized.Substring("socks://".Length);
-            }
-            else if (!normalized.Contains("://", StringComparison.Ordinal))
-            {
-                normalized = "http://" + normalized;
-            }
-
-            if (!Uri.TryCreate(normalized, UriKind.Absolute, out var proxyUri) ||
-                string.IsNullOrWhiteSpace(proxyUri.Host))
-            {
-                handler.Dispose();
-                throw new InvalidOperationException("代理地址格式无效，支持 http://、https://、socks5:// 等格式");
-            }
-
-            var scheme = proxyUri.Scheme.ToLowerInvariant();
-            if (scheme is not ("http" or "https" or "socks4" or "socks4a" or "socks5" or "socks5h"))
-            {
-                handler.Dispose();
-                throw new InvalidOperationException($"不支持的代理协议：{scheme}（仅支持 http / https / socks）");
-            }
-
             var webProxy = new System.Net.WebProxy(proxyUri);
             if (!string.IsNullOrEmpty(proxyUri.UserInfo))
             {
                 var sep = proxyUri.UserInfo.IndexOf(':');
-                var user = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo[..sep]) : Uri.UnescapeDataString(proxyUri.UserInfo);
-                var pass = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo[(sep + 1)..]) : "";
+                var user = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo.Substring(0, sep)) : Uri.UnescapeDataString(proxyUri.UserInfo);
+                var pass = sep >= 0 ? Uri.UnescapeDataString(proxyUri.UserInfo.Substring(sep + 1)) : "";
                 webProxy.Credentials = new System.Net.NetworkCredential(user, pass);
             }
             handler.Proxy = webProxy;
@@ -2016,6 +2029,127 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", githubToken.Trim());
         }
         return client;
+    }
+
+    private static string QuoteCliArg(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "\"\"";
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
+    private static async Task<(int HttpStatus, string Body)> CurlGetJsonViaSocksAsync(
+        string url,
+        Uri proxyUri,
+        string userAgent,
+        string githubToken,
+        int timeoutSeconds)
+    {
+        var curlPath = Path.Combine(Environment.SystemDirectory, "curl.exe");
+        if (!File.Exists(curlPath)) curlPath = "curl.exe";
+
+        var args = new StringBuilder();
+        args.Append("-sS -L ");
+        args.Append("--max-time ").Append(timeoutSeconds).Append(' ');
+        args.Append("--proxy ").Append(QuoteCliArg(proxyUri.AbsoluteUri)).Append(' ');
+        args.Append("-A ").Append(QuoteCliArg(userAgent)).Append(' ');
+        args.Append("-H ").Append(QuoteCliArg("Accept: application/vnd.github+json")).Append(' ');
+        if (!string.IsNullOrWhiteSpace(githubToken))
+        {
+            args.Append("-H ").Append(QuoteCliArg("Authorization: Bearer " + githubToken.Trim())).Append(' ');
+        }
+        args.Append("-w ").Append(QuoteCliArg("\n%{http_code}")).Append(' ');
+        args.Append(QuoteCliArg(url));
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = curlPath,
+            Arguments = args.ToString(),
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动系统 curl.exe");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await Task.Run(() => proc.WaitForExit());
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+        if (proc.ExitCode != 0)
+        {
+            var errMsg = string.IsNullOrWhiteSpace(stderr) ? $"curl 退出码 {proc.ExitCode}" : stderr.Trim();
+            throw new HttpRequestException($"SOCKS 代理请求失败：{errMsg}");
+        }
+
+        var lastNl = stdout.LastIndexOf('\n');
+        int statusCode = 0;
+        string body = stdout;
+        if (lastNl >= 0)
+        {
+            int.TryParse(stdout.Substring(lastNl + 1).Trim(), out statusCode);
+            body = stdout.Substring(0, lastNl);
+        }
+        return (statusCode, body);
+    }
+
+    private static async Task CurlDownloadFileViaSocksAsync(
+        string url,
+        string targetFile,
+        Uri proxyUri,
+        string userAgent,
+        Action<long> onProgress)
+    {
+        var curlPath = Path.Combine(Environment.SystemDirectory, "curl.exe");
+        if (!File.Exists(curlPath)) curlPath = "curl.exe";
+
+        if (File.Exists(targetFile))
+        {
+            try { File.Delete(targetFile); } catch { }
+        }
+
+        var args = new StringBuilder();
+        args.Append("-sS -L -f ");
+        args.Append("--max-time 300 ");
+        args.Append("--proxy ").Append(QuoteCliArg(proxyUri.AbsoluteUri)).Append(' ');
+        args.Append("-A ").Append(QuoteCliArg(userAgent)).Append(' ');
+        args.Append("-o ").Append(QuoteCliArg(targetFile)).Append(' ');
+        args.Append(QuoteCliArg(url));
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = curlPath,
+            Arguments = args.ToString(),
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动系统 curl.exe");
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var exitTask = Task.Run(() => proc.WaitForExit());
+        while (!exitTask.IsCompleted)
+        {
+            await Task.Delay(250);
+            try
+            {
+                if (File.Exists(targetFile))
+                {
+                    onProgress(new FileInfo(targetFile).Length);
+                }
+            }
+            catch { }
+        }
+        await exitTask;
+        var stderr = await stderrTask;
+        if (proc.ExitCode != 0)
+        {
+            var errMsg = string.IsNullOrWhiteSpace(stderr) ? $"curl 退出码 {proc.ExitCode}" : stderr.Trim();
+            throw new HttpRequestException($"SOCKS 代理下载失败：{errMsg}");
+        }
     }
 
     private void ShowAboutDialog()
@@ -2045,7 +2179,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             BackColor = Color.White,
             Font = baseFont,
         };
-        try { dlg.Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? Application.ExecutablePath); } catch { }
+        try { dlg.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         var root = new TableLayoutPanel
         {
@@ -2233,24 +2367,47 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 : "正在通过代理连接 GitHub 检查最新版本…";
             try
             {
-                using var client = CreateUpdateHttpClient(
-                    TimeSpan.FromSeconds(15),
-                    proxyVal,
-                    tokenVal,
-                    $"TellMe-Windows/{currentVersion}",
-                    includeGithubAuth: true);
-                client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-                var resp = await client.GetAsync(LatestReleaseApiUrl);
-                if (!resp.IsSuccessStatusCode)
+                var (proxyUri, isSocks) = ParseUpdateProxy(proxyVal);
+                string json;
+                if (isSocks && proxyUri is not null)
                 {
-                    var code = (int)resp.StatusCode;
-                    if (code == 403 || code == 429)
-                        throw new HttpRequestException($"GitHub API 限流 (HTTP {code})，可在「设置」中填写 GitHub Key");
-                    if (code == 401)
-                        throw new HttpRequestException("GitHub Key 无效或已过期 (HTTP 401)");
-                    resp.EnsureSuccessStatusCode();
+                    var (code, body) = await CurlGetJsonViaSocksAsync(
+                        LatestReleaseApiUrl,
+                        proxyUri,
+                        $"TellMe-Windows/{currentVersion}",
+                        tokenVal,
+                        15);
+                    if (code < 200 || code >= 300)
+                    {
+                        if (code == 403 || code == 429)
+                            throw new HttpRequestException($"GitHub API 限流 (HTTP {code})，可在「设置」中填写 GitHub Key");
+                        if (code == 401)
+                            throw new HttpRequestException("GitHub Key 无效或已过期 (HTTP 401)");
+                        throw new HttpRequestException($"GitHub API 返回 HTTP {code}");
+                    }
+                    json = body;
                 }
-                var json = await resp.Content.ReadAsStringAsync();
+                else
+                {
+                    using var client = CreateUpdateHttpClient(
+                        TimeSpan.FromSeconds(15),
+                        proxyUri,
+                        tokenVal,
+                        $"TellMe-Windows/{currentVersion}",
+                        includeGithubAuth: true);
+                    client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                    var resp = await client.GetAsync(LatestReleaseApiUrl);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        var code = (int)resp.StatusCode;
+                        if (code == 403 || code == 429)
+                            throw new HttpRequestException($"GitHub API 限流 (HTTP {code})，可在「设置」中填写 GitHub Key");
+                        if (code == 401)
+                            throw new HttpRequestException("GitHub Key 无效或已过期 (HTTP 401)");
+                        resp.EnsureSuccessStatusCode();
+                    }
+                    json = await resp.Content.ReadAsStringAsync();
+                }
                 var root = JsonNode.Parse(json)?.AsObject();
                 latestTag = root?["tag_name"]?.GetValue<string>()?.Trim() ?? "";
                 releasePageUrl = root?["html_url"]?.GetValue<string>()?.Trim() ?? (RepoUrl + "/releases/latest");
@@ -2336,34 +2493,53 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             {
                 var safeTag = string.IsNullOrWhiteSpace(latestTag) ? "latest" : latestTag.Replace("/", "_").Replace("\\", "_");
                 var targetFile = Path.Combine(Path.GetTempPath(), $"TellMe-Setup-{safeTag}.exe");
-                using var client = CreateUpdateHttpClient(
-                    TimeSpan.FromMinutes(5),
-                    proxyVal,
-                    tokenVal,
-                    $"TellMe-Windows/{currentVersion}",
-                    includeGithubAuth: false);
-                using var resp = await client.GetAsync(setupDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
-                resp.EnsureSuccessStatusCode();
-                var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
-                await using (var src = await resp.Content.ReadAsStreamAsync())
-                await using (var dst = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                var (proxyUri, isSocks) = ParseUpdateProxy(proxyVal);
+                if (isSocks && proxyUri is not null)
                 {
-                    var buffer = new byte[81920];
-                    long downloaded = 0;
-                    int read;
-                    while ((read = await src.ReadAsync(buffer)) > 0)
+                    progressBar.Style = ProgressBarStyle.Marquee;
+                    await CurlDownloadFileViaSocksAsync(
+                        setupDownloadUrl,
+                        targetFile,
+                        proxyUri,
+                        $"TellMe-Windows/{currentVersion}",
+                        bytes =>
+                        {
+                            lblStatus.Text = $"正在通过 SOCKS 代理下载更新… ({bytes / 1048576.0:F1} MB)";
+                        });
+                    progressBar.Style = ProgressBarStyle.Continuous;
+                    progressBar.Value = 100;
+                }
+                else
+                {
+                    using var client = CreateUpdateHttpClient(
+                        TimeSpan.FromMinutes(5),
+                        proxyUri,
+                        tokenVal,
+                        $"TellMe-Windows/{currentVersion}",
+                        includeGithubAuth: false);
+                    using var resp = await client.GetAsync(setupDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
+                    resp.EnsureSuccessStatusCode();
+                    var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+                    using (var src = await resp.Content.ReadAsStreamAsync())
+                    using (var dst = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                     {
-                        await dst.WriteAsync(buffer.AsMemory(0, read));
-                        downloaded += read;
-                        if (totalBytes > 0)
+                        var buffer = new byte[81920];
+                        long downloaded = 0;
+                        int read;
+                        while ((read = await src.ReadAsync(buffer, 0, buffer.Length)) > 0)
                         {
-                            var pct = (int)Math.Min(100, (downloaded * 100L) / totalBytes);
-                            progressBar.Value = pct;
-                            lblStatus.Text = $"正在下载更新… {pct}% ({downloaded / 1048576.0:F1} / {totalBytes / 1048576.0:F1} MB)";
-                        }
-                        else
-                        {
-                            lblStatus.Text = $"正在下载更新… ({downloaded / 1048576.0:F1} MB)";
+                            await dst.WriteAsync(buffer, 0, read);
+                            downloaded += read;
+                            if (totalBytes > 0)
+                            {
+                                var pct = (int)Math.Min(100, (downloaded * 100L) / totalBytes);
+                                progressBar.Value = pct;
+                                lblStatus.Text = $"正在下载更新… {pct}% ({downloaded / 1048576.0:F1} / {totalBytes / 1048576.0:F1} MB)";
+                            }
+                            else
+                            {
+                                lblStatus.Text = $"正在下载更新… ({downloaded / 1048576.0:F1} MB)";
+                            }
                         }
                     }
                 }
@@ -2420,7 +2596,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
             else
             {
-                var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+                var exePath = Application.ExecutablePath;
                 key?.SetValue(RunValueName, $"\"{exePath}\"");
             }
         }
@@ -2520,21 +2696,22 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     backoff = 2;
                     _queue.Enqueue(("_conn", "1"));
 
-                    using var stream = await resp.Content.ReadAsStreamAsync(token);
+                    using var cancelReg = token.Register(() => { try { resp.Dispose(); } catch { } });
+                    using var stream = await resp.Content.ReadAsStreamAsync();
                     using var reader = new StreamReader(stream, Encoding.UTF8);
                     string eventName = "message";
                     var data = new StringBuilder();
 
                     while (!token.IsCancellationRequested)
                     {
-                        var line = await reader.ReadLineAsync(token);
+                        var line = await reader.ReadLineAsync();
                         if (line is null) break;
-                        if (line.StartsWith(':')) continue;
-                        if (line.StartsWith("event:")) eventName = line[6..].Trim();
-                        else if (line.StartsWith("data:"))
+                        if (line.StartsWith(":", StringComparison.Ordinal)) continue;
+                        if (line.StartsWith("event:", StringComparison.Ordinal)) eventName = line.Substring(6).Trim();
+                        else if (line.StartsWith("data:", StringComparison.Ordinal))
                         {
                             if (data.Length > 0) data.Append('\n');
-                            data.Append(line[5..].TrimStart());
+                            data.Append(line.Substring(5).TrimStart());
                         }
                         else if (line.Length == 0 && data.Length > 0)
                         {
@@ -2658,7 +2835,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         if (node is JsonValue val)
         {
             if (val.TryGetValue<long>(out var l)) return l;
-            if (val.TryGetValue<double>(out var d) && double.IsFinite(d)) return (long)Math.Round(d);
+            if (val.TryGetValue<double>(out var d) && !double.IsNaN(d) && !double.IsInfinity(d)) return (long)Math.Round(d);
             if (val.TryGetValue<string>(out var s) && long.TryParse(s, out var parsed)) return parsed;
         }
         return 0;
@@ -2669,7 +2846,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         var cleaned = (cwd ?? "").Trim().TrimEnd('/', '\\');
         if (string.IsNullOrEmpty(cleaned)) return "";
         var idx = cleaned.LastIndexOfAny(new[] { '/', '\\' });
-        var name = idx >= 0 ? cleaned[(idx + 1)..] : cleaned;
+        var name = idx >= 0 ? cleaned.Substring(idx + 1) : cleaned;
         return name.Trim();
     }
 

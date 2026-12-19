@@ -27,15 +27,18 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish installer TellMe client (win-x64, non-single-file for LZMA2)
+      - name: Publish lightweight TellMe client (.NET Framework 4.8, win-x64)
         working-directory: windows/TellMeApp
-        run: dotnet publish TellMe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -p:EnableCompressionInSingleFile=false -o publish-installer
+        shell: pwsh
+        run: |
+          dotnet publish TellMe.csproj -c Release -o publish-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Strip unused non-x64 native loaders and debug/xml artifacts to minimize footprint
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "publish-installer\runtimes\win-x86", "publish-installer\runtimes\win-arm64"
+          Get-ChildItem -Path "publish-installer" -Recurse -Include *.pdb,*.xml -File | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path "publish-installer" -Recurse -File | Select-Object Name, @{N='SizeKB';E={[math]::Round($_.Length/1KB, 1)}} | Format-Table -AutoSize
 
-      - name: Publish standalone single-file TellMe.exe (win-x64)
-        working-directory: windows/TellMeApp
-        run: dotnet publish TellMe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish
-
-      - name: Build TellMe-Setup.exe installer (Inno Setup)
+      - name: Build TellMe-Setup.exe installer (Inno Setup) and TellMe-Portable.zip
         shell: pwsh
         run: |
           $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
@@ -46,8 +49,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & $isccPath "windows\installer\TellMe.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "windows\TellMeApp\publish\TellMe.exe" "dist\TellMe.exe" -Force
-          Get-Item "dist\TellMe-Setup.exe", "dist\TellMe.exe" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}} | Format-Table -AutoSize
+          if (Test-Path "dist\TellMe-Portable.zip") { Remove-Item "dist\TellMe-Portable.zip" -Force }
+          Compress-Archive -Path "windows\TellMeApp\publish-installer\*" -DestinationPath "dist\TellMe-Portable.zip" -CompressionLevel Optimal
+          Get-Item "dist\TellMe-Setup.exe", "dist\TellMe-Portable.zip" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}} | Format-Table -AutoSize
 
       - name: Upload TellMe-Setup.exe Installer (All-in-One)
         uses: actions/upload-artifact@v4
@@ -56,11 +60,11 @@ jobs:
           path: dist/TellMe-Setup.exe
           retention-days: 90
 
-      - name: Upload TellMe.exe Standalone Client
+      - name: Upload TellMe-Portable.zip Standalone Client
         uses: actions/upload-artifact@v4
         with:
-          name: tellme-windows-exe
-          path: dist/TellMe.exe
+          name: tellme-windows-portable
+          path: dist/TellMe-Portable.zip
           retention-days: 90
 
       - name: Sync artifacts to latest GitHub Release
@@ -70,10 +74,10 @@ jobs:
         run: |
           $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $setupName = "dist\TellMe-Setup-v$ver.exe"
-          $exeName = "dist\TellMe-v$ver.exe"
+          $portableName = "dist\TellMe-Portable-v$ver.zip"
           Copy-Item "dist\TellMe-Setup.exe" $setupName -Force
-          Copy-Item "dist\TellMe.exe" $exeName -Force
+          Copy-Item "dist\TellMe-Portable.zip" $portableName -Force
           $tag = gh release list --limit 1 --json tagName --jq ".[0].tagName"
           if ($tag) {
-            gh release upload $tag $setupName $exeName --clobber
+            gh release upload $tag $setupName $portableName --clobber
           }
