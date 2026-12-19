@@ -568,6 +568,23 @@ internal sealed class TellMeTrayContext : ApplicationContext
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool DestroyIcon(IntPtr handle);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, [MarshalAs(UnmanagedType.LPWStr)] string lParam);
+
+    private static void SetPlaceholder(TextBox tb, string placeholder)
+    {
+        const int EM_SETCUEBANNER = 0x1501;
+        void Apply()
+        {
+            if (tb.IsHandleCreated)
+            {
+                SendMessage(tb.Handle, EM_SETCUEBANNER, IntPtr.Zero, placeholder);
+            }
+        }
+        tb.HandleCreated += (_, _) => Apply();
+        Apply();
+    }
+
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -1679,33 +1696,33 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         var txtUrl = new TextBox
         {
             Text = _config.HubUrl,
-            PlaceholderText = "如 http://127.0.0.1:3789",
             Dock = DockStyle.Fill,
             Margin = new Padding(0, S(3), 0, S(3)),
         };
+        SetPlaceholder(txtUrl, "如 http://127.0.0.1:3789");
         var txtTok = new TextBox
         {
             Text = _config.Token,
-            PlaceholderText = "无鉴权可留空",
             UseSystemPasswordChar = true,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, S(3), 0, S(3)),
         };
+        SetPlaceholder(txtTok, "无鉴权可留空");
         var txtProxy = new TextBox
         {
             Text = savedUpdate.ProxyUrl,
-            PlaceholderText = "可选，支持 http:// https:// socks5://127.0.0.1:1080",
             Dock = DockStyle.Fill,
             Margin = new Padding(0, S(3), 0, S(3)),
         };
+        SetPlaceholder(txtProxy, "可选，支持 http:// https:// socks5://127.0.0.1:1080");
         var txtGithubToken = new TextBox
         {
             Text = savedUpdate.GithubToken,
-            PlaceholderText = "可选，ghp_... / github_pat_...（提升 API 限额）",
             UseSystemPasswordChar = true,
             Dock = DockStyle.Fill,
             Margin = new Padding(0, S(3), 0, S(3)),
         };
+        SetPlaceholder(txtGithubToken, "可选，ghp_... / github_pat_...（提升 API 限额）");
 
         cfgTable.Controls.Add(MakeKeyLabel("Hub 地址："), 0, 0);
         cfgTable.Controls.Add(txtUrl, 1, 0);
@@ -2495,11 +2512,12 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 var safeTag = string.IsNullOrWhiteSpace(latestTag) ? "latest" : latestTag.Replace("/", "_").Replace("\\", "_");
                 var targetFile = Path.Combine(Path.GetTempPath(), $"TellMe-Setup-{safeTag}.exe");
                 var (proxyUri, isSocks) = ParseUpdateProxy(proxyVal);
+                var downloadUrl = setupDownloadUrl!;
                 if (isSocks && proxyUri is not null)
                 {
                     progressBar.Style = ProgressBarStyle.Marquee;
                     await CurlDownloadFileViaSocksAsync(
-                        setupDownloadUrl,
+                        downloadUrl,
                         targetFile,
                         proxyUri,
                         $"TellMe-Windows/{currentVersion}",
@@ -2518,7 +2536,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                         tokenVal,
                         $"TellMe-Windows/{currentVersion}",
                         includeGithubAuth: false);
-                    using var resp = await client.GetAsync(setupDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
+                    using var resp = await client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
                     resp.EnsureSuccessStatusCode();
                     var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
                     using (var src = await resp.Content.ReadAsStreamAsync())
