@@ -585,7 +585,7 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       })}\n`,
       'utf8',
     );
-    // Backdate mtime by 20s so detectPendingToolApproval's 15s window would trigger if not guarded
+    // Backdate mtime by 20s to ensure canceled tool calls are always reconciled as canceled
     const pastSec = (now - 20_000) / 1000;
     fs.utimesSync(transcriptPath, pastSec, pastSec);
 
@@ -740,7 +740,7 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     );
   });
 
-  it('detects pending approval during parallel tool calls even after earlier sibling tools write GENERIC entries (and prevents 90s idle stale_reconcile)', async () => {
+  it('does not misclassify slow ordinary tool calls (run_command, read_file, call_mcp_tool) as waiting_input', async () => {
     const dataDir = makeTempDir();
     const transcriptPath = path.join(dataDir, 'transcript.jsonl');
     const hub = createTellMeServer({
@@ -755,8 +755,73 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     cleanups.push(() => hub.stop());
 
     const now = Date.now();
-    // Simulate: PLANNER_RESPONSE calls 2 tools (read_file hooks.md + read_file hooks.json),
-    // first finishes and writes GENERIC, second blocks on permission dialog for 120s (> 90s stale threshold).
+    // 1) Single slow run_command (e.g. git push / pytest taking 25s) stays running, never waiting_input
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: '"Commit and push Celery queue fix"' } }],
+      })}\n`,
+      'utf8',
+    );
+    const past25s = (now - 25_000) / 1000;
+    fs.utimesSync(transcriptPath, past25s, past25s);
+
+    const runRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-slow-run-command',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Slow Command',
+      transcriptPath,
+      timestamp: now - 26_000,
+    });
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(runRes.session.id).status, 'running');
+
+    // 2) Parallel update_focus + call_mcp_tool after sibling update_focus finishes stays running
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'update_focus', args: { focus: '"Calling MCP"' } },
+            {
+              name: 'call_mcp_tool',
+              args: { ServerName: '"memory"', ToolName: '"create_entities"' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'OK',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.utimesSync(transcriptPath, past25s, past25s);
+    const mcpRes = hub.store.ingestEvent({
+      tool: 'antigravity',
+      host: 'Mac-Mini',
+      sessionId: 'conv-slow-mcp',
+      event: 'PreInvocation',
+      status: 'running',
+      title: '【tellme】Slow MCP',
+      transcriptPath,
+      timestamp: now - 26_000,
+    });
+    hub.reconcileStaleRunningSessions();
+    assert.equal(hub.store.getSession(mcpRes.session.id).status, 'running');
+
+    // 3) Parallel read_file calls quiet past 90s reconcile to idle, never waiting_input
     fs.writeFileSync(
       transcriptPath,
       [
@@ -778,28 +843,25 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       ].join('\n') + '\n',
       'utf8',
     );
-    const pastSec = (now - 120_000) / 1000;
-    fs.utimesSync(transcriptPath, pastSec, pastSec);
-
-    const resIngest = hub.store.ingestEvent({
+    const past120s = (now - 120_000) / 1000;
+    fs.utimesSync(transcriptPath, past120s, past120s);
+    const readRes = hub.store.ingestEvent({
       tool: 'antigravity',
       host: 'Mac-Mini',
-      sessionId: 'conv-parallel-read-approval',
+      sessionId: 'conv-parallel-read-idle',
       event: 'PreInvocation',
       status: 'running',
-      title: '【tellme】Parallel Approval',
+      title: '【tellme】Parallel Read',
       transcriptPath,
       timestamp: now - 125_000,
     });
-
     hub.reconcileStaleRunningSessions();
-    const updated = hub.store.getSession(resIngest.session.id);
-    assert.equal(updated.status, 'waiting_input');
-    assert.equal(updated.lastEventType, 'antigravity_approval_detected');
-    assert.equal(updated.summary, '等待确认：/Users/minggle/.gemini/config/hooks.json');
+    const readUpdated = hub.store.getSession(readRes.session.id);
+    assert.equal(readUpdated.status, 'idle');
+    assert.equal(readUpdated.lastEventType, 'stale_reconcile');
   });
 
-  it('detects MCP tool approval (memory/create_entities) after sibling update_focus finishes and ignores when all tools finish', async () => {
+  it('detects ask_custom_permission after sibling update_focus finishes and ignores when all tools finish', async () => {
     const dataDir = makeTempDir();
     const transcriptPath = path.join(dataDir, 'transcript.jsonl');
     const hub = createTellMeServer({
@@ -819,10 +881,10 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
       tool_calls: [
-        { name: 'update_focus', args: { focus: '"Saving memory entities"' } },
+        { name: 'update_focus', args: { focus: '"Requesting permission"' } },
         {
-          name: 'call_mcp_tool',
-          args: { ServerName: '"memory"', ToolName: '"create_entities"' },
+          name: 'ask_custom_permission',
+          args: { Grant: '"write:/tmp/example.txt"' },
         },
       ],
     });
@@ -833,37 +895,38 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
       content: 'OK',
     });
 
-    // 1) Only update_focus finished, call_mcp_tool is still pending approval -> waiting_input
+    // 1) Only update_focus finished, ask_custom_permission is still pending -> waiting_input
     fs.writeFileSync(transcriptPath, `${plannerLine}\n${focusResultLine}\n`, 'utf8');
-    const pastSec = (now - 20_000) / 1000;
+    const pastSec = (now - 5_000) / 1000;
     fs.utimesSync(transcriptPath, pastSec, pastSec);
 
     const resIngest = hub.store.ingestEvent({
       tool: 'antigravity',
       host: 'Mac-Mini',
-      sessionId: 'conv-parallel-mcp-approval',
+      sessionId: 'conv-parallel-custom-permission',
       event: 'PreInvocation',
       status: 'running',
-      title: '【tellme】MCP Approval',
+      title: '【tellme】Custom Permission',
       transcriptPath,
-      timestamp: now - 25_000,
+      timestamp: now - 6_000,
     });
 
     hub.reconcileStaleRunningSessions();
     const waiting = hub.store.getSession(resIngest.session.id);
     assert.equal(waiting.status, 'waiting_input');
-    assert.equal(waiting.summary, '等待确认：memory/create_entities');
+    assert.equal(waiting.lastEventType, 'antigravity_approval_detected');
+    assert.equal(waiting.summary, '等待确认：write:/tmp/example.txt');
 
     // 2) Once all tool calls have matching GENERIC results, do not misclassify as waiting_input
-    const mcpResultLine = JSON.stringify({
+    const permResultLine = JSON.stringify({
       step_index: 3,
       type: 'GENERIC',
       status: 'DONE',
-      content: '{"entities":[]}',
+      content: 'GRANTED',
     });
     fs.writeFileSync(
       transcriptPath,
-      `${plannerLine}\n${focusResultLine}\n${mcpResultLine}\n`,
+      `${plannerLine}\n${focusResultLine}\n${permResultLine}\n`,
       'utf8',
     );
     fs.utimesSync(transcriptPath, pastSec, pastSec);
@@ -871,10 +934,10 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     hub.store.ingestEvent({
       tool: 'antigravity',
       host: 'Mac-Mini',
-      sessionId: 'conv-parallel-mcp-approval',
+      sessionId: 'conv-parallel-custom-permission',
       event: 'PreInvocation',
       status: 'running',
-      title: '【tellme】MCP Approval',
+      title: '【tellme】Custom Permission',
       transcriptPath,
       timestamp: Date.now() + 1000,
     });

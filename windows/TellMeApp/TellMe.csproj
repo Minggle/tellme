@@ -12,9 +12,9 @@
     <Prefer32Bit>false</Prefer32Bit>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.0.13</Version>
-    <AssemblyVersion>0.0.13.0</AssemblyVersion>
-    <FileVersion>0.0.13.0</FileVersion>
+    <Version>0.0.14</Version>
+    <AssemblyVersion>0.0.14.0</AssemblyVersion>
+    <FileVersion>0.0.14.0</FileVersion>
     <Product>TellMe</Product>
     <Description>TellMe AI Session Monitor &amp; Notification Hub Client for Windows</Description>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>

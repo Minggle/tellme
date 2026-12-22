@@ -1740,16 +1740,6 @@ export function createTellMeServer(options = {}) {
   }
 
   const INSTANT_APPROVAL_TOOLS = new Set(['ask_question', 'ask_custom_permission']);
-  const NON_APPROVAL_TOOLS = new Set(['update_focus', 'update_steps']);
-  const LIKELY_APPROVAL_TOOLS = new Set([
-    'ask_question',
-    'ask_custom_permission',
-    'call_mcp_tool',
-    'run_command',
-    'write_file',
-    'edit_file',
-    'read_file',
-  ]);
 
   function unquoteTranscriptArg(val) {
     if (val === undefined || val === null) return '';
@@ -1808,24 +1798,16 @@ export function createTellMeServer(options = {}) {
 
   function pickPendingToolCall(toolCalls, completedCount) {
     if (!Array.isArray(toolCalls) || toolCalls.length === 0) return null;
-    if (toolCalls.length === 1) return toolCalls[0];
+    if (toolCalls.length === 1) {
+      return INSTANT_APPROVAL_TOOLS.has(String(toolCalls[0]?.name || '')) ? toolCalls[0] : null;
+    }
 
     const remaining = toolCalls.slice(Math.min(completedCount, toolCalls.length - 1));
-    const searchPools = [remaining, toolCalls];
-
-    for (const pool of searchPools) {
+    for (const pool of [remaining, toolCalls]) {
       const instant = pool.find((tc) => INSTANT_APPROVAL_TOOLS.has(String(tc?.name || '')));
       if (instant) return instant;
     }
-    for (const pool of searchPools) {
-      const likely = pool.find((tc) => LIKELY_APPROVAL_TOOLS.has(String(tc?.name || '')));
-      if (likely) return likely;
-    }
-    for (const pool of searchPools) {
-      const nonInternal = pool.find((tc) => !NON_APPROVAL_TOOLS.has(String(tc?.name || '')));
-      if (nonInternal) return nonInternal;
-    }
-    return remaining[0] || toolCalls[toolCalls.length - 1];
+    return null;
   }
 
   function detectPendingToolApproval(filePath, now) {
@@ -1841,8 +1823,9 @@ export function createTellMeServer(options = {}) {
       if (last.type === 'USER_INPUT' || isCompletedPlannerResponse(last)) return null;
 
       // Scan backwards to the latest PLANNER_RESPONSE in the current turn.
-      // When multiple tool calls run in parallel (e.g. update_focus + call_mcp_tool, or two read_file calls),
-      // fast tools finish and append GENERIC entries while the gated tool stays blocked on the approval dialog.
+      // Only detect explicit interactive prompt tools (ask_question / ask_custom_permission);
+      // never guess permission approval for ordinary tools (run_command, call_mcp_tool, file ops)
+      // because normal slow execution leaves transcript.jsonl quiet and causes false alerts.
       let plannerIdx = -1;
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i];
@@ -1874,9 +1857,6 @@ export function createTellMeServer(options = {}) {
 
       const tc = pickPendingToolCall(planner.tool_calls, completedToolResults);
       if (!tc) return null;
-
-      const minQuietMs = INSTANT_APPROVAL_TOOLS.has(String(tc.name || '')) ? 3_000 : 15_000;
-      if (quietMs < minQuietMs) return null;
 
       return formatToolApprovalDetail(tc);
     } catch {
@@ -2063,7 +2043,7 @@ export function createTellMeServer(options = {}) {
               }
             }
 
-            // 1) Detect pending Antigravity tool permission / ask_question approval
+            // 1) Detect pending Antigravity interactive prompt (ask_question / ask_custom_permission)
             if (
               (s.status === 'running' || s.status === 'idle') &&
               (s.tool === 'antigravity' || s.tool === 'agy')
