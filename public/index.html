@@ -14,6 +14,18 @@
   <link rel="stylesheet" href="./styles.css?v=0.0.8">
 </head>
 <body>
+  <script>
+    (function () {
+      var t = (new URLSearchParams(window.location.search).get('theme') || '').trim().toLowerCase();
+      if (t === 'dark' || t === 'light') {
+        document.body.dataset.theme = t;
+        var m = document.querySelector('meta[name="color-scheme"]');
+        if (m) m.setAttribute('content', t);
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute('content', t === 'dark' ? '#1C1C1E' : '#F4F6FA');
+      }
+    })();
+  </script>
   <div id="app" class="app-shell">
     <!-- Top Header -->
     <header class="topbar" aria-label="主控制栏">

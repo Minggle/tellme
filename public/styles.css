@@ -2140,3 +2140,272 @@ body.mode-apk .apk-keep-control {
     -webkit-line-clamp: 2;
   }
 }
+
+/* =========================================================
+   Dark Theme Override (?theme=dark / window.__tellmeSetTheme)
+   - Opt-in only; preserves Light Mode default across Web/PWA/macOS/Android
+   ========================================================= */
+body[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #1C1C1E;
+  --surface: #2C2C2E;
+  --surface-hover: #363639;
+  --surface-elevated: #323234;
+  --border: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.22);
+
+  --text-primary: #F5F5F7;
+  --text-secondary: #AEAEB2;
+  --text-muted: #8E8E93;
+
+  --state-waiting: #F59E0B;
+  --state-completed: #10B981;
+  --state-error: #EF4444;
+  --state-running: #3B82F6;
+  --state-idle: #64748B;
+}
+
+body[data-theme="dark"] .topbar {
+  background: rgba(28, 28, 30, 0.92);
+}
+
+body[data-theme="dark"].mode-apk .topbar {
+  background: #242426;
+}
+
+body[data-theme="dark"] .conn-pill[data-state="connected"] .conn-label {
+  color: #34D399;
+}
+
+body[data-theme="dark"] .chip-waiting.has-items {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+body[data-theme="dark"] .chip-completed.has-items {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.48);
+}
+
+body[data-theme="dark"] .chip-error.has-items {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.48);
+}
+
+body[data-theme="dark"] .chip-running.has-items {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.48);
+}
+
+body[data-theme="dark"] .select-control option {
+  background: #2C2C2E;
+  color: #F5F5F7;
+}
+
+body[data-theme="dark"] .btn-secondary[aria-pressed="true"] {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(59, 130, 246, 0.55);
+  color: #93C5FD;
+}
+
+body[data-theme="dark"] .btn-secondary.is-muted[aria-pressed="true"] {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #FCD34D;
+}
+
+body[data-theme="dark"] .notice-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #FDE68A;
+}
+
+body[data-theme="dark"] .tool-group-header {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+body[data-theme="dark"] .tool-badge {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+}
+
+body[data-theme="dark"] .group-unread-badge {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93C5FD;
+}
+
+body[data-theme="dark"] .group-unread-badge.has-waiting {
+  background: rgba(245, 158, 11, 0.24);
+  color: #FCD34D;
+}
+
+body[data-theme="dark"] .group-unread-badge.has-error {
+  background: rgba(239, 68, 68, 0.24);
+  color: #FCA5A5;
+}
+
+body[data-theme="dark"] .group-unread-badge.has-completed {
+  background: rgba(16, 185, 129, 0.24);
+  color: #6EE7B7;
+}
+
+body[data-theme="dark"] .session-banner {
+  border-bottom-color: rgba(100, 116, 139, 0.24);
+  background: linear-gradient(90deg, rgba(100, 116, 139, 0.22) 0%, rgba(100, 116, 139, 0.08) 55%, rgba(44, 44, 46, 0) 100%);
+}
+
+body[data-theme="dark"] .session-card[data-visual="waiting_input"] .session-banner {
+  border-bottom-color: rgba(245, 158, 11, 0.26);
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.28) 0%, rgba(245, 158, 11, 0.10) 55%, rgba(44, 44, 46, 0) 100%);
+}
+
+body[data-theme="dark"] .session-card[data-visual="completed_unread"] .session-banner {
+  border-bottom-color: rgba(16, 185, 129, 0.26);
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.28) 0%, rgba(16, 185, 129, 0.10) 55%, rgba(44, 44, 46, 0) 100%);
+}
+
+body[data-theme="dark"] .session-card[data-visual="error_unread"] .session-banner {
+  border-bottom-color: rgba(239, 68, 68, 0.26);
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.28) 0%, rgba(239, 68, 68, 0.10) 55%, rgba(44, 44, 46, 0) 100%);
+}
+
+body[data-theme="dark"] .session-card[data-visual="running"] .session-banner {
+  border-bottom-color: rgba(59, 130, 246, 0.26);
+  background: linear-gradient(90deg, rgba(59, 130, 246, 0.28) 0%, rgba(59, 130, 246, 0.10) 55%, rgba(44, 44, 46, 0) 100%);
+}
+
+body[data-theme="dark"] .os-badge-win {
+  color: #7DD3FC;
+  background: rgba(14, 165, 233, 0.18);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+body[data-theme="dark"] .os-badge-linux {
+  color: #FDBA74;
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.35);
+}
+
+body[data-theme="dark"] .os-badge-mac {
+  color: #C4B5FD;
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(167, 139, 250, 0.35);
+}
+
+body[data-theme="dark"] [data-visual="waiting_input"] .state-tag {
+  color: #FCD34D;
+  background: rgba(245, 158, 11, 0.22);
+}
+
+body[data-theme="dark"] [data-visual="completed_unread"] .state-tag {
+  color: #6EE7B7;
+  background: rgba(16, 185, 129, 0.22);
+}
+
+body[data-theme="dark"] [data-visual="error_unread"] .state-tag {
+  color: #FCA5A5;
+  background: rgba(239, 68, 68, 0.22);
+}
+
+body[data-theme="dark"] [data-visual="running"] .state-tag {
+  color: #93C5FD;
+  background: rgba(59, 130, 246, 0.22);
+}
+
+body[data-theme="dark"] .elapsed-badge {
+  color: #93C5FD;
+  background: rgba(59, 130, 246, 0.22);
+}
+
+body[data-theme="dark"] .meta-pill {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+body[data-theme="dark"] .meta-pill.model-pill {
+  color: #A5B4FC;
+  background: rgba(99, 102, 241, 0.2);
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
+body[data-theme="dark"] .focus-btn {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+body[data-theme="dark"] .dismiss-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+
+body[data-theme="dark"] .dismiss-btn:hover {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #FCA5A5;
+}
+
+body[data-theme="dark"] .pair-card {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+body[data-theme="dark"] .pair-title {
+  color: var(--text-primary);
+}
+
+body[data-theme="dark"] .pair-badge {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6EE7B7;
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
+body[data-theme="dark"] .qr-box,
+body[data-theme="dark"] .pair-qr-box,
+body[data-theme="dark"] .apk-dl-qr-box {
+  background: #FFFFFF;
+  padding: 10px;
+}
+
+body[data-theme="dark"] .qr-tab.active {
+  background: #3A3A3C;
+  color: var(--text-primary);
+}
+
+body[data-theme="dark"] .qr-subtab.active {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93C5FD;
+}
+
+body[data-theme="dark"] .bark-check-row {
+  color: var(--text-primary);
+}
+
+body[data-theme="dark"] .bark-input,
+body[data-theme="dark"] .token-input {
+  background: var(--bg);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+body[data-theme="dark"] .modal-backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+body[data-theme="dark"] .modal-card {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+body[data-theme="dark"] .mobile-dock {
+  background: rgba(28, 28, 30, 0.96);
+}
+
+body[data-theme="dark"] .toast {
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+}

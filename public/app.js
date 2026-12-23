@@ -373,6 +373,39 @@ if (urlToken) {
 const isMenubarMode = urlMode === 'menubar';
 const isEmbedPairMode = params.get('embed') === 'pair';
 const isApkMode = urlMode === 'apk' || typeof window.TellMeAndroid !== 'undefined';
+const urlTheme = (params.get('theme') || '').trim().toLowerCase();
+
+function applyTheme(theme) {
+  const normalized = theme === 'dark' ? 'dark' : 'light';
+  document.body.dataset.theme = normalized;
+  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+  if (colorSchemeMeta) {
+    colorSchemeMeta.setAttribute('content', normalized);
+  }
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute('content', normalized === 'dark' ? '#1C1C1E' : '#F4F6FA');
+  }
+  return normalized;
+}
+
+function notifyHost(payload) {
+  try {
+    if (window.webkit?.messageHandlers?.tellme?.postMessage) {
+      window.webkit.messageHandlers.tellme.postMessage(payload);
+    }
+  } catch {
+    // Ignore macOS WKWebView bridge errors
+  }
+  try {
+    if (window.chrome?.webview?.postMessage) {
+      window.chrome.webview.postMessage(payload);
+    }
+  } catch {
+    // Ignore Windows WebView2 bridge errors
+  }
+}
+
 if (isMenubarMode) {
   document.body.classList.add('mode-menubar');
 }
@@ -381,6 +414,9 @@ if (isEmbedPairMode) {
 }
 if (isApkMode) {
   document.body.classList.add('mode-apk');
+}
+if (urlTheme === 'dark' || urlTheme === 'light') {
+  applyTheme(urlTheme);
 }
 
 const savedViewRaw = safeStorageGet(STORAGE_KEYS.VIEW, '');
@@ -675,6 +711,20 @@ function updateWakeLockUI() {
 window.__tellmeSyncNative = () => {
   updateApkNativeUI();
   updateWakeLockUI();
+};
+
+window.__tellmeSetTheme = (theme) => {
+  applyTheme(String(theme || '').trim().toLowerCase());
+};
+
+window.__tellmeSetView = (view) => {
+  const next = String(view || '').trim().toLowerCase();
+  if (next !== 'grouped' && next !== 'flat' && next !== 'pair') return;
+  state.view = next;
+  if (next === 'grouped' || next === 'flat') {
+    safeStorageSet(STORAGE_KEYS.VIEW, next);
+  }
+  renderAll();
 };
 
 function showCapabilityNoticeIfNeeded() {
@@ -1341,12 +1391,8 @@ async function focusSessionWindow(sessionId) {
   }
 
   try {
-    if (isMenubarMode && window.webkit?.messageHandlers?.tellme) {
-      try {
-        window.webkit.messageHandlers.tellme.postMessage({ action: 'closePopover' });
-      } catch {
-        // Ignore bridge errors
-      }
+    if (isMenubarMode) {
+      notifyHost({ action: 'closePopover' });
     }
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/focus`, {
       method: 'POST',
@@ -2353,8 +2399,17 @@ els.tokenForm.addEventListener('submit', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (!els.qrModal.classList.contains('hidden')) closeQrModal();
-    if (!els.tokenModal.classList.contains('hidden')) closeTokenModal();
+    if (!els.qrModal.classList.contains('hidden')) {
+      closeQrModal();
+      return;
+    }
+    if (!els.tokenModal.classList.contains('hidden')) {
+      closeTokenModal();
+      return;
+    }
+    if (isMenubarMode) {
+      notifyHost({ action: 'closePopover' });
+    }
   }
 });
 

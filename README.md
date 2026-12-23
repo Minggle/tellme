@@ -275,7 +275,7 @@ npm start
 
 各平台打包与服务脚本：
 - **macOS 独立应用与 DMG**：`bash menubar/build-app.sh`（输出 `dist/TellMe-macOS.dmg`，加 `--install` 可直接覆盖安装到 `/Applications/TellMe.app`）；若以源码 + `launchd` 模式托管，可执行 `bash launchd/install-service.sh` / `bash launchd/uninstall-service.sh`（勿与 `/Applications/TellMe.app` 同时运行）。
-- **Windows 托盘脚本与自启**：见 `windows/install-startup.ps1`、`windows/uninstall-startup.ps1` 与 `windows/installer/TellMe.iss`。
+- **Windows 客户端与安装**：使用 `windows/installer/TellMe.iss` 构建安装包（开机自启可在安装向导或 `TellMe.exe` 右键「设置…」中切换）。
 - **Android APK**：见 [android/README.md](./android/README.md)。
 
 <details>

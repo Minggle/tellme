@@ -97,13 +97,18 @@ Name: "autostart"; Description: "开机自动启动 TellMe（Hub 后端 + 桌面
 Name: "installadapters"; Description: "自动安装本机 AI 工具适配器（Claude / Antigravity / Codex，自动备份原配置）"; GroupDescription: "附加选项："
 
 [InstallDelete]
-; Remove legacy root-level single-file TellMe.exe, old client runtime files, and legacy VBS startup shortcuts
+; Remove legacy root-level single-file TellMe.exe, old client runtime files, and legacy VBS/PS1 scripts
 Type: files; Name: "{app}\TellMe.exe"
 Type: filesandordirs; Name: "{app}\client"
 Type: files; Name: "{userstartup}\TellMe.lnk"
 Type: files; Name: "{userstartup}\TellMe-Hub.lnk"
 Type: files; Name: "{userstartup}\TellMe-Tray.lnk"
 Type: files; Name: "{userstartup}\TellMe-NotifyWatcher.lnk"
+Type: files; Name: "{app}\windows\TellMeTray.ps1"
+Type: files; Name: "{app}\windows\launch-tellme-suite.vbs"
+Type: files; Name: "{app}\windows\start-hidden.vbs"
+Type: files; Name: "{app}\windows\install-startup.ps1"
+Type: files; Name: "{app}\windows\uninstall-startup.ps1"
 
 [UninstallDelete]
 Type: files; Name: "{userstartup}\TellMe.lnk"
@@ -127,13 +132,8 @@ Source: "..\..\src\*"; DestDir: "{app}\src"; Flags: ignoreversion recursesubdirs
 Source: "..\..\public\*"; DestDir: "{app}\public"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; AI tool adapters & DSH plugin
 Source: "..\..\adapters\*"; DestDir: "{app}\adapters"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Windows helper scripts (kept for manual/CLI use; not invoked during install/uninstall)
-Source: "..\launch-tellme-suite.vbs"; DestDir: "{app}\windows"; Flags: ignoreversion
-Source: "..\start-hidden.vbs"; DestDir: "{app}\windows"; Flags: ignoreversion
+; Windows notification watcher & app icon
 Source: "..\win-notify-watcher.ps1"; DestDir: "{app}\windows"; Flags: ignoreversion
-Source: "..\TellMeTray.ps1"; DestDir: "{app}\windows"; Flags: ignoreversion
-Source: "..\install-startup.ps1"; DestDir: "{app}\windows"; Flags: ignoreversion
-Source: "..\uninstall-startup.ps1"; DestDir: "{app}\windows"; Flags: ignoreversion
 Source: "..\TellMeApp\app.ico"; DestDir: "{app}\windows\TellMeApp"; Flags: ignoreversion
 
 [Icons]
