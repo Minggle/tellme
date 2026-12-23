@@ -722,7 +722,7 @@ internal static class SessionFormatters
         {
             return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
-        return "0.0.15";
+        return "0.0.16";
     }
 
     public static string GetAppBuildTimeString()

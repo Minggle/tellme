@@ -2,7 +2,7 @@
 ; Bundles: TellMe.exe (Tray + Floating Pill) + Node.js Hub (src/) + Light Web/PWA UI (public/) + AI Adapters (adapters/).
 
 #define MyAppName "TellMe"
-#define MyAppVersion "0.0.15"
+#define MyAppVersion "0.0.16"
 #define MyAppPublisher "Minggle"
 #define MyAppURL "https://github.com/Minggle/tellme"
 #define MyAppExeName "TellMe.exe"
