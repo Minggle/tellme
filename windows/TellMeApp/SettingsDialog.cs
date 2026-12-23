@@ -1101,13 +1101,13 @@ internal sealed class SettingsDialog : Form
 
     protected override void Dispose(bool disposing)
     {
+        base.Dispose(disposing);
         if (disposing)
         {
             _baseFont.Dispose();
             _boldFont.Dispose();
             _monoFont.Dispose();
         }
-        base.Dispose(disposing);
     }
 }
 
@@ -1489,11 +1489,11 @@ internal sealed class AboutDialog : Form
 
     protected override void Dispose(bool disposing)
     {
+        base.Dispose(disposing);
         if (disposing)
         {
             _baseFont.Dispose();
             _titleFont.Dispose();
         }
-        base.Dispose(disposing);
     }
 }

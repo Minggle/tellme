@@ -29,6 +29,7 @@ internal sealed class FlyoutForm : Form
     private bool _webFailed;
     private bool _allowRealClose;
     private uint _dpi = 96;
+    private uint _appliedFontDpi;
     private Rectangle _lastAnchorRect;
     private string _lastFallbackDetail = "";
 
@@ -54,6 +55,7 @@ internal sealed class FlyoutForm : Form
     private Font? _fallbackTitleFont;
     private Font? _fallbackBodyFont;
     private Font? _fallbackBtnFont;
+    private readonly List<Font> _retiredFonts = new();
     private WebView2? _webView;
 
     public event Action? RequestOpenSettings;
@@ -790,53 +792,68 @@ internal sealed class FlyoutForm : Form
         var dotSize = ScalePx(9);
         _statusDotPanel.Size = new Size(dotSize, dotSize);
 
-        var headerFontPx = Math.Max(11f, 9f * (96f / 72f) * (_dpi / 96f));
-        var btnFontPx = Math.Max(10.5f, 8.5f * (96f / 72f) * (_dpi / 96f));
-        var titleFontPx = Math.Max(14f, 11.5f * (96f / 72f) * (_dpi / 96f));
-        var bodyFontPx = Math.Max(11.5f, 9.2f * (96f / 72f) * (_dpi / 96f));
-
-        try
+        // Recreate fonts ONLY when DPI actually changed — in net48 Control.set_Font skips
+        // replacement when oldFont.Equals(newFont) is true, so eagerly disposing oldFont
+        // leaves controls holding a disposed Font (nativeFont == 0) causing ArgumentException
+        // in MeasureString / OnPaint / Font.get_SizeInPoints().
+        if (_appliedFontDpi != _dpi || _statusFont is null || _headerBtnFont is null)
         {
-            var oldStatusFont = _statusFont;
-            var oldHeaderBtnFont = _headerBtnFont;
-            var oldFallbackTitleFont = _fallbackTitleFont;
-            var oldFallbackBodyFont = _fallbackBodyFont;
-            var oldFallbackBtnFont = _fallbackBtnFont;
+            var headerFontPx = Math.Max(11f, 9f * (96f / 72f) * (_dpi / 96f));
+            var btnFontPx = Math.Max(10.5f, 8.5f * (96f / 72f) * (_dpi / 96f));
+            var titleFontPx = Math.Max(14f, 11.5f * (96f / 72f) * (_dpi / 96f));
+            var bodyFontPx = Math.Max(11.5f, 9.2f * (96f / 72f) * (_dpi / 96f));
 
-            _statusFont = new Font("Segoe UI", headerFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-            _headerBtnFont = new Font("Segoe UI", btnFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
-            _statusLabel.Font = _statusFont;
-            foreach (var btn in new[] { _pairBtn, _webBtn, _settingsBtn, _pinBtn, _closeBtn })
+            try
             {
-                btn.Font = _headerBtnFont;
-                btn.Height = ScalePx(24);
-                btn.Padding = new Padding(ScalePx(5), 0, ScalePx(5), 0);
-                btn.Margin = new Padding(ScalePx(2), 0, 0, 0);
-            }
-            _closeBtn.AutoSize = false;
-            _closeBtn.Width = ScalePx(26);
-            _closeBtn.Padding = Padding.Empty;
+                var nextStatus = new Font("Segoe UI", headerFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
+                var nextHeaderBtn = new Font("Segoe UI", btnFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+                var nextFallbackTitle = new Font("Segoe UI", titleFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
+                var nextFallbackBody = new Font("Segoe UI", bodyFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+                var nextFallbackBtn = new Font("Segoe UI", bodyFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
 
-            _fallbackTitleFont = new Font("Segoe UI", titleFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-            _fallbackBodyFont = new Font("Segoe UI", bodyFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fallbackBtnFont = new Font("Segoe UI", bodyFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
-            _fallbackTitleLabel.Font = _fallbackTitleFont;
-            _fallbackCountsLabel.Font = _fallbackBodyFont;
-            _fallbackDetailLabel.Font = _fallbackBodyFont;
-            foreach (var btn in new[] { _fallbackDashboardBtn, _fallbackDownloadBtn, _fallbackRetryBtn })
-            {
-                btn.Font = _fallbackBtnFont;
-                btn.Size = new Size(ScalePx(200), ScalePx(32));
-                btn.Margin = new Padding(0, 0, 0, ScalePx(8));
-            }
+                RetireFont(_statusFont);
+                RetireFont(_headerBtnFont);
+                RetireFont(_fallbackTitleFont);
+                RetireFont(_fallbackBodyFont);
+                RetireFont(_fallbackBtnFont);
 
-            oldStatusFont?.Dispose();
-            oldHeaderBtnFont?.Dispose();
-            oldFallbackTitleFont?.Dispose();
-            oldFallbackBodyFont?.Dispose();
-            oldFallbackBtnFont?.Dispose();
+                _statusFont = nextStatus;
+                _headerBtnFont = nextHeaderBtn;
+                _fallbackTitleFont = nextFallbackTitle;
+                _fallbackBodyFont = nextFallbackBody;
+                _fallbackBtnFont = nextFallbackBtn;
+
+                _statusLabel.Font = _statusFont;
+                foreach (var btn in new[] { _pairBtn, _webBtn, _settingsBtn, _pinBtn, _closeBtn })
+                {
+                    btn.Font = _headerBtnFont;
+                }
+                _fallbackTitleLabel.Font = _fallbackTitleFont;
+                _fallbackCountsLabel.Font = _fallbackBodyFont;
+                _fallbackDetailLabel.Font = _fallbackBodyFont;
+                foreach (var btn in new[] { _fallbackDashboardBtn, _fallbackDownloadBtn, _fallbackRetryBtn })
+                {
+                    btn.Font = _fallbackBtnFont;
+                }
+                _appliedFontDpi = _dpi;
+            }
+            catch { }
         }
-        catch { }
+
+        foreach (var btn in new[] { _pairBtn, _webBtn, _settingsBtn, _pinBtn, _closeBtn })
+        {
+            btn.Height = ScalePx(24);
+            btn.Padding = new Padding(ScalePx(5), 0, ScalePx(5), 0);
+            btn.Margin = new Padding(ScalePx(2), 0, 0, 0);
+        }
+        _closeBtn.AutoSize = false;
+        _closeBtn.Width = ScalePx(26);
+        _closeBtn.Padding = Padding.Empty;
+        foreach (var btn in new[] { _fallbackDashboardBtn, _fallbackDownloadBtn, _fallbackRetryBtn })
+        {
+            btn.Size = new Size(ScalePx(200), ScalePx(32));
+            btn.Margin = new Padding(0, 0, 0, ScalePx(8));
+        }
 
         _fallbackPanel.Padding = new Padding(ScalePx(20));
         _fallbackTitleLabel.Height = ScalePx(32);
@@ -844,6 +861,11 @@ internal sealed class FlyoutForm : Form
         _fallbackDetailLabel.Height = ScalePx(56);
 
         LayoutHeaderLeft();
+    }
+
+    private void RetireFont(Font? font)
+    {
+        if (font is not null) _retiredFonts.Add(font);
     }
 
     private void LayoutHeaderLeft()
@@ -958,6 +980,10 @@ internal sealed class FlyoutForm : Form
                 try { _webView.Dispose(); } catch { }
                 _webView = null;
             }
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
             _statusFont?.Dispose();
             _headerBtnFont?.Dispose();
             _fallbackTitleFont?.Dispose();
@@ -968,7 +994,11 @@ internal sealed class FlyoutForm : Form
             _fallbackTitleFont = null;
             _fallbackBodyFont = null;
             _fallbackBtnFont = null;
+            foreach (var rf in _retiredFonts)
+            {
+                try { rf.Dispose(); } catch { }
+            }
+            _retiredFonts.Clear();
         }
-        base.Dispose(disposing);
     }
 }
