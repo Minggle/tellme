@@ -12,14 +12,14 @@ internal sealed class AmbientWidgetForm : Form
 {
     private const int GwlExStyle = NativeMethods.GWL_EXSTYLE;
     private const uint SwpFrameChanged = 0x0020;
-    private const int ZOrderWatchdogIntervalMs = 1500;
+    private const int ZOrderWatchdogIntervalMs = 250;
     private const int HoverPollIntervalMs = 50;
     private const int AnimationIntervalMs = 70; // ~14 fps when active; stopped when idle
     private const int EdgeMarginLogical = 8;
     private const int SnapThresholdLogical = 28;
     private const int ShadowPadLogical = 4;
     private const int CollapseSliverLogical = 8;
-    private const int MinHitAlpha = 10;
+    private const int MinHitAlpha = 1;
 
     private readonly DragHoverStateMachine _fsm = new();
     private readonly System.Windows.Forms.Timer _hoverTimer;
@@ -203,6 +203,7 @@ internal sealed class AmbientWidgetForm : Form
     {
         if (_disposing || IsDisposed) return;
         _lastFgHwnd = fgHwnd;
+        var prevShell = _suppressedByShell;
         _suppressedByShell = ShellFlyoutDetector.IsShellFlyoutActive(fgHwnd);
         var prevFullscreen = _suppressedByFullscreen;
         _suppressedByFullscreen = _prefs.FullscreenAutoHide
@@ -211,6 +212,10 @@ internal sealed class AmbientWidgetForm : Form
         if (prevFullscreen != _suppressedByFullscreen)
         {
             EnsureShownOrHidden();
+        }
+        else if (prevShell && !_suppressedByShell)
+        {
+            ReassertZOrderIfAllowed();
         }
         SyncAnimationTimer();
     }
@@ -224,8 +229,22 @@ internal sealed class AmbientWidgetForm : Form
         {
             _mouseLeavePendingAfterHover = false;
         }
+        else
+        {
+            // Re-sync hover flag in case WM_MOUSELEAVE was swallowed while Flyout was open.
+            var anchor = GetAnchorScreenBounds();
+            if (anchor.Width > 0 && anchor.Height > 0)
+            {
+                anchor.Inflate(2, 2);
+                if (!anchor.Contains(Cursor.Position))
+                {
+                    _hovered = false;
+                    _fsm.OnPointerLeave();
+                }
+            }
+        }
         SyncAnimationTimer();
-        if (Visible && IsHandleCreated && _prefs.Mode == DisplayMode.FloatingCapsule)
+        if (Visible && IsHandleCreated)
         {
             RenderLayered();
         }
@@ -247,19 +266,49 @@ internal sealed class AmbientWidgetForm : Form
     public void ReassertZOrderIfAllowed()
     {
         if (_disposing || IsDisposed || !IsHandleCreated || !Visible) return;
-        if (_suppressedByShell || _suppressedByFullscreen || _isDragging) return;
+        if (_isDragging) return;
 
+        // 1) Hover-stuck self-heal: clear hover wash if cursor left without firing WM_MOUSELEAVE.
+        if (_hovered && !_flyoutVisible)
+        {
+            var anchor = GetAnchorScreenBounds();
+            if (anchor.Width > 0 && anchor.Height > 0)
+            {
+                anchor.Inflate(2, 2);
+                if (!anchor.Contains(Cursor.Position))
+                {
+                    _hovered = false;
+                    _fsm.OnPointerLeave();
+                    SyncAnimationTimer();
+                    RenderLayered();
+                }
+            }
+        }
+
+        // 2) Always re-check live foreground so _suppressedByShell can NEVER get stuck true.
         var fg = NativeMethods.GetForegroundWindow();
         if (ShellFlyoutDetector.IsShellFlyoutActive(fg))
         {
             _suppressedByShell = true;
             return;
         }
+        _suppressedByShell = false;
+
         if (_prefs.FullscreenAutoHide && ShellFlyoutDetector.IsFullscreenActive(fg, GetRelevantMonitorBounds()))
         {
             _suppressedByFullscreen = true;
             EnsureShownOrHidden();
             return;
+        }
+        _suppressedByFullscreen = false;
+
+        // 3) Avoid redundant SetWindowPos in TaskbarCompact unless Shell_TrayWnd actually jumped above us.
+        if (_prefs.Mode == DisplayMode.TaskbarCompact && _lastSnapshot.TrayHwnd != IntPtr.Zero)
+        {
+            if (!IsWindowAbove(Handle, _lastSnapshot.TrayHwnd))
+            {
+                return;
+            }
         }
 
         NativeMethods.SetWindowPos(
@@ -270,6 +319,19 @@ internal sealed class AmbientWidgetForm : Form
             | NativeMethods.SWP_NOSIZE
             | NativeMethods.SWP_NOMOVE
             | NativeMethods.SWP_NOREDRAW);
+    }
+
+    private static bool IsWindowAbove(IntPtr self, IntPtr maybeAbove)
+    {
+        if (self == IntPtr.Zero || maybeAbove == IntPtr.Zero) return false;
+        var cur = self;
+        for (int i = 0; i < 256; i++)
+        {
+            cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDPREV);
+            if (cur == IntPtr.Zero) return false;
+            if (cur == maybeAbove) return true;
+        }
+        return false;
     }
 
     public Rectangle GetAnchorScreenBounds()
@@ -630,9 +692,10 @@ internal sealed class AmbientWidgetForm : Form
 
         if (isTaskbar)
         {
-            // Fill the ENTIRE clickable taskbar slot area with alpha >= 10 so clicks between dots always hit
+            // Virtually invisible hit-fill (alpha=1) across entire slot so clicks between dots hit cleanly
+            // without drawing a faint rectangular halo around the rounded hover pill.
             var fullHitRect = new Rectangle(0, 0, size.Width, size.Height);
-            using (var hitBrush = new SolidBrush(Color.FromArgb(MinHitAlpha, 128, 128, 128)))
+            using (var hitBrush = new SolidBrush(Color.FromArgb(MinHitAlpha, 0, 0, 0)))
             {
                 g.FillRectangle(hitBrush, fullHitRect);
             }
@@ -641,11 +704,11 @@ internal sealed class AmbientWidgetForm : Form
             {
                 using var path = CreateRoundedRect(pillRect, cornerRadius);
                 var hoverColor = tokens.IsLight
-                    ? Color.FromArgb(30, 0, 0, 0)
-                    : Color.FromArgb(36, 255, 255, 255);
-                var borderColor = tokens.IsLight
-                    ? Color.FromArgb(26, 0, 0, 0)
+                    ? Color.FromArgb(16, 0, 0, 0)
                     : Color.FromArgb(30, 255, 255, 255);
+                var borderColor = tokens.IsLight
+                    ? Color.FromArgb(18, 0, 0, 0)
+                    : Color.FromArgb(24, 255, 255, 255);
                 using var brush = new SolidBrush(hoverColor);
                 using var pen = new Pen(borderColor, 1f);
                 g.FillPath(brush, path);

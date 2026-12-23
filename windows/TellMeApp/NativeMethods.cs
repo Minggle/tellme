@@ -11,6 +11,7 @@ internal static class NativeMethods
     public const int WS_CHILD = 0x40000000;
 
     public const int WS_EX_TOPMOST = 0x00000008;
+    public const uint GW_HWNDPREV = 3;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_APPWINDOW = 0x00040000;
@@ -330,6 +331,9 @@ internal static class NativeMethods
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
     public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
     [DllImport("user32.dll")]
@@ -398,11 +402,20 @@ internal static class ShellFlyoutDetector
 {
     private static readonly HashSet<string> FlyoutClasses = new(StringComparer.Ordinal)
     {
-        "Windows.UI.Core.CoreWindow",
         "XamlExplorerHostIslandWindow",
         "TopLevelWindowForOverflowXamlIsland",
         "NotifyIconOverflowWindow",
         "#32768",
+    };
+
+    private static readonly HashSet<string> ShellFlyoutProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "StartMenuExperienceHost",
+        "SearchHost",
+        "SearchApp",
+        "ShellExperienceHost",
+        "LockApp",
+        "explorer",
     };
 
     private static readonly HashSet<string> DesktopShellClasses = new(StringComparer.Ordinal)
@@ -416,9 +429,30 @@ internal static class ShellFlyoutDetector
 
     public static bool IsShellFlyoutActive(IntPtr fgHwnd)
     {
-        if (fgHwnd == IntPtr.Zero) return false;
+        if (fgHwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(fgHwnd)) return false;
         var cls = NativeMethods.GetWindowClassName(fgHwnd);
-        return FlyoutClasses.Contains(cls);
+        if (FlyoutClasses.Contains(cls)) return true;
+
+        // Only treat CoreWindow as a shell flyout when it is a TOPMOST window owned by a Windows
+        // shell host (Start/Search/Quick Settings). Normal UWP apps (Settings, Photos, Store, etc.)
+        // also use Windows.UI.Core.CoreWindow and must NEVER suppress the taskbar overlay.
+        if (string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.Ordinal))
+        {
+            var ex = NativeMethods.GetWindowLong(fgHwnd, NativeMethods.GWL_EXSTYLE);
+            if ((ex & NativeMethods.WS_EX_TOPMOST) == 0) return false;
+            try
+            {
+                NativeMethods.GetWindowThreadProcessId(fgHwnd, out var pid);
+                if (pid == 0) return false;
+                using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                return ShellFlyoutProcesses.Contains(proc.ProcessName);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
     }
 
     public static bool IsFullscreenActive(IntPtr fgHwnd, Rectangle monitorBounds)
@@ -429,11 +463,12 @@ internal static class ShellFlyoutDetector
             if (NativeMethods.SHQueryUserNotificationState(out var state) == 0)
             {
                 if (state == NativeMethods.QUERY_USER_NOTIFICATION_STATE.QUNS_RUNNING_D3D_FULL_SCREEN ||
-                    state == NativeMethods.QUERY_USER_NOTIFICATION_STATE.QUNS_BUSY ||
                     state == NativeMethods.QUERY_USER_NOTIFICATION_STATE.QUNS_PRESENTATION_MODE)
                 {
                     return true;
                 }
+                // Intentionally fall through to foreground-rect check on QUNS_BUSY to avoid
+                // false hides on transient non-fullscreen shell/desktop states.
             }
         }
         catch { }
