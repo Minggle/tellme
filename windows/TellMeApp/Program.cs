@@ -279,6 +279,11 @@ internal sealed class TellMeApplicationContext : ApplicationContext
             if (_exiting) return;
             _widget.NotifyShellForeground(fgHwnd);
         };
+        _taskbarProbe.ZOrderDirty += () =>
+        {
+            if (_exiting) return;
+            _widget.ReassertZOrderIfAllowed();
+        };
 
         // AmbientWidgetForm events
         _widget.RequestShowFlyout += openedByHover =>
@@ -532,7 +537,19 @@ internal sealed class TellMeApplicationContext : ApplicationContext
         if (_widget.Visible)
         {
             var r = _widget.GetAnchorScreenBounds();
-            if (r.Width > 0 && r.Height > 0) return r;
+            if (r.Width > 0 && r.Height > 0)
+            {
+                if (_prefs.Mode == DisplayMode.TaskbarCompact &&
+                    _latestSnapshot.Valid &&
+                    !_latestSnapshot.IsVertical &&
+                    _latestSnapshot.TaskbarRect.Height > 0 &&
+                    _latestSnapshot.Edge == TaskbarEdge.Bottom)
+                {
+                    var top = Math.Min(r.Top, _latestSnapshot.TaskbarRect.Top);
+                    return new Rectangle(r.Left, top, r.Width, Math.Max(r.Bottom - top, _latestSnapshot.TaskbarRect.Height));
+                }
+                return r;
+            }
         }
         return GetTrayOrFallbackAnchor();
     }

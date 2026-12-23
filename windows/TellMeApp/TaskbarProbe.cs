@@ -89,15 +89,19 @@ namespace TellMeApp
         private uint _hookedExplorerPid;
         private int _hookThreadId;
         private IntPtr _fgHook;
+        private IntPtr _menuCapHook;
         private IntPtr _showHideHook;
         private IntPtr _locHook;
+        private IntPtr _reorderHook;
 
         // Strong references prevent GC collection while unmanaged user32 holds callbacks
         private Native.WinEventDelegate? _fgProc;
+        private Native.WinEventDelegate? _menuCapProc;
         private Native.WinEventDelegate? _explorerProc;
 
         public event Action<TaskbarSnapshot>? SnapshotUpdated;
         public event Action<IntPtr>? ForegroundChanged;
+        public event Action? ZOrderDirty;
 
         public TaskbarSnapshot Latest
         {
@@ -263,6 +267,7 @@ namespace TellMeApp
 
             _hookThreadId = Native.GetCurrentThreadId();
             _fgProc ??= OnForegroundWinEvent;
+            _menuCapProc ??= OnMenuOrCaptureWinEvent;
             _explorerProc ??= OnExplorerWinEvent;
 
             // Install foreground hook once
@@ -278,8 +283,20 @@ namespace TellMeApp
                     Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
             }
 
+            if (_menuCapHook == IntPtr.Zero)
+            {
+                _menuCapHook = Native.SetWinEventHook(
+                    Native.EVENT_SYSTEM_MENUPOPUPEND,
+                    Native.EVENT_SYSTEM_CAPTUREEND,
+                    IntPtr.Zero,
+                    _menuCapProc,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+            }
+
             // Re-scope Explorer hooks only when Explorer PID changes or hooks are missing
-            if (explorerPid != 0 && (explorerPid != _hookedExplorerPid || _showHideHook == IntPtr.Zero || _locHook == IntPtr.Zero))
+            if (explorerPid != 0 && (explorerPid != _hookedExplorerPid || _showHideHook == IntPtr.Zero || _locHook == IntPtr.Zero || _reorderHook == IntPtr.Zero))
             {
                 UnhookExplorerHooks();
                 _hookedExplorerPid = explorerPid;
@@ -301,6 +318,15 @@ namespace TellMeApp
                     explorerPid,
                     0,
                     Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+
+                _reorderHook = Native.SetWinEventHook(
+                    Native.EVENT_OBJECT_REORDER,
+                    Native.EVENT_OBJECT_REORDER,
+                    IntPtr.Zero,
+                    _explorerProc,
+                    explorerPid,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
             }
         }
 
@@ -316,6 +342,11 @@ namespace TellMeApp
                 Native.UnhookWinEvent(_locHook);
                 _locHook = IntPtr.Zero;
             }
+            if (_reorderHook != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(_reorderHook);
+                _reorderHook = IntPtr.Zero;
+            }
             _hookedExplorerPid = 0;
         }
 
@@ -325,6 +356,11 @@ namespace TellMeApp
             {
                 Native.UnhookWinEvent(_fgHook);
                 _fgHook = IntPtr.Zero;
+            }
+            if (_menuCapHook != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(_menuCapHook);
+                _menuCapHook = IntPtr.Zero;
             }
             UnhookExplorerHooks();
         }
@@ -342,6 +378,25 @@ namespace TellMeApp
             try
             {
                 ForegroundChanged?.Invoke(hwnd);
+            }
+            catch
+            {
+            }
+        }
+
+        private void OnMenuOrCaptureWinEvent(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint dwEventThread,
+            uint dwmsEventTime)
+        {
+            if (_disposed || _stopRequested) return;
+            try
+            {
+                ZOrderDirty?.Invoke();
             }
             catch
             {
@@ -366,8 +421,19 @@ namespace TellMeApp
                 return;
             }
 
+            if (eventType == Native.EVENT_OBJECT_REORDER)
+            {
+                if (hwnd == trayHwnd || Native.IsChild(trayHwnd, hwnd))
+                {
+                    try { ZOrderDirty?.Invoke(); } catch { }
+                    RequestRefresh(180);
+                }
+                return;
+            }
+
             if (hwnd == trayHwnd || Native.IsChild(trayHwnd, hwnd))
             {
+                try { ZOrderDirty?.Invoke(); } catch { }
                 RequestRefresh(180);
             }
         }
@@ -1237,8 +1303,11 @@ namespace TellMeApp
             public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
             public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+            public const uint EVENT_SYSTEM_MENUPOPUPEND = 0x0007;
+            public const uint EVENT_SYSTEM_CAPTUREEND = 0x0009;
             public const uint EVENT_OBJECT_SHOW = 0x8002;
             public const uint EVENT_OBJECT_HIDE = 0x8003;
+            public const uint EVENT_OBJECT_REORDER = 0x8004;
             public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
             public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
             public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;

@@ -1407,6 +1407,15 @@ body.mode-menubar .seg-btn {
   font-size: 11px;
 }
 
+body.mode-menubar .seg-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgba(0, 122, 255, 0.55);
+}
+
+body.mode-menubar .seg-btn.active:focus-visible {
+  box-shadow: none;
+}
+
 body.mode-menubar .select-control {
   padding: 3px 6px;
   min-height: 24px;

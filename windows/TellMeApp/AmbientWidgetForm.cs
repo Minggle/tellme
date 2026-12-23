@@ -12,7 +12,7 @@ internal sealed class AmbientWidgetForm : Form
 {
     private const int GwlExStyle = NativeMethods.GWL_EXSTYLE;
     private const uint SwpFrameChanged = 0x0020;
-    private const int ZOrderWatchdogIntervalMs = 250;
+    private const int ZOrderWatchdogIntervalMs = 100;
     private const int HoverPollIntervalMs = 50;
     private const int AnimationIntervalMs = 70; // ~14 fps when active; stopped when idle
     private const int EdgeMarginLogical = 8;
@@ -213,7 +213,7 @@ internal sealed class AmbientWidgetForm : Form
         {
             EnsureShownOrHidden();
         }
-        else if (prevShell && !_suppressedByShell)
+        else if (!_suppressedByShell && !_suppressedByFullscreen)
         {
             ReassertZOrderIfAllowed();
         }
@@ -811,8 +811,8 @@ internal sealed class AmbientWidgetForm : Form
         {
             var chip = items[i];
             var active = chip.Count > 0;
-            var dotAlpha = ScaleAlpha(active ? 255 : 95, contentScale, minAlpha: 24);
-            var textAlpha = ScaleAlpha(active ? 255 : 115, contentScale, minAlpha: 28);
+            var dotAlpha = ScaleAlpha(active ? 255 : 185, contentScale, minAlpha: 48);
+            var textAlpha = ScaleAlpha(active ? 255 : 205, contentScale, minAlpha: 56);
 
             // Breathing pulse halo for waiting_input > 0
             if (chip.Priority == 1 && active && _prefs.BreathPulseEnabled && !_suppressedByFullscreen)
