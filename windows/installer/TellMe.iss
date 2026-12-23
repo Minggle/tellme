@@ -1,8 +1,8 @@
 ﻿; TellMe All-in-One Windows Installer (Inno Setup 6)
-; Bundles: TellMe.exe (Tray + Floating Pill) + Node.js Hub (src/) + Light Web/PWA UI (public/) + AI Adapters (adapters/) + Windows Watcher scripts.
+; Bundles: TellMe.exe (Tray + Floating Pill) + Node.js Hub (src/) + Light Web/PWA UI (public/) + AI Adapters (adapters/).
 
 #define MyAppName "TellMe"
-#define MyAppVersion "0.0.14"
+#define MyAppVersion "0.0.15"
 #define MyAppPublisher "Minggle"
 #define MyAppURL "https://github.com/Minggle/tellme"
 #define MyAppExeName "TellMe.exe"
@@ -28,7 +28,8 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=no
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -54,7 +55,7 @@ ButtonNewFolder=新建文件夹(&M)
 ClickNext=点击「下一步」继续，或点击「取消」退出安装程序。
 BeveledLabel=TellMe AI 会话监控与通知聚合中心
 WelcomeLabel1=欢迎使用 [name] 安装向导
-WelcomeLabel2=即将安装 [name/ver]（包含 Hub 后端、浅色 Web 看板、AI 工具适配器与桌面悬浮条）。%n%n如已安装旧版，安装程序将自动静默关闭旧进程并平滑覆盖升级。
+WelcomeLabel2=即将安装 [name/ver]（包含 Hub 后端、浅色 Web 看板、AI 工具适配器与桌面悬浮条）。%n%n如已安装旧版，安装程序将自动优雅关闭旧进程并平滑覆盖升级。
 WizardSelectDir=选择安装位置
 SelectDirDesc=您想将 [name] 安装在什么位置？
 SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹中。
@@ -92,13 +93,26 @@ InstallModeAllUsers=为所有用户安装（需要管理员权限）(&A)
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："
-Name: "autostart"; Description: "开机自动启动全部服务（Hub 后端 + 桌面悬浮条 + 通知监听）"; GroupDescription: "附加选项："
+Name: "autostart"; Description: "开机自动启动 TellMe（Hub 后端 + 桌面悬浮条 + 托盘）"; GroupDescription: "附加选项："
 Name: "installadapters"; Description: "自动安装本机 AI 工具适配器（Claude / Antigravity / Codex，自动备份原配置）"; GroupDescription: "附加选项："
 
 [InstallDelete]
-; Remove legacy root-level single-file TellMe.exe and old .NET 8 self-contained runtime files when upgrading
+; Remove legacy root-level single-file TellMe.exe, old client runtime files, and legacy VBS startup shortcuts
 Type: files; Name: "{app}\TellMe.exe"
 Type: filesandordirs; Name: "{app}\client"
+Type: files; Name: "{userstartup}\TellMe.lnk"
+Type: files; Name: "{userstartup}\TellMe-Hub.lnk"
+Type: files; Name: "{userstartup}\TellMe-Tray.lnk"
+Type: files; Name: "{userstartup}\TellMe-NotifyWatcher.lnk"
+
+[UninstallDelete]
+Type: files; Name: "{userstartup}\TellMe.lnk"
+Type: files; Name: "{userstartup}\TellMe-Hub.lnk"
+Type: files; Name: "{userstartup}\TellMe-Tray.lnk"
+Type: files; Name: "{userstartup}\TellMe-NotifyWatcher.lnk"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TellMe"; ValueData: """{app}\client\TellMe.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Files]
 ; Lightweight .NET Framework 4.8 tray & floating widget client (uses built-in Windows runtime, compressed by Inno Setup LZMA2)
@@ -113,7 +127,7 @@ Source: "..\..\src\*"; DestDir: "{app}\src"; Flags: ignoreversion recursesubdirs
 Source: "..\..\public\*"; DestDir: "{app}\public"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; AI tool adapters & DSH plugin
 Source: "..\..\adapters\*"; DestDir: "{app}\adapters"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Windows launchers, watcher & tray scripts
+; Windows helper scripts (kept for manual/CLI use; not invoked during install/uninstall)
 Source: "..\launch-tellme-suite.vbs"; DestDir: "{app}\windows"; Flags: ignoreversion
 Source: "..\start-hidden.vbs"; DestDir: "{app}\windows"; Flags: ignoreversion
 Source: "..\win-notify-watcher.ps1"; DestDir: "{app}\windows"; Flags: ignoreversion
@@ -123,41 +137,94 @@ Source: "..\uninstall-startup.ps1"; DestDir: "{app}\windows"; Flags: ignoreversi
 Source: "..\TellMeApp\app.ico"; DestDir: "{app}\windows\TellMeApp"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\client\TellMe.exe"; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"; Tasks: desktopicon
-Name: "{userstartup}\TellMe"; Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"; Tasks: autostart
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\client\TellMe.exe"; WorkingDir: "{app}"; IconFilename: "{app}\windows\TellMeApp\app.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait skipifdoesntexist
-Filename: "cmd.exe"; Parameters: "/c node ""{app}\adapters\install-adapters.mjs"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: installadapters; StatusMsg: "正在配置本机 AI 工具适配器..."
-Filename: "wscript.exe"; Parameters: "//B ""{app}\windows\launch-tellme-suite.vbs"""; WorkingDir: "{app}"; Description: "立即启动 TellMe（Hub 后端 + 桌面悬浮条 + 托盘）"; Flags: nowait postinstall skipifsilent
+Filename: "{code:FindNodeExe}"; Parameters: """{app}\adapters\install-adapters.mjs"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; Tasks: installadapters; Check: HasNodeExe; StatusMsg: "正在配置本机 AI 工具适配器..."
+Filename: "{app}\client\TellMe.exe"; Parameters: "--restart-hub"; WorkingDir: "{app}"; Description: "立即启动 TellMe（Hub 后端 + 桌面悬浮条 + 托盘）"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\windows\uninstall-startup.ps1"""; RunOnceId: "StopTellMeServices"; Flags: runhidden waituntilterminated
+Filename: "{app}\client\TellMe.exe"; Parameters: "--uninstall-cleanup"; RunOnceId: "StopTellMeServices"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [Code]
-procedure StopRunningTellMeProcesses;
+const
+  EVENT_MODIFY_STATE = $0002;
+  SYNCHRONIZE = $00100000;
+
+function OpenEventW(dwDesiredAccess: Cardinal; bInheritHandle: BOOL; lpName: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): BOOL;
+  external 'SetEvent@kernel32.dll stdcall';
+function OpenMutexW(dwDesiredAccess: Cardinal; bInheritHandle: BOOL; lpName: string): THandle;
+  external 'OpenMutexW@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function FindNodeExe(Param: string): string;
 var
-  ResultCode: Integer;
+  Candidate: string;
 begin
-  Exec('taskkill.exe', '/F /IM TellMe.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(
-    'powershell.exe',
-    '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' +
-    'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ' +
-    '$_.CommandLine -and ($_.CommandLine -match ''TellMeTray\.ps1'' -or $_.CommandLine -match ''win-notify-watcher\.ps1'' -or $_.CommandLine -match ''TellMe[/\\]src[/\\]server\.mjs'') ' +
-    '} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  );
-  Sleep(400);
+  Result := '';
+  if IsWin64 then
+  begin
+    Candidate := ExpandConstant('{commonpf64}\nodejs\node.exe');
+    if FileExists(Candidate) then
+    begin
+      Result := Candidate;
+      Exit;
+    end;
+  end;
+  Candidate := ExpandConstant('{commonpf}\nodejs\node.exe');
+  if FileExists(Candidate) then
+  begin
+    Result := Candidate;
+    Exit;
+  end;
+  Candidate := ExpandConstant('{localappdata}\Programs\nodejs\node.exe');
+  if FileExists(Candidate) then
+  begin
+    Result := Candidate;
+    Exit;
+  end;
+  Candidate := FileSearch('node.exe', GetEnv('PATH'));
+  if Candidate <> '' then
+  begin
+    Result := Candidate;
+  end;
+end;
+
+function HasNodeExe: Boolean;
+begin
+  Result := FindNodeExe('') <> '';
+end;
+
+procedure NotifyTellMeGracefulShutdown;
+var
+  hEvent: THandle;
+  hMutex: THandle;
+  Tries: Integer;
+begin
+  hEvent := OpenEventW(EVENT_MODIFY_STATE, False, 'TellMeApp_Shutdown_Event');
+  if hEvent <> 0 then
+  begin
+    SetEvent(hEvent);
+    CloseHandle(hEvent);
+    for Tries := 1 to 30 do
+    begin
+      hMutex := OpenMutexW(SYNCHRONIZE, False, 'TellMeApp_SingleInstance_Mutex');
+      if hMutex = 0 then
+        Break;
+      CloseHandle(hMutex);
+      Sleep(100);
+    end;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningTellMeProcesses;
+  NotifyTellMeGracefulShutdown;
   Result := '';
 end;

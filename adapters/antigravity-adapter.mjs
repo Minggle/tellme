@@ -55,6 +55,158 @@ export function cleanTitleText(raw, maxLen = 60) {
   return `${compact.slice(0, maxLen - 1)}…`;
 }
 
+const FIRST_LINE_CHUNK_BYTES = 16 * 1024;
+const FIRST_LINE_MAX_BYTES = 1024 * 1024;
+
+function readFirstLine(filePath, maxBytes = FIRST_LINE_MAX_BYTES) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const chunks = [];
+    let totalBytes = 0;
+    let offset = 0;
+    let foundNewline = false;
+    let truncated = false;
+
+    while (totalBytes < maxBytes) {
+      const remaining = maxBytes - totalBytes;
+      const toRead = Math.min(FIRST_LINE_CHUNK_BYTES, remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+
+      const slice = buf.subarray(0, bytesRead);
+      const nlIdx = slice.indexOf(0x0a);
+      if (nlIdx >= 0) {
+        chunks.push(slice.subarray(0, nlIdx));
+        foundNewline = true;
+        break;
+      }
+
+      chunks.push(slice);
+      totalBytes += bytesRead;
+      offset += bytesRead;
+      if (totalBytes >= maxBytes) {
+        truncated = true;
+      }
+    }
+
+    if (chunks.length === 0) {
+      return { text: '', truncated: false };
+    }
+    let text = Buffer.concat(chunks).toString('utf8');
+    if (foundNewline && text.endsWith('\r')) {
+      text = text.slice(0, -1);
+    }
+    return { text, truncated };
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+function skipJsonWhitespace(text, pos) {
+  let i = pos;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function readJsonStringToken(text, start) {
+  if (text[start] !== '"') return null;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      const raw = text.slice(start, i + 1);
+      try {
+        return { value: JSON.parse(raw), nextIndex: i + 1 };
+      } catch {
+        return null;
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsonValue(text, start) {
+  const i = skipJsonWhitespace(text, start);
+  if (i >= text.length) return -1;
+  const ch = text[i];
+  if (ch === '"') {
+    const str = readJsonStringToken(text, i);
+    return str ? str.nextIndex : -1;
+  }
+  if (ch === '{' || ch === '[') {
+    let depth = 1;
+    let j = i + 1;
+    while (j < text.length && depth > 0) {
+      const c = text[j];
+      if (c === '"') {
+        const str = readJsonStringToken(text, j);
+        if (!str) return -1;
+        j = str.nextIndex;
+        continue;
+      }
+      if (c === '{' || c === '[') depth += 1;
+      else if (c === '}' || c === ']') depth -= 1;
+      j += 1;
+    }
+    return depth === 0 ? j : -1;
+  }
+  let j = i;
+  while (j < text.length && !',}] \t\r\n'.includes(text[j])) {
+    j += 1;
+  }
+  return j > i ? j : -1;
+}
+
+function extractTopLevelJsonStringField(text, fieldName) {
+  if (!text || typeof text !== 'string') return '';
+  let i = skipJsonWhitespace(text, 0);
+  if (text[i] !== '{') return '';
+  i += 1;
+
+  while (i < text.length) {
+    i = skipJsonWhitespace(text, i);
+    if (i >= text.length || text[i] === '}') return '';
+
+    const key = readJsonStringToken(text, i);
+    if (!key) return '';
+    i = skipJsonWhitespace(text, key.nextIndex);
+    if (text[i] !== ':') return '';
+    i = skipJsonWhitespace(text, i + 1);
+
+    if (key.value === fieldName) {
+      if (text[i] !== '"') return '';
+      const val = readJsonStringToken(text, i);
+      return val ? val.value : '';
+    }
+
+    const afterVal = skipJsonValue(text, i);
+    if (afterVal < 0) return '';
+    i = skipJsonWhitespace(text, afterVal);
+    if (text[i] === ',') {
+      i += 1;
+      continue;
+    }
+    return '';
+  }
+  return '';
+}
+
 export function isSubagentTranscript(transcriptPath, sessionId = '') {
   if (!transcriptPath || typeof transcriptPath !== 'string') return false;
   const candidates = [transcriptPath];
@@ -62,22 +214,31 @@ export function isSubagentTranscript(transcriptPath, sessionId = '') {
     candidates.unshift(transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl'));
   }
 
-  let foundReadableTranscript = false;
+  let foundNonEmptyTranscript = false;
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue;
-      foundReadableTranscript = true;
-      const fd = fs.openSync(filePath, 'r');
-      try {
-        const buf = Buffer.alloc(4096);
-        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        if (bytesRead <= 0) continue;
-        const firstLine = buf.toString('utf8', 0, bytesRead).split(/\r?\n/, 1)[0]?.trim();
-        if (!firstLine) continue;
-        const parsed = JSON.parse(firstLine);
-        return parsed?.type === 'SYSTEM_MESSAGE';
-      } finally {
-        fs.closeSync(fd);
+      const lineInfo = readFirstLine(filePath);
+      const firstLine = lineInfo.text.trim();
+      if (!firstLine) continue;
+      foundNonEmptyTranscript = true;
+
+      let entryType = '';
+      if (!lineInfo.truncated) {
+        try {
+          const parsed = JSON.parse(firstLine);
+          if (typeof parsed?.type === 'string') {
+            entryType = parsed.type;
+          }
+        } catch {
+          // Fall back to top-level field scan for malformed/partial lines
+        }
+      }
+      if (!entryType) {
+        entryType = extractTopLevelJsonStringField(firstLine, 'type');
+      }
+      if (entryType) {
+        return entryType === 'SYSTEM_MESSAGE';
       }
     } catch {
       // Ignore unreadable or non-JSONL transcript files
@@ -87,7 +248,7 @@ export function isSubagentTranscript(transcriptPath, sessionId = '') {
   // Race guard: newly spawned subagents (e.g. image-generator) under .gemini/antigravity/brain/
   // may fire hooks before transcript.jsonl is flushed and have no annotations/<id>.pbtxt.
   const isRealBrainTranscript = /[/\\]\.gemini[/\\]antigravity(?:|-cli|-ide)[/\\]brain[/\\]/i.test(transcriptPath);
-  if (!foundReadableTranscript && isRealBrainTranscript) {
+  if (!foundNonEmptyTranscript && isRealBrainTranscript) {
     if (!readAnnotationTitle(sessionId, transcriptPath)) {
       return true;
     }
@@ -141,24 +302,17 @@ export function readFirstUserInput(transcriptPath) {
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue;
-      const fd = fs.openSync(filePath, 'r');
-      try {
-        const buf = Buffer.alloc(8192);
-        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-        if (bytesRead <= 0) return '';
-        const firstLine = buf.toString('utf8', 0, bytesRead).split(/\r?\n/, 1)[0]?.trim();
-        if (!firstLine) return '';
-        const parsed = JSON.parse(firstLine);
-        if (parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
-          const stripped = parsed.content
-            .replace(/<\/?USER_REQUEST>/gi, '')
-            .replace(/^\s*\/[a-z0-9_-]+\s+/i, '');
-          return cleanTitleText(stripped, 48);
-        }
-        return '';
-      } finally {
-        fs.closeSync(fd);
+      const lineInfo = readFirstLine(filePath);
+      const firstLine = lineInfo.text.trim();
+      if (!firstLine || lineInfo.truncated) return '';
+      const parsed = JSON.parse(firstLine);
+      if (parsed?.type === 'USER_INPUT' && typeof parsed?.content === 'string') {
+        const stripped = parsed.content
+          .replace(/<\/?USER_REQUEST>/gi, '')
+          .replace(/^\s*\/[a-z0-9_-]+\s+/i, '');
+        return cleanTitleText(stripped, 48);
       }
+      return '';
     } catch {
       // Ignore unreadable transcript
     }

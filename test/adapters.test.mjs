@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 import {
   detectAntigravityTool,
   hasPendingBackgroundTask,
+  isSubagentTranscript,
   mapAntigravityHook,
+  readFirstUserInput,
   resolveAntigravityEvent,
 } from '../adapters/antigravity-adapter.mjs';
 import { mapClaudeHook } from '../adapters/claude-adapter.mjs';
@@ -337,6 +339,101 @@ describe('adapters: claude-adapter.mjs & antigravity-adapter.mjs', () => {
     assert.equal(resOptIn.code, 0);
     assert.equal(resOptIn.stdout, '{}\n');
     assert.equal(hub.requests.length, 1);
+  });
+
+  it('skips Swarm worker / subagent transcripts whose first SYSTEM_MESSAGE line exceeds 4096 bytes or 1MB', async () => {
+    const dataDir = makeTempDir('tellme-sub-large-');
+    const hub = await startMockHub();
+    const brainLogsDir = path.join(dataDir, '.gemini', 'antigravity', 'brain', 'worker-1', '.system_generated', 'logs');
+    fs.mkdirSync(brainLogsDir, { recursive: true });
+
+    // 1. Real-world Swarm worker size (> 4096 bytes with multibyte UTF-8 text)
+    const largeSubTranscript = path.join(brainLogsDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      largeSubTranscript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-23T03:42:23Z',
+        content: `Swarm worker prompt: ${'中文内容校验'.repeat(900)}`,
+        truncated_fields: ['content'],
+      })}\n`,
+      'utf8',
+    );
+    assert.ok(fs.statSync(largeSubTranscript).size > 4096);
+    assert.equal(isSubagentTranscript(largeSubTranscript, 'worker-1'), true);
+
+    const resLargeSkip = await runNodeScript(
+      path.join(REPO_ROOT, 'adapters', 'antigravity-adapter.mjs'),
+      ['Stop'],
+      {
+        stdinText: JSON.stringify({
+          conversationId: 'worker-1',
+          transcriptPath: largeSubTranscript,
+          cwd: '/tmp/SecDevOps',
+          terminationReason: 'TERMINAL_CUSTOM_HOOK',
+        }),
+        env: { TELLME_DATA_DIR: dataDir, TELLME_URL: hub.url },
+      },
+    );
+    assert.equal(resLargeSkip.code, 0);
+    assert.equal(resLargeSkip.stdout, '{}\n');
+    assert.equal(hub.requests.length, 0);
+
+    // 2. Oversized (> 1MB) single-line SYSTEM_MESSAGE is still detected via top-level field scan
+    const hugeSubTranscript = path.join(dataDir, 'huge-sub.jsonl');
+    fs.writeFileSync(
+      hugeSubTranscript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: 'x'.repeat(1100 * 1024),
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(hugeSubTranscript, 'worker-huge'), true);
+
+    // 3. Oversized (> 1MB) USER_INPUT containing fake "type":"SYSTEM_MESSAGE" inside content is NOT misclassified
+    const hugeUserTranscript = path.join(dataDir, 'huge-user.jsonl');
+    fs.writeFileSync(
+      hugeUserTranscript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content: '<USER_REQUEST>debug {"type":"SYSTEM_MESSAGE"} ' + 'a'.repeat(1100 * 1024) + '</USER_REQUEST>',
+      })}\n`,
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(hugeUserTranscript, 'user-huge'), false);
+
+    // 4. First USER_INPUT > 8192 bytes still yields title fallback cleanly
+    const longUserTranscript = path.join(dataDir, 'long-user.jsonl');
+    fs.writeFileSync(
+      longUserTranscript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content: `<USER_REQUEST>排查异常请求 ${'详情'.repeat(3000)}</USER_REQUEST>`,
+      })}\n`,
+      'utf8',
+    );
+    assert.ok(fs.statSync(longUserTranscript).size > 8192);
+    assert.match(readFirstUserInput(longUserTranscript), /^排查异常请求/);
+
+    // 5. Empty transcript file under real brain/ without annotation triggers race guard
+    const emptyBrainDir = path.join(dataDir, '.gemini', 'antigravity', 'brain', 'empty-worker', '.system_generated', 'logs');
+    fs.mkdirSync(emptyBrainDir, { recursive: true });
+    const emptyTranscript = path.join(emptyBrainDir, 'transcript.jsonl');
+    fs.writeFileSync(emptyTranscript, '', 'utf8');
+    assert.equal(isSubagentTranscript(emptyTranscript, 'empty-worker'), true);
   });
 
   it('hasPendingBackgroundTask returns false when transcript ends with CANCELED or only references self conversationId', () => {

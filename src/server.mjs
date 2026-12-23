@@ -1197,6 +1197,27 @@ export function createTellMeServer(options = {}) {
         return;
       }
 
+      // POST /api/shutdown (loopback-only graceful shutdown for desktop client upgrades/uninstall)
+      if (method === 'POST' && pathname === '/api/shutdown') {
+        if (!isLoopbackRequest(req)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'forbidden_non_loopback',
+            message: 'Shutdown endpoint is only allowed from local loopback',
+          });
+          return;
+        }
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        setTimeout(() => {
+          if (typeof options.onShutdown === 'function') {
+            options.onShutdown('API_SHUTDOWN');
+          } else {
+            stop().catch(() => {});
+          }
+        }, 50).unref?.();
+        return;
+      }
+
       // POST /api/mute
       if (method === 'POST' && pathname === '/api/mute') {
         const body = await readJsonBody(req);
@@ -2364,7 +2385,9 @@ function isDirectRun() {
 }
 
 if (isDirectRun()) {
-  const hub = createTellMeServer();
+  const hub = createTellMeServer({
+    onShutdown: (signal) => shutdown(signal),
+  });
   let stopping = false;
 
   const shutdown = async (signal) => {

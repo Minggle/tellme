@@ -1716,4 +1716,46 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     assert.equal(loaded.hostAlias, 'BOM-Host');
     assert.equal(loaded.listenPort, 4123);
   });
+
+  it('POST /api/shutdown allows local loopback and rejects proxied/forwarded requests', async () => {
+    const tmpDir = makeTempDir();
+    let shutdownSignal = '';
+    const hub = createTellMeServer({
+      dataDir: tmpDir,
+      port: 0,
+      host: '127.0.0.1',
+      token: 'secret-tok',
+      allowLoopbackWithoutToken: true,
+      startWatchers: false,
+      startRelay: false,
+      nativeNotifications: false,
+      onShutdown: (sig) => {
+        shutdownSignal = sig;
+      },
+    });
+    const { port } = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    // Proxied request (even with valid token) must be rejected with 403
+    const proxiedRes = await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer secret-tok',
+        'X-Forwarded-For': '203.0.113.10',
+      },
+    });
+    assert.equal(proxiedRes.status, 403);
+    assert.equal(shutdownSignal, '');
+
+    // Direct loopback request succeeds and triggers onShutdown callback
+    const localRes = await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+      method: 'POST',
+    });
+    assert.equal(localRes.status, 200);
+    const body = await localRes.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.shuttingDown, true);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(shutdownSignal, 'API_SHUTDOWN');
+  });
 });

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Management;
 using System.Media;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -26,7 +27,15 @@ internal static class Program
             return;
         }
 
-        using var mutex = new Mutex(true, "TellMeApp_SingleInstance_Mutex", out bool isNew);
+        if (Array.Exists(args, a => string.Equals(a, "--uninstall-cleanup", StringComparison.OrdinalIgnoreCase)))
+        {
+            TellMeLifecycle.RunUninstallCleanup();
+            return;
+        }
+
+        bool forceRestartHub = Array.Exists(args, a => string.Equals(a, "--restart-hub", StringComparison.OrdinalIgnoreCase));
+
+        using var mutex = new Mutex(true, TellMeLifecycle.SingleInstanceMutexName, out bool isNew);
         if (!isNew)
         {
             return;
@@ -41,7 +50,7 @@ internal static class Program
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new TellMeTrayContext());
+        Application.Run(new TellMeTrayContext(forceRestartHub));
     }
 
     private static void HandleProtocolLaunch(string rawUri)
@@ -563,6 +572,331 @@ internal sealed class AppleSessionCard : Control
     }
 }
 
+internal static class TellMeLifecycle
+{
+    public const string SingleInstanceMutexName = "TellMeApp_SingleInstance_Mutex";
+    public const string ShutdownEventName = "TellMeApp_Shutdown_Event";
+    public const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private static readonly string[] LegacyStartupShortcuts =
+    {
+        "TellMe.lnk",
+        "TellMe-Hub.lnk",
+        "TellMe-Tray.lnk",
+        "TellMe-NotifyWatcher.lnk",
+    };
+
+    public static bool IsLoopbackHub(TellMeConfig cfg, out Uri? uri)
+    {
+        uri = null;
+        if (!Uri.TryCreate(cfg.HubUrl, UriKind.Absolute, out var parsed)) return false;
+        var host = parsed.Host.ToLowerInvariant();
+        if (host != "127.0.0.1" && host != "localhost") return false;
+        uri = parsed;
+        return true;
+    }
+
+    public static string? ResolveAppDir()
+    {
+        var baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+        if (File.Exists(Path.Combine(baseDir, "src", "server.mjs")))
+        {
+            return baseDir;
+        }
+        var parentDir = Path.GetDirectoryName(baseDir);
+        if (!string.IsNullOrWhiteSpace(parentDir) && File.Exists(Path.Combine(parentDir, "src", "server.mjs")))
+        {
+            return parentDir;
+        }
+        return null;
+    }
+
+    public static string? ReadPackageVersion(string appDir)
+    {
+        try
+        {
+            var pkgPath = Path.Combine(appDir, "package.json");
+            if (!File.Exists(pkgPath)) return null;
+            var obj = JsonNode.Parse(File.ReadAllText(pkgPath, Encoding.UTF8))?.AsObject();
+            var ver = obj?["version"]?.GetValue<string>()?.Trim();
+            return string.IsNullOrWhiteSpace(ver) ? null : ver;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string? FindNodeExe()
+    {
+        var candidates = new List<string>();
+        var pf64 = Environment.GetEnvironmentVariable("ProgramW6432");
+        if (!string.IsNullOrWhiteSpace(pf64))
+        {
+            candidates.Add(Path.Combine(pf64, "nodejs", "node.exe"));
+        }
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(pf))
+        {
+            candidates.Add(Path.Combine(pf, "nodejs", "node.exe"));
+        }
+        var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        if (!string.IsNullOrWhiteSpace(pf86))
+        {
+            candidates.Add(Path.Combine(pf86, "nodejs", "node.exe"));
+        }
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localApp))
+        {
+            candidates.Add(Path.Combine(localApp, "Programs", "nodejs", "node.exe"));
+        }
+        var nvmSymlink = Environment.GetEnvironmentVariable("NVM_SYMLINK");
+        if (!string.IsNullOrWhiteSpace(nvmSymlink))
+        {
+            candidates.Add(Path.Combine(nvmSymlink, "node.exe"));
+        }
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var part in pathEnv.Split(new[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = part.Trim().Trim('"');
+            if (!string.IsNullOrWhiteSpace(trimmed))
+            {
+                candidates.Add(Path.Combine(trimmed, "node.exe"));
+            }
+        }
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    public static (bool Alive, string Version) ProbeLocalHealth(TellMeConfig cfg, int timeoutMs = 1200)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
+            var json = client.GetStringAsync($"{cfg.HubUrl}/api/health").GetAwaiter().GetResult();
+            var obj = JsonNode.Parse(json)?.AsObject();
+            var ok = obj?["ok"]?.GetValue<bool>() ?? false;
+            var ver = obj?["version"]?.GetValue<string>()?.Trim() ?? "";
+            return (ok, ver);
+        }
+        catch
+        {
+            return (false, "");
+        }
+    }
+
+    public static bool TryRequestLocalShutdown(TellMeConfig cfg, int timeoutMs = 1200)
+    {
+        if (!IsLoopbackHub(cfg, out _)) return false;
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{cfg.HubUrl}/api/shutdown");
+            if (!string.IsNullOrWhiteSpace(cfg.Token))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.Token);
+                req.Headers.Add("X-TellMe-Token", cfg.Token);
+            }
+            req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var resp = client.SendAsync(req).GetAwaiter().GetResult();
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool WaitForLocalHubExit(TellMeConfig cfg, int maxWaitMs = 2500)
+    {
+        var deadline = Environment.TickCount + maxWaitMs;
+        while (unchecked(deadline - Environment.TickCount) > 0)
+        {
+            if (!ProbeLocalHealth(cfg, 400).Alive)
+            {
+                return true;
+            }
+            Thread.Sleep(150);
+        }
+        return !ProbeLocalHealth(cfg, 400).Alive;
+    }
+
+    public static void KillMatchingCompanionProcesses(string appDir, bool includeLegacyScripts = true)
+    {
+        if (string.IsNullOrWhiteSpace(appDir)) return;
+        var currentPid = Process.GetCurrentProcess().Id;
+        var normalizedDir = appDir.TrimEnd('\\', '/');
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(
+                "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'node.exe' OR Name = 'powershell.exe'");
+            using var results = searcher.Get();
+            foreach (ManagementObject obj in results)
+            {
+                using (obj)
+                {
+                    var cmd = obj["CommandLine"] as string;
+                    if (string.IsNullOrWhiteSpace(cmd)) continue;
+                    var pidObj = obj["ProcessId"];
+                    if (pidObj is null) continue;
+                    var pid = Convert.ToInt32(pidObj);
+                    if (pid == currentPid || pid <= 0) continue;
+
+                    bool inAppDir = cmd.IndexOf(normalizedDir, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool isServer = cmd.IndexOf(@"src\server.mjs", StringComparison.OrdinalIgnoreCase) >= 0
+                        || cmd.IndexOf("src/server.mjs", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool isLegacyScript = includeLegacyScripts && (
+                        cmd.IndexOf("win-notify-watcher.ps1", StringComparison.OrdinalIgnoreCase) >= 0
+                        || cmd.IndexOf("TellMeTray.ps1", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                    if (inAppDir && (isServer || isLegacyScript))
+                    {
+                        try
+                        {
+                            using var proc = Process.GetProcessById(pid);
+                            proc.Kill();
+                            proc.WaitForExit(1500);
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static Process? StartLocalHubProcess(string appDir)
+    {
+        var serverPath = Path.Combine(appDir, "src", "server.mjs");
+        if (!File.Exists(serverPath)) return null;
+        var nodeExe = FindNodeExe();
+        if (string.IsNullOrWhiteSpace(nodeExe)) return null;
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = nodeExe,
+                Arguments = $"\"{serverPath}\"",
+                WorkingDirectory = appDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.Environment["TELLME_PARENT_PID"] = Process.GetCurrentProcess().Id.ToString();
+            return Process.Start(psi);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static void SignalRunningAppShutdownAndWait(int maxWaitMs = 3000)
+    {
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(ShutdownEventName, out var ev))
+            {
+                using (ev)
+                {
+                    ev.Set();
+                }
+            }
+            else
+            {
+                return;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        var deadline = Environment.TickCount + maxWaitMs;
+        while (unchecked(deadline - Environment.TickCount) > 0)
+        {
+            try
+            {
+                if (Mutex.TryOpenExisting(SingleInstanceMutexName, out var existingMutex))
+                {
+                    existingMutex.Dispose();
+                    Thread.Sleep(100);
+                    continue;
+                }
+                return;
+            }
+            catch
+            {
+                return;
+            }
+        }
+    }
+
+    public static void RemoveStartupEntries()
+    {
+        try
+        {
+            var startupDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (!string.IsNullOrWhiteSpace(startupDir) && Directory.Exists(startupDir))
+            {
+                foreach (var name in LegacyStartupShortcuts)
+                {
+                    var lnk = Path.Combine(startupDir, name);
+                    try
+                    {
+                        if (File.Exists(lnk)) File.Delete(lnk);
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunRegKey, true);
+            if (key is not null)
+            {
+                foreach (var valueName in key.GetValueNames())
+                {
+                    if (valueName.StartsWith("TellMe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { key.DeleteValue(valueName, false); } catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void RunUninstallCleanup()
+    {
+        try { RemoveStartupEntries(); } catch { }
+        try { SignalRunningAppShutdownAndWait(3000); } catch { }
+
+        var cfg = TellMeConfig.Load();
+        if (IsLoopbackHub(cfg, out _))
+        {
+            if (TryRequestLocalShutdown(cfg, 1200))
+            {
+                WaitForLocalHubExit(cfg, 2000);
+            }
+        }
+
+        var appDir = ResolveAppDir();
+        if (!string.IsNullOrWhiteSpace(appDir))
+        {
+            KillMatchingCompanionProcesses(appDir, includeLegacyScripts: true);
+        }
+    }
+}
+
 internal sealed class TellMeTrayContext : ApplicationContext
 {
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
@@ -629,6 +963,10 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private readonly ConcurrentQueue<(string Type, string Data)> _queue = new();
     private CancellationTokenSource _cts = new();
     private readonly List<(string Key, Form Form)> _toastStack = new();
+    private readonly object _hubLock = new();
+    private Process? _localHubProcess;
+    private EventWaitHandle? _shutdownEvent;
+    private volatile bool _exiting;
 
     private List<SessionItem> _sessions = new();
     private CountsState _counts = new();
@@ -644,7 +982,7 @@ internal sealed class TellMeTrayContext : ApplicationContext
     private IntPtr _currentIconHandle = IntPtr.Zero;
     private string _currentColorHex = "";
 
-    public TellMeTrayContext()
+    public TellMeTrayContext(bool forceRestartHub = false)
     {
         _config = TellMeConfig.Load();
         using (var tmpG = Graphics.FromHwnd(IntPtr.Zero))
@@ -964,6 +1302,8 @@ internal sealed class TellMeTrayContext : ApplicationContext
         _uiTimer.Tick += (_, _) => DrainQueue();
         _uiTimer.Start();
 
+        StartShutdownEventListener();
+        StartLocalHubBootstrap(forceRestartHub);
         StartSseWorker();
     }
 
@@ -2879,44 +3219,160 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         return $"{Math.Max(1, diffSec / 86400)}天前";
     }
 
+    private void StartShutdownEventListener()
+    {
+        try
+        {
+            var ev = new EventWaitHandle(false, EventResetMode.ManualReset, TellMeLifecycle.ShutdownEventName);
+            _shutdownEvent = ev;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    ev.WaitOne();
+                    if (_exiting) return;
+                    if (!_floatForm.IsDisposed && _floatForm.IsHandleCreated)
+                    {
+                        _floatForm.BeginInvoke((Action)ExitApp);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { ev.Dispose(); } catch { }
+                    if (ReferenceEquals(_shutdownEvent, ev))
+                    {
+                        _shutdownEvent = null;
+                    }
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "TellMeShutdownListener",
+            };
+            thread.Start();
+        }
+        catch { }
+    }
+
+    private void StartLocalHubBootstrap(bool forceRestart)
+    {
+        var cfgSnapshot = new TellMeConfig { HubUrl = _config.HubUrl, Token = _config.Token };
+        _ = Task.Run(() => EnsureLocalHubRunning(cfgSnapshot, forceRestart));
+    }
+
+    private void EnsureLocalHubRunning(TellMeConfig cfg, bool forceRestart)
+    {
+        try
+        {
+            if (_exiting || !TellMeLifecycle.IsLoopbackHub(cfg, out _)) return;
+            var appDir = TellMeLifecycle.ResolveAppDir();
+            if (string.IsNullOrWhiteSpace(appDir)) return;
+
+            var targetVersion = TellMeLifecycle.ReadPackageVersion(appDir) ?? GetAppVersionString();
+            var health = TellMeLifecycle.ProbeLocalHealth(cfg, 1000);
+            if (health.Alive)
+            {
+                var versionMatches = !string.IsNullOrEmpty(health.Version) &&
+                    string.Equals(health.Version, targetVersion, StringComparison.OrdinalIgnoreCase);
+                if (!forceRestart && versionMatches)
+                {
+                    return;
+                }
+
+                if (TellMeLifecycle.TryRequestLocalShutdown(cfg, 1200))
+                {
+                    TellMeLifecycle.WaitForLocalHubExit(cfg, 2500);
+                }
+
+                if (TellMeLifecycle.ProbeLocalHealth(cfg, 400).Alive)
+                {
+                    TellMeLifecycle.KillMatchingCompanionProcesses(appDir, includeLegacyScripts: false);
+                    TellMeLifecycle.WaitForLocalHubExit(cfg, 2000);
+                }
+            }
+
+            if (_exiting) return;
+            if (TellMeLifecycle.ProbeLocalHealth(cfg, 400).Alive) return;
+
+            var proc = TellMeLifecycle.StartLocalHubProcess(appDir);
+            if (proc is not null)
+            {
+                lock (_hubLock)
+                {
+                    if (_exiting)
+                    {
+                        try { if (!proc.HasExited) proc.Kill(); } catch { }
+                        proc.Dispose();
+                    }
+                    else
+                    {
+                        _localHubProcess = proc;
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
     private void StopLocalCompanionProcesses()
     {
         try
         {
-            if (!Uri.TryCreate(_config.HubUrl, UriKind.Absolute, out var uri)) return;
-            var host = uri.Host.ToLowerInvariant();
-            if (host != "127.0.0.1" && host != "localhost") return;
-
-            var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-            var parentDir = Path.GetDirectoryName(appDir);
-            if (!File.Exists(Path.Combine(appDir, "src", "server.mjs")) &&
-                !string.IsNullOrWhiteSpace(parentDir) &&
-                File.Exists(Path.Combine(parentDir, "src", "server.mjs")))
+            Process? ownedProc;
+            lock (_hubLock)
             {
-                appDir = parentDir;
+                ownedProc = _localHubProcess;
+                _localHubProcess = null;
             }
-            var escapedDir = appDir.Replace("'", "''");
-            var psCmd =
-                "$dir = '" + escapedDir + "'; " +
-                "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { " +
-                "$_.CommandLine -and $_.CommandLine.IndexOf($dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and (" +
-                "$_.CommandLine -match 'src[/\\\\]server\\.mjs' -or $_.CommandLine -match 'win-notify-watcher\\.ps1') " +
-                "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
 
-            using var p = Process.Start(new ProcessStartInfo
+            if (ownedProc is not null)
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{psCmd}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            });
-            p?.WaitForExit(2500);
+                try
+                {
+                    if (!ownedProc.HasExited)
+                    {
+                        ownedProc.Kill();
+                        ownedProc.WaitForExit(1500);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    ownedProc.Dispose();
+                }
+            }
+
+            var cfgSnapshot = new TellMeConfig { HubUrl = _config.HubUrl, Token = _config.Token };
+            if (!TellMeLifecycle.IsLoopbackHub(cfgSnapshot, out _)) return;
+
+            var appDir = TellMeLifecycle.ResolveAppDir();
+            var shutdownHandled = Task.Run(() =>
+            {
+                if (!TellMeLifecycle.ProbeLocalHealth(cfgSnapshot, 400).Alive)
+                {
+                    return true;
+                }
+                if (TellMeLifecycle.TryRequestLocalShutdown(cfgSnapshot, 1200))
+                {
+                    return TellMeLifecycle.WaitForLocalHubExit(cfgSnapshot, 2000);
+                }
+                return false;
+            }).GetAwaiter().GetResult();
+
+            if (!shutdownHandled && !string.IsNullOrWhiteSpace(appDir))
+            {
+                TellMeLifecycle.KillMatchingCompanionProcesses(appDir, includeLegacyScripts: true);
+            }
         }
         catch { }
     }
 
     private void ExitApp()
     {
+        if (_exiting) return;
+        _exiting = true;
+        try { _shutdownEvent?.Set(); } catch { }
         try { _cts.Cancel(); } catch { }
         _uiTimer.Stop();
         _floatHoverTimer.Stop();
