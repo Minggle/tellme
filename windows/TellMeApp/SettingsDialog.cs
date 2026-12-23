@@ -157,7 +157,7 @@ internal sealed class SettingsDialog : Form
         BackColor = _bg;
         ForeColor = _tokens.TextPrimary;
         Font = _baseFont;
-        ClientSize = new Size(S(560), S(540));
+        ClientSize = new Size(S(560), S(628));
 
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -289,9 +289,12 @@ internal sealed class SettingsDialog : Form
         var hoverRow = new FlowLayoutPanel
         {
             AutoSize = true,
-            WrapContents = false,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            MaximumSize = new Size(S(346), 0),
             FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, S(3), 0, S(3)),
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, S(2), 0, S(2)),
             BackColor = _cardBg,
         };
         _chkHoverEnabled = CreateCheckBox("悬停展开面板", _initialPrefs.HoverEnabled);
@@ -325,9 +328,12 @@ internal sealed class SettingsDialog : Form
         var flagsRow = new FlowLayoutPanel
         {
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
+            MaximumSize = new Size(S(346), 0),
             FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, S(3), 0, S(1)),
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, S(2), 0, S(2)),
             BackColor = _cardBg,
         };
         _chkFullscreenHide = CreateCheckBox("全屏自动隐藏", _initialPrefs.FullscreenAutoHide);
@@ -387,8 +393,11 @@ internal sealed class SettingsDialog : Form
         var floatChecks = new FlowLayoutPanel
         {
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
+            MaximumSize = new Size(S(346), 0),
             FlowDirection = FlowDirection.LeftToRight,
+            Anchor = AnchorStyles.Left,
             BackColor = _cardBg,
             Margin = new Padding(0, S(2), 0, S(2)),
         };
@@ -553,12 +562,13 @@ internal sealed class SettingsDialog : Form
         {
             AutoSize = true,
             WrapContents = true,
+            MaximumSize = new Size(S(464), 0),
             FlowDirection = FlowDirection.LeftToRight,
             BackColor = _cardBg,
             Margin = new Padding(0),
         };
-        var btnCopyDiag = CreateSecondaryButton("复制诊断信息", S(112), S(30));
-        btnCopyDiag.Margin = new Padding(0, 0, S(8), S(4));
+        var btnCopyDiag = CreateSecondaryButton("复制诊断信息", S(108), S(30));
+        btnCopyDiag.Margin = new Padding(0, 0, S(6), S(4));
         btnCopyDiag.Click += (_, _) =>
         {
             try
@@ -574,11 +584,11 @@ internal sealed class SettingsDialog : Form
             }
         };
 
-        _btnInstallAdapters = CreateSecondaryButton("安装/修复 AI 工具适配器", S(178), S(30));
-        _btnInstallAdapters.Margin = new Padding(0, 0, S(8), S(4));
+        _btnInstallAdapters = CreateSecondaryButton("安装/修复 AI 工具适配器", S(172), S(30));
+        _btnInstallAdapters.Margin = new Padding(0, 0, S(6), S(4));
         _btnInstallAdapters.Click += async (_, _) => await RunInstallAdaptersAsync();
 
-        var btnOpenDataDir = CreateSecondaryButton("打开配置目录 (~/.tellme)", S(162), S(30));
+        var btnOpenDataDir = CreateSecondaryButton("打开配置目录 (~/.tellme)", S(158), S(30));
         btnOpenDataDir.Margin = new Padding(0, 0, 0, S(4));
         btnOpenDataDir.Click += (_, _) => OpenDataDir();
 
@@ -848,6 +858,8 @@ internal sealed class SettingsDialog : Form
         var card = new Panel
         {
             Width = width,
+            MinimumSize = new Size(width, 0),
+            MaximumSize = new Size(width, 0),
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = _cardBg,
@@ -864,18 +876,30 @@ internal sealed class SettingsDialog : Form
 
     private void AddCardContent(Panel card, string headerText, Control content)
     {
+        var innerWidth = Math.Max(S(120), card.Width - card.Padding.Horizontal);
+        content.MaximumSize = new Size(innerWidth, 0);
+        if (content is TableLayoutPanel)
+        {
+            content.Width = innerWidth;
+        }
         var stack = new TableLayoutPanel
         {
             ColumnCount = 1,
             RowCount = 2,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Top,
+            Dock = DockStyle.None,
+            Location = new Point(card.Padding.Left, card.Padding.Top),
+            Width = innerWidth,
+            MinimumSize = new Size(innerWidth, 0),
+            MaximumSize = new Size(innerWidth, 0),
             BackColor = _cardBg,
             Margin = new Padding(0),
             Padding = new Padding(0),
         };
         stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var header = new Label
         {
             Text = headerText,
@@ -898,12 +922,18 @@ internal sealed class SettingsDialog : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             MinimumSize = new Size(S(464), 0),
+            MaximumSize = new Size(S(464), 0),
+            Width = S(464),
             BackColor = _cardBg,
             Margin = new Padding(0),
             Padding = new Padding(0),
         };
         tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(112)));
         tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        for (int r = 0; r < rows; r++)
+        {
+            tbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
         return tbl;
     }
 
