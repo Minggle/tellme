@@ -145,11 +145,23 @@ export function inspectRolloutTurnState(rolloutPath) {
           payloadType === 'turn_started' ||
           payloadType === 'user_message' ||
           payloadType === 'agent_reasoning' ||
-          payloadType === 'agent_message'
+          payloadType === 'agent_message' ||
+          payloadType === 'item_started' ||
+          payloadType === 'item_completed' ||
+          payloadType === 'exec_command_begin' ||
+          payloadType === 'exec_command_end' ||
+          payloadType === 'mcp_tool_call_begin' ||
+          payloadType === 'mcp_tool_call_end' ||
+          payloadType === 'patch_apply_begin' ||
+          payloadType === 'patch_apply_end'
         ) {
           return 'active';
         }
-      } else if (entryType === 'turn_context') {
+      } else if (
+        entryType === 'turn_context' ||
+        entryType === 'response_item' ||
+        entryType === 'token_usage_record'
+      ) {
         return 'active';
       }
     }
@@ -507,14 +519,24 @@ export function createCodexSqliteWatcher(options = {}) {
     const codexSessions = store.listSessions({ tool: 'codex', host });
     for (const sess of codexSessions) {
       const rolloutMtime = getRolloutMtimeMs(sess.transcriptPath);
-      const lastActivity = Math.max(Number(sess.updatedAt) || 0, rolloutMtime || 0);
+      const lastActivity =
+        sess.lastEventType === 'thread-active-recovered' && rolloutMtime > 0
+          ? rolloutMtime
+          : Math.max(Number(sess.updatedAt) || 0, rolloutMtime || 0);
 
       // If an idle session resumes writing to its rollout file (e.g. after reconnect)
-      // before SQLite threads.updated_at flushes, bring it back to running.
+      // before SQLite threads.updated_at flushes, or was prematurely marked idle by
+      // stale_reconcile while its rollout turn is still active, bring it back to running.
       if (sess.status === 'idle') {
-        if (
+        const resumedWrite =
           rolloutMtime > (Number(sess.updatedAt) || 0) &&
-          now - rolloutMtime <= ACTIVE_WRITE_WINDOW_MS &&
+          now - rolloutMtime <= ACTIVE_WRITE_WINDOW_MS;
+        const recoveredFromStale =
+          sess.lastEventType === 'stale_reconcile' &&
+          rolloutMtime > 0 &&
+          now - rolloutMtime < activeTurnStaleRunningMs;
+        if (
+          (resumedWrite || recoveredFromStale) &&
           inspectRolloutTurnState(sess.transcriptPath) === 'active'
         ) {
           const res = store.ingestEvent(
@@ -523,12 +545,14 @@ export function createCodexSqliteWatcher(options = {}) {
               host: sess.host,
               hostOs: sess.hostOs,
               sessionId: sess.rawSessionId,
-              event: 'thread-active',
+              event: resumedWrite ? 'thread-active' : 'thread-active-recovered',
               status: 'running',
               title: sess.title,
               cwd: sess.cwd,
               transcriptPath: sess.transcriptPath,
-              timestamp: rolloutMtime,
+              timestamp: resumedWrite
+                ? rolloutMtime
+                : Math.max(rolloutMtime, (Number(sess.updatedAt) || 0) + 1),
             },
             { host: sess.host, hostOs: sess.hostOs },
           );

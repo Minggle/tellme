@@ -403,6 +403,91 @@ describe('watchers: codex-sqlite', () => {
 
     codexDb.close();
   });
+
+  it('recognizes newer Codex rollout events (item_completed/response_item/token_usage_record) and recovers stale_reconcile sessions', () => {
+    const dir = makeTempDir();
+    const store = createStore(path.join(dir, 'tellme.db'));
+    cleanups.push(() => store.close());
+
+    const codexDbPath = path.join(dir, 'state_5.sqlite');
+    const codexDb = createMockCodexDb(codexDbPath);
+
+    const now = Date.now();
+    const rolloutModernActive = path.join(dir, 'rollout-modern-active.jsonl');
+    const rolloutModernDone = path.join(dir, 'rollout-modern-done.jsonl');
+
+    fs.writeFileSync(
+      rolloutModernActive,
+      [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'Reasoning' } } }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command' } }),
+        JSON.stringify({ type: 'token_usage_record', payload: { thread_id: 'modern-1' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution' } } }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'ok' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {} } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      rolloutModernDone,
+      [
+        JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
+        JSON.stringify({ type: 'token_usage_record', payload: { thread_id: 'modern-2' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    assert.equal(inspectRolloutTurnState(rolloutModernActive), 'active');
+    assert.equal(inspectRolloutTurnState(rolloutModernDone), 'completed');
+
+    // Rollout was written 5 minutes ago and previously mis-marked idle by stale_reconcile 3.5 minutes ago
+    const fiveMinAgo = new Date(now - 5 * 60 * 1000);
+    fs.utimesSync(rolloutModernActive, fiveMinAgo, fiveMinAgo);
+
+    const staleKilled = store.ingestEvent({
+      tool: 'codex',
+      host: 'mac',
+      hostOs: 'darwin',
+      sessionId: 'modern-1',
+      event: 'stale_reconcile',
+      status: 'idle',
+      title: 'Modern Active Task',
+      transcriptPath: rolloutModernActive,
+      timestamp: now - 210_000,
+    }).session;
+    assert.equal(staleKilled.status, 'idle');
+
+    const watcher = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'mac',
+      hostOs: 'darwin',
+      staleRunningMs: 10 * 60 * 1000,
+      activeTurnStaleRunningMs: 30 * 60 * 1000,
+    });
+    watcher.pollOnce();
+    watcher.pollOnce();
+
+    const recovered = store.getSession(staleKilled.id);
+    assert.equal(recovered.status, 'running');
+    assert.equal(recovered.lastEventType, 'thread-active-recovered');
+
+    // Still expires once rollout mtime exceeds activeTurnStaleRunningMs
+    const watcherShort = createCodexSqliteWatcher({
+      store,
+      dbPath: codexDbPath,
+      host: 'mac',
+      hostOs: 'darwin',
+      staleRunningMs: 60_000,
+      activeTurnStaleRunningMs: 120_000,
+    });
+    watcherShort.pollOnce();
+    watcherShort.pollOnce();
+    assert.equal(store.getSession(staleKilled.id).status, 'idle');
+
+    codexDb.close();
+  });
 });
 
 describe('watchers: macos-notify', () => {

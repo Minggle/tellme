@@ -1998,6 +1998,9 @@ export function createTellMeServer(options = {}) {
         }
 
         if (s.status !== 'running' && s.status !== 'idle' && s.status !== 'waiting_input') continue;
+        // Local Codex sessions have dedicated rollout-aware lifecycle reconciliation in codex-sqlite.mjs
+        // (10m/30m thresholds + terminal event detection); do not prematurely kill them with the 90s generic rule.
+        if (s.tool === 'codex') continue;
         const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
 
         if (s.transcriptPath && typeof s.transcriptPath === 'string') {

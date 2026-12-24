@@ -1758,4 +1758,46 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     await new Promise((r) => setTimeout(r, 90));
     assert.equal(shutdownSignal, 'API_SHUTDOWN');
   });
+
+  it('does not prematurely mark local running Codex sessions idle after 90s quiet in reconcileStaleRunningSessions', () => {
+    const dataDir = makeTempDir('tellme-codex-reconcile-');
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const rolloutPath = path.join(dataDir, 'rollout-codex.jsonl');
+    fs.writeFileSync(
+      rolloutPath,
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'ok' } }) + '\n',
+      'utf8',
+    );
+    const now = Date.now();
+    const threeMinAgo = new Date(now - 3 * 60 * 1000);
+    fs.utimesSync(rolloutPath, threeMinAgo, threeMinAgo);
+
+    const hub = createTellMeServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      hostAlias: 'Mac-Mini',
+      startWatchers: false,
+      nativeNotifications: false,
+    });
+    cleanups.push(() => hub.stop());
+
+    const res = hub.store.ingestEvent({
+      tool: 'codex',
+      host: 'Mac-Mini',
+      hostOs: 'darwin',
+      sessionId: 'codex-long-think',
+      event: 'thread-active',
+      status: 'running',
+      title: 'Long Thinking Codex Task',
+      transcriptPath: rolloutPath,
+      timestamp: now - 3 * 60 * 1000,
+    });
+    assert.equal(res.session.status, 'running');
+
+    hub.reconcileStaleRunningSessions();
+    const after = hub.store.getSession(res.session.id);
+    assert.equal(after.status, 'running');
+    assert.equal(after.lastEventType, 'thread-active');
+  });
 });
