@@ -48,7 +48,21 @@
 - **macOS 本地桌面端同步（避免双图标冲突）**：
   - 若本机已安装 `/Applications/TellMe.app`（DMG 打包版，内置 Hub 与菜单栏），更新代码后应直接同步 `src/`、`public/` 和 `adapters/` 到 `/Applications/TellMe.app/Contents/Resources/hub/` 并重启 `/Applications/TellMe.app`，**不要同时运行 `launchd/install-service.sh`**，否则会出现双菜单栏图标及 `3789` 端口占用冲突。
   - 若使用仓库源码 + `launchd` 模式（未装 `/Applications/TellMe.app`），则执行 `bash launchd/install-service.sh`。
-- **发版与 CI（`.github/workflows/`）**：
-  - 推送 `main` 分支会按改动路径自动触发三端构建（`android-apk.yml`、`macos-dmg.yml`、`windows-exe.yml`），并自动 `--clobber` 同步产物到最新 GitHub Release（建议先建好对应版本 Release 再推送或等待上传，避免产物落到旧 Release）。
+- **提交、推送与发版规范（`.github/workflows/`）**：
+  - **主动交付闭环**：完成功能开发、优化重构或缺陷修复并通过 `npm test` 后，默认直接完成 `git commit` + `git push`；若改动需要让桌面端/移动端通过「检查更新」获取（如 Hub、Web、适配器或三端客户端更新），必须**主动完成发版流程**，不要等用户提醒。
+  - **7 处版本号同步清单**（升级至 `vX.Y.Z` 时须全部递增）：
+    1. `package.json`（`version`）
+    2. `menubar/Info.plist`（`CFBundleShortVersionString`、`CFBundleVersion`）
+    3. `menubar/build-app.sh`（`APP_VERSION` 兜底值）
+    4. `windows/TellMeApp/TellMe.csproj`（`Version`、`AssemblyVersion`、`FileVersion`）
+    5. `windows/TellMeApp/Models.cs`（兜底版本号）
+    6. `windows/installer/TellMe.iss`（`MyAppVersion`）
+    7. `android/app/build.gradle.kts`（`versionCode`、`versionName`）
+  - **标准发版顺序**：推送 `main` 会按改动路径自动触发三端 CI（`android-apk.yml`、`macos-dmg.yml`、`windows-exe.yml`）并 `--clobber` 上传产物到**最新** GitHub Release，因此**必须按以下顺序执行**：
+    1. 提交功能/修复代码与 `chore(release): bump version to vX.Y.Z`；
+    2. 打本地 tag `vX.Y.Z` 并推送该 tag 到 `origin`；
+    3. 用 `gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` 先建好新版本 Release；
+    4. 再推送 `main`，使三端构建产物准确落入新 Release（避免落到旧 Release）。
+  - **本机 GitHub 推送凭证**：若本机默认钥匙串或 `gh` 活动账号不是仓库所有者 `Minggle`，推送时先 `gh auth switch -u Minggle`，通过 `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin ...` 完成推送与建 Release，结束后立即切回原 `gh` 活动账号。
 - **云端中心 Hub 部署信息**：
   - 本机私有的云端中心 Hub SSH 与部署目录记录在项目根目录被 `.gitignore` 忽略的 `.tellme/deploy.md`（以及本地 `memory` 知识图谱实体 `tellme-aliyun-hub`），需要更新云端 Hub 时直接读取该文件即可，切勿将服务器 IP、SSH 密钥路径或 `.env` 提交进仓库。
