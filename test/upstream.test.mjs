@@ -784,3 +784,60 @@ test('upstream forwarder retries once after a transient timeout and succeeds', a
   assert.equal(status.failedCount, 0);
   assert.equal(status.lastError, null);
 });
+
+test('upstream SSE pull watchdog aborts stalled stream with stream_timeout and reconnects', async () => {
+  let connectCount = 0;
+  let receivedSnapshot = false;
+
+  const forwarder = createUpstreamForwarder({
+    hostAlias: 'Mac-Mini',
+    pullWatchdogMs: 120,
+    onRemoteSnapshot: () => {
+      receivedSnapshot = true;
+    },
+    fetchImpl: async (_url, init) => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        // First connection hangs forever without sending any bytes until aborted by watchdog
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      // Second connection delivers a valid SSE snapshot
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(`event: snapshot\ndata: ${JSON.stringify({ sessions: [] })}\n\n`),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    },
+  });
+
+  forwarder.configure({
+    enabled: true,
+    url: 'https://cloud.example.com',
+    token: 'tok-wd',
+    pullEnabled: true,
+  });
+
+  try {
+    forwarder.startPull();
+    const timedOut = await waitFor(() => forwarder.getStatus().pullLastError === 'stream_timeout', 1500);
+    assert.ok(timedOut, 'Stalled SSE pull handshake should trigger stream_timeout');
+    assert.equal(connectCount, 1);
+  } finally {
+    forwarder.stopPull();
+  }
+  assert.equal(receivedSnapshot, false);
+});

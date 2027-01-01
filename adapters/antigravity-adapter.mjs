@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  ANTIGRAVITY_QUOTA_ERROR_RE,
+  cleanTitleText,
+  formatDetectedQuotaSummary,
+  hasPendingBackgroundTask,
+  resolveAnnotationCandidatePaths,
+} from '../src/antigravity-transcript.mjs';
 import { readStdinText, reportEvent, tryParseJson } from './report.mjs';
+
+export { cleanTitleText, hasPendingBackgroundTask };
 
 function debugLog(...args) {
   if (process.env.TELLME_DEBUG === '1') {
@@ -45,14 +54,6 @@ export function detectAntigravityTool(stdinData = {}) {
     return 'agy';
   }
   return 'antigravity';
-}
-
-export function cleanTitleText(raw, maxLen = 60) {
-  if (!raw || typeof raw !== 'string') return '';
-  const compact = raw.replace(/\s+/g, ' ').trim();
-  if (!compact) return '';
-  if (compact.length <= maxLen) return compact;
-  return `${compact.slice(0, maxLen - 1)}…`;
 }
 
 const FIRST_LINE_CHUNK_BYTES = 16 * 1024;
@@ -257,25 +258,8 @@ export function isSubagentTranscript(transcriptPath, sessionId = '') {
 }
 
 export function readAnnotationTitle(sessionId, transcriptPath = '') {
-  if (!sessionId || typeof sessionId !== 'string') return '';
-  const candidates = [];
-  if (transcriptPath && typeof transcriptPath === 'string') {
-    const m = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
-    if (m) {
-      candidates.push(path.join(m[1], 'annotations', `${sessionId}.pbtxt`));
-    }
-  }
-  const home = process.env.HOME || process.env.USERPROFILE || '';
-  if (home) {
-    candidates.push(path.join(home, '.gemini', 'antigravity', 'annotations', `${sessionId}.pbtxt`));
-    candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'annotations', `${sessionId}.pbtxt`));
-    candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'annotations', `${sessionId}.pbtxt`));
-  }
-
-  const seen = new Set();
+  const candidates = resolveAnnotationCandidatePaths(sessionId, transcriptPath);
   for (const filePath of candidates) {
-    if (seen.has(filePath)) continue;
-    seen.add(filePath);
     try {
       if (!fs.existsSync(filePath)) continue;
       const text = fs.readFileSync(filePath, 'utf8');
@@ -484,322 +468,18 @@ export function readLastTurnSummary(transcriptPath) {
   }
 }
 
-function parseLastTranscriptEntry(tail) {
-  if (!tail) return null;
-  const lines = tail.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const trimmed = lines[i]?.trim();
-    if (!trimmed || !trimmed.startsWith('{')) continue;
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      // ignore truncated JSON line
-    }
-  }
-  return null;
-}
-
-function isCanceledTranscriptEntry(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  if (String(entry.status || '').trim().toUpperCase() === 'CANCELED') {
-    return true;
-  }
-  if (
-    entry.type === 'GENERIC' &&
-    typeof entry.content === 'string' &&
-    /\bStep was canceled\b/i.test(entry.content)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function isCompletedPlannerResponse(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  if (entry.type !== 'PLANNER_RESPONSE') return false;
-  if (String(entry.status || '').trim().toUpperCase() !== 'DONE') return false;
-  return !Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0;
-}
-
-function extractGenericSystemHeader(content) {
-  if (!content || typeof content !== 'string') return '';
-  if (/(?:^|\n)Showing lines \d+-\d+ of \d+/.test(content)) return '';
-  const cutIdx = content.search(/\r?\n(?:Command output|Log output):/);
-  return cutIdx >= 0 ? content.slice(0, cutIdx) : content;
-}
-
-function isChildTranscriptActive(childLog, now) {
-  try {
-    if (!fs.existsSync(childLog)) return false;
-    const cStat = fs.statSync(childLog);
-    if (now - cStat.mtimeMs >= 120_000) return false;
-    const readSize = Math.min(cStat.size, 32768);
-    if (readSize <= 0) return true;
-    const fd = fs.openSync(childLog, 'r');
-    let tail = '';
-    try {
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, cStat.size - readSize);
-      tail = buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-    const last = parseLastTranscriptEntry(tail);
-    if (isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function unquoteTranscriptArg(val) {
-  if (val === undefined || val === null) return '';
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (typeof parsed === 'string') return parsed.trim();
-      } catch {
-        return trimmed.slice(1, -1).trim();
-      }
-    }
-    return trimmed;
-  }
-  return String(val).trim();
-}
-
-function parseTimerDurationMs(raw) {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return raw * 1000;
-  }
-  if (typeof raw !== 'string') return NaN;
-  const text = raw.trim();
-  if (!text) return NaN;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const secs = Number(text);
-    return Number.isFinite(secs) && secs > 0 ? secs * 1000 : NaN;
-  }
-  let totalMs = 0;
-  let matched = false;
-  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi)) {
-    const val = Number(m[1]);
-    const unit = m[2].toLowerCase();
-    if (!Number.isFinite(val)) continue;
-    matched = true;
-    if (unit === 'ms') totalMs += val;
-    else if (unit === 's') totalMs += val * 1000;
-    else if (unit === 'm') totalMs += val * 60 * 1000;
-    else if (unit === 'h') totalMs += val * 60 * 60 * 1000;
-    else if (unit === 'd') totalMs += val * 24 * 60 * 60 * 1000;
-  }
-  return matched && totalMs > 0 ? totalMs : NaN;
-}
-
-export function hasPendingBackgroundTask(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return false;
-  const target = transcriptPath.endsWith('transcript_full.jsonl')
-    ? transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
-    : transcriptPath;
-  const filePath = fs.existsSync(target) ? target : transcriptPath;
-  try {
-    if (!fs.existsSync(filePath)) return false;
-    const stat = fs.statSync(filePath);
-    const readSize = Math.min(stat.size, 131072);
-    if (readSize <= 0) return false;
-    const fd = fs.openSync(filePath, 'r');
-    let tail = '';
-    try {
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-      tail = buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-
-    if (isCanceledTranscriptEntry(parseLastTranscriptEntry(tail))) {
-      return false;
-    }
-
-    const lines = tail.split(/\r?\n/);
-    const now = Date.now();
-    const BG_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
-    const TIMER_EXPIRY_GRACE_MS = 30 * 1000;
-    const activeTasks = new Set();
-    const recurringCronTasks = new Set();
-    const timerConditions = new Map();
-    const pendingScheduleTimers = [];
-    const childConvIds = new Set();
-    for (const line of lines) {
-      const trimmed = line?.trim();
-      if (!trimmed || !trimmed.startsWith('{')) continue;
-      let entry;
-      try {
-        entry = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      if (!entry) continue;
-
-      if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
-        for (const tc of entry.tool_calls) {
-          if (tc?.name !== 'schedule' || !tc.args || typeof tc.args !== 'object') continue;
-          const cronExpr = unquoteTranscriptArg(tc.args.CronExpression ?? tc.args.cronExpression);
-          if (cronExpr) continue;
-          const durRaw = unquoteTranscriptArg(tc.args.DurationSeconds ?? tc.args.durationSeconds);
-          const condRaw = unquoteTranscriptArg(tc.args.TimerCondition ?? tc.args.timerCondition);
-          pendingScheduleTimers.push({
-            durationMs: parseTimerDurationMs(durRaw),
-            condition: condRaw ? condRaw.trim() : '',
-          });
-        }
-      }
-
-      if (typeof entry.content !== 'string') continue;
-
-      if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
-        if (/All your (?:subagents and )?background tasks have been stopped/i.test(entry.content)) {
-          activeTasks.clear();
-          recurringCronTasks.clear();
-          timerConditions.clear();
-          pendingScheduleTimers.length = 0;
-          childConvIds.clear();
-          continue;
-        }
-        const doneMatches = entry.content.matchAll(
-          /Task (?:id )?"([^"]+)" (?:finished|was cancell?ed|cancell?ed|failed|stopped|killed)/gi,
-        );
-        for (const m of doneMatches) {
-          if (m[1]) {
-            activeTasks.delete(m[1]);
-            recurringCronTasks.delete(m[1]);
-            timerConditions.delete(m[1]);
-          }
-        }
-      }
-
-      if (entry.type === 'SYSTEM_MESSAGE' && (activeTasks.size > 0 || timerConditions.size > 0)) {
-        const msgBlocks = entry.content.split(/(?=\[Message\]\s)/);
-        for (const block of msgBlocks) {
-          const isStillRunningNotice =
-            /\bcontent=(?:Background (?:command|task) is still running\b|[^\n]*\bis still running after\b)/i.test(
-              block,
-            );
-          const senderMatches = block.matchAll(/\bsender=([^\s"'\\]+)/g);
-          for (const m of senderMatches) {
-            const sender = m[1];
-            if (!sender) continue;
-            for (const [timerTaskId, cond] of timerConditions.entries()) {
-              if (cond === 'any' || cond === sender) {
-                activeTasks.delete(timerTaskId);
-                timerConditions.delete(timerTaskId);
-              }
-            }
-            if (!isStillRunningNotice && activeTasks.has(sender) && !recurringCronTasks.has(sender)) {
-              activeTasks.delete(sender);
-              timerConditions.delete(sender);
-            }
-          }
-        }
-      }
-
-      if (entry.type === 'GENERIC') {
-        const header = extractGenericSystemHeader(entry.content);
-        if (!header) continue;
-        const entryTs = entry.created_at ? Date.parse(entry.created_at) : NaN;
-        const isStaleHistoricalTask = Number.isFinite(entryTs) && now - entryTs > BG_TASK_MAX_AGE_MS;
-        if (!isStaleHistoricalTask) {
-          const startedMatches = header.matchAll(
-            /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(?:(Cron:)|Timer:\s*([^,\r\n]+)))?/g,
-          );
-          for (const m of startedMatches) {
-            const taskId = m[1];
-            if (!taskId) continue;
-            const isCron = Boolean(m[2]);
-            const timerDesc = m[3] ? m[3].trim() : '';
-            if (timerDesc) {
-              const callMeta = pendingScheduleTimers.length > 0 ? pendingScheduleTimers.shift() : null;
-              const parsedDescMs = parseTimerDurationMs(timerDesc);
-              const durationMs = Number.isFinite(parsedDescMs)
-                ? parsedDescMs
-                : callMeta?.durationMs ?? NaN;
-              const isExpiredTimer =
-                Number.isFinite(entryTs) &&
-                Number.isFinite(durationMs) &&
-                now > entryTs + durationMs + TIMER_EXPIRY_GRACE_MS;
-              if (isExpiredTimer) continue;
-              activeTasks.add(taskId);
-              const cond = callMeta?.condition || '';
-              if (cond && cond.toLowerCase() !== 'never') {
-                timerConditions.set(taskId, cond);
-              }
-            } else {
-              activeTasks.add(taskId);
-              if (isCron) recurringCronTasks.add(taskId);
-            }
-          }
-        }
-        const swarmMatches = header.matchAll(
-          /"status"\s*:\s*"added"[^}]*"conversation_id"\s*:\s*"([0-9a-f-]{36})"/gi,
-        );
-        for (const m of swarmMatches) {
-          if (m[1]) childConvIds.add(m[1]);
-        }
-        const subagentMatches = header.matchAll(
-          /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/gi,
-        );
-        for (const m of subagentMatches) {
-          if (m[1]) childConvIds.add(m[1]);
-        }
-      }
-    }
-    if (activeTasks.size > 0) return true;
-
-    // Check if any spawned Swarm worker / subagent transcript is still actively running
-    if (childConvIds.size > 0) {
-      const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
-      if (brainMatch) {
-        const brainRoot = brainMatch[1];
-        const selfConvId = String(brainMatch[2] || '').toLowerCase();
-        const now = Date.now();
-        for (const cid of childConvIds) {
-          if (cid.toLowerCase() === selfConvId) continue;
-          const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-          if (isChildTranscriptActive(childLog, now)) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 export function normalizeAntigravityTerminationReason(raw) {
   const text = String(raw || '').trim().toUpperCase();
   if (!text) return '';
   return text.replace(/^EXECUTOR_TERMINATION_REASON_/, '');
 }
 
-const QUOTA_ERROR_RE =
-  /RESOURCE_EXHAUSTED|baseline quota|individual quota|quota\b[^\n]{0,40}\b(?:reached|exceeded|limit|exhausted)|ai credit overages|\bcode\s*429\b/i;
-
 export function formatAntigravityErrorSummary(errorText = '', terminationReason = '') {
   const err = String(errorText || '').replace(/\s+/g, ' ').trim();
   const reason = normalizeAntigravityTerminationReason(terminationReason);
 
-  if (QUOTA_ERROR_RE.test(err)) {
-    const resetMatch =
-      err.match(/Resets?\s+in\s+([^.,;\n]+)/i) ||
-      err.match(/refresh(?:es)?\s+on\s+([^.,;\n]+)/i);
-    if (resetMatch && resetMatch[1]) {
-      return `已达模型额度上限（${cleanTitleText(resetMatch[1], 32)}后刷新）`;
-    }
-    return '已达模型额度上限，请刷新或切换模型';
+  if (ANTIGRAVITY_QUOTA_ERROR_RE.test(err)) {
+    return formatDetectedQuotaSummary(err);
   }
   if (reason === 'MAX_TOKEN_BUDGET_EXCEEDED') {
     return '已达 Token 预算上限';

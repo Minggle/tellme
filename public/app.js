@@ -428,6 +428,8 @@ const state = {
   view: (isEmbedPairMode || urlTab === 'pair') ? 'pair' : initialSavedView,
   selectedHost: safeStorageGet(STORAGE_KEYS.HOST, 'all'),
   muted: safeStorageGet(STORAGE_KEYS.MUTED, 'false') === 'true',
+  barkHasUrl: false,
+  relayHasKey: false,
   sessionsMap: new Map(),
   hosts: [],
   connState: 'connecting', // 'connecting' | 'connected' | 'disconnected'
@@ -801,8 +803,14 @@ async function toggleWakeLock() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.wantWakeLock && !state.wakeLockSentinel) {
-    acquireWakeLock();
+  if (document.visibilityState === 'visible') {
+    if (state.wantWakeLock && !state.wakeLockSentinel) {
+      acquireWakeLock();
+    }
+    if (pendingDomRender) {
+      renderAll();
+    }
+    refreshLiveTimestamps();
   }
 });
 
@@ -864,7 +872,7 @@ function setConnectionState(nextState) {
   }
 }
 
-function applySnapshotPayload(payload) {
+function applySnapshotPayload(payload, { sync = false } = {}) {
   state.hasSnapshot = true;
   state.authBlocked = false;
   state.sessionsMap.clear();
@@ -881,7 +889,11 @@ function applySnapshotPayload(payload) {
     state.muted = payload.muted;
     safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
   }
-  renderAll();
+  if (sync) {
+    renderAll();
+  } else {
+    scheduleRenderAll();
+  }
 }
 
 function handleRealtimeEvent(eventName, payload) {
@@ -904,7 +916,7 @@ function handleRealtimeEvent(eventName, payload) {
       state.muted = payload.muted;
       safeStorageSet(STORAGE_KEYS.MUTED, String(state.muted));
     }
-    renderAll();
+    scheduleRenderAll();
     if (payload.shouldNotify && s) {
       triggerFeedbackForSession(s);
     }
@@ -1089,6 +1101,8 @@ function getFilteredSessions(allSessions) {
   return allSessions.filter((s) => s.host === state.selectedHost);
 }
 
+let lastHostOptionsHtml = '';
+
 function renderHostFilter(allSessions) {
   const hosts = getDerivedHosts(allSessions);
   const validHostNames = new Set(hosts.map((h) => h.host));
@@ -1099,6 +1113,7 @@ function renderHostFilter(allSessions) {
   }
 
   const prevValue = state.selectedHost;
+  const targetValue = validHostNames.has(prevValue) || prevValue === 'all' ? prevValue : 'all';
   const optionsHtml = [
     `<option value="all">全部主机 (${allSessions.length})</option>`,
     ...hosts.map((h) => {
@@ -1108,8 +1123,13 @@ function renderHostFilter(allSessions) {
     }),
   ].join('');
 
-  els.hostFilterSelect.innerHTML = optionsHtml;
-  els.hostFilterSelect.value = validHostNames.has(prevValue) || prevValue === 'all' ? prevValue : 'all';
+  if (optionsHtml !== lastHostOptionsHtml) {
+    lastHostOptionsHtml = optionsHtml;
+    els.hostFilterSelect.innerHTML = optionsHtml;
+  }
+  if (els.hostFilterSelect.value !== targetValue) {
+    els.hostFilterSelect.value = targetValue;
+  }
 }
 
 function renderSummaryCounts(sessions) {
@@ -1236,8 +1256,76 @@ function renderSessionCardHtml(session, showToolTag) {
   `;
 }
 
+let lastRenderStructureKey = '';
+const lastCardKeys = new Map();
+let renderRafId = null;
+let pendingDomRender = false;
+
+function getSessionCardKey(session, showToolTag) {
+  const vs = getVisualState(session);
+  return [
+    vs.key,
+    showToolTag ? '1' : '0',
+    session.tool,
+    session.host,
+    session.hostOs,
+    session.status,
+    session.unread ? '1' : '0',
+    session.startedAt || 0,
+    session.updatedAt || 0,
+    session.title,
+    session.cwd,
+    session.summary,
+    session.model,
+    session.reasoningEffort,
+  ].join('\0');
+}
+
+function captureFocusedCardId() {
+  const active = document.activeElement;
+  if (!active || !els.sessionsRoot.contains(active)) return '';
+  const card = active.closest('.session-card[data-session-id]');
+  return card?.dataset?.sessionId || '';
+}
+
+function restoreFocusedCard(sessionId) {
+  if (!sessionId) return;
+  const selectorId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(sessionId)
+    : sessionId.replace(/["\\]/g, '\\$&');
+  const card = els.sessionsRoot.querySelector(`.session-card[data-session-id="${selectorId}"]`);
+  if (card && typeof card.focus === 'function') {
+    card.focus({ preventScroll: true });
+  }
+}
+
+function patchCardInPlace(session, showToolTag) {
+  const nextKey = getSessionCardKey(session, showToolTag);
+  if (lastCardKeys.get(session.id) === nextKey) return;
+  lastCardKeys.set(session.id, nextKey);
+
+  const selectorId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(session.id)
+    : session.id.replace(/["\\]/g, '\\$&');
+  const existing = els.sessionsRoot.querySelector(`.session-card[data-session-id="${selectorId}"]`);
+  if (!existing) return;
+
+  const wasFocused = Boolean(document.activeElement && existing.contains(document.activeElement));
+  const template = document.createElement('template');
+  template.innerHTML = renderSessionCardHtml(session, showToolTag).trim();
+  const nextEl = template.content.firstElementChild;
+  if (nextEl) {
+    existing.replaceWith(nextEl);
+    if (wasFocused && typeof nextEl.focus === 'function') {
+      nextEl.focus({ preventScroll: true });
+    }
+  }
+}
+
 function renderSessions(filteredSessions) {
   if (!state.hasSnapshot && filteredSessions.length === 0) {
+    lastRenderStructureKey = 'loading';
+    lastCardKeys.clear();
     els.sessionsRoot.innerHTML = `
       <div class="empty-state">
         <div class="empty-spinner"></div>
@@ -1252,26 +1340,85 @@ function renderSessions(filteredSessions) {
     const scopeHint = state.selectedHost === 'all'
       ? '尚未收到 AI 工具会话事件。运行 Claude、Codex、Antigravity、agy、DSH 或 ChatGPT 后将自动出现在这里。'
       : `主机「${state.selectedHost}」当前暂无会话记录。`;
-    els.sessionsRoot.innerHTML = `
-      <div class="empty-state">
-        <p class="empty-title">暂无会话</p>
-        <p class="empty-sub">${escapeHtml(scopeHint)}</p>
-      </div>
-    `;
+    const emptyKey = `empty:${state.selectedHost}`;
+    if (lastRenderStructureKey !== emptyKey) {
+      lastRenderStructureKey = emptyKey;
+      lastCardKeys.clear();
+      els.sessionsRoot.innerHTML = `
+        <div class="empty-state">
+          <p class="empty-title">暂无会话</p>
+          <p class="empty-sub">${escapeHtml(scopeHint)}</p>
+        </div>
+      `;
+    }
     return;
   }
 
   if (state.view === 'flat') {
     const sorted = sortSessionsFlat(filteredSessions);
+    const structureKey = `flat:${sorted.map((s) => s.id).join(',')}`;
+    if (structureKey === lastRenderStructureKey) {
+      for (const s of sorted) {
+        patchCardInPlace(s, true);
+      }
+      return;
+    }
+
+    const focusedId = captureFocusedCardId();
+    lastRenderStructureKey = structureKey;
+    lastCardKeys.clear();
+    for (const s of sorted) {
+      lastCardKeys.set(s.id, getSessionCardKey(s, true));
+    }
     els.sessionsRoot.innerHTML = `
       <div class="flat-list">
         ${sorted.map((s) => renderSessionCardHtml(s, true)).join('')}
       </div>
     `;
+    restoreFocusedCard(focusedId);
     return;
   }
 
   const groups = groupSessionsByTool(filteredSessions);
+  const structureKey = `grouped:${groups.map((g) => `${g.tool}[${g.items.map((s) => s.id).join(',')}]`).join('|')}`;
+  if (structureKey === lastRenderStructureKey) {
+    for (const group of groups) {
+      const groupEl = els.sessionsRoot.querySelector(`.tool-group[data-tool="${group.tool}"]`);
+      if (groupEl) {
+        const unreadBadgeClass = group.counts.waiting_input > 0
+          ? 'has-waiting'
+          : (group.counts.error_unread > 0
+            ? 'has-error'
+            : (group.counts.completed_unread > 0 ? 'has-completed' : ''));
+        const badgeLabel = group.counts.unreadTotal > 0
+          ? `${group.counts.unreadTotal} 未读`
+          : `${group.counts.total} 项`;
+        const badgeEl = groupEl.querySelector('.group-unread-badge');
+        if (badgeEl) {
+          badgeEl.className = `group-unread-badge ${unreadBadgeClass}`.trim();
+          badgeEl.textContent = badgeLabel;
+        }
+        const readAllBtn = groupEl.querySelector('.group-read-all-btn');
+        if (readAllBtn) {
+          readAllBtn.disabled = !(group.counts.unreadTotal > 0);
+        }
+      }
+      for (const s of group.items) {
+        patchCardInPlace(s, false);
+      }
+    }
+    return;
+  }
+
+  const focusedId = captureFocusedCardId();
+  lastRenderStructureKey = structureKey;
+  lastCardKeys.clear();
+  for (const group of groups) {
+    for (const s of group.items) {
+      lastCardKeys.set(s.id, getSessionCardKey(s, false));
+    }
+  }
+
   const groupsHtml = groups.map((group) => {
     const unreadBadgeClass = group.counts.waiting_input > 0
       ? 'has-waiting'
@@ -1310,9 +1457,15 @@ function renderSessions(filteredSessions) {
   }).join('');
 
   els.sessionsRoot.innerHTML = `<div class="groups-grid">${groupsHtml}</div>`;
+  restoreFocusedCard(focusedId);
 }
 
 function renderAll() {
+  if (renderRafId !== null) {
+    window.cancelAnimationFrame(renderRafId);
+    renderRafId = null;
+  }
+  pendingDomRender = false;
   const allSessions = getAllSessions();
   renderHostFilter(allSessions);
   const filtered = getFilteredSessions(allSessions);
@@ -1330,11 +1483,26 @@ function renderAll() {
   }
 }
 
+function scheduleRenderAll() {
+  if (document.hidden) {
+    // Keep browser tab title badge "(N)" up to date while skipping hidden DOM work
+    renderSummaryCounts(getFilteredSessions(getAllSessions()));
+    pendingDomRender = true;
+    return;
+  }
+  if (renderRafId !== null) return;
+  renderRafId = window.requestAnimationFrame(() => {
+    renderRafId = null;
+    renderAll();
+  });
+}
+
 // ============================================================
 // Live 1s Tick (Elapsed Time & Relative Timestamps)
 // ============================================================
 
-window.setInterval(() => {
+function refreshLiveTimestamps() {
+  if (document.hidden || state.view === 'pair') return;
   const now = Date.now();
   const elapsedNodes = els.sessionsRoot.querySelectorAll('[data-elapsed-start]');
   for (const el of elapsedNodes) {
@@ -1350,7 +1518,9 @@ window.setInterval(() => {
       el.textContent = formatRelativeTime(ts);
     }
   }
-}, 1000);
+}
+
+window.setInterval(refreshLiveTimestamps, 1000);
 
 // ============================================================
 // User Actions
@@ -1715,12 +1885,15 @@ async function loadRelaySettings() {
   try {
     const data = await apiFetch('/api/relay');
     const relay = data?.relay || {};
+    state.relayHasKey = Boolean(relay.hasKey);
     els.relayEnabledInput.checked = Boolean(relay.enabled);
     if (!els.relayUrlInput.matches(':focus')) {
       els.relayUrlInput.value = relay.url || '';
     }
-    if (!els.relayKeyInput.matches(':focus')) {
-      els.relayKeyInput.value = relay.key || '';
+    if (els.relayKeyInput) {
+      els.relayKeyInput.placeholder = state.relayHasKey
+        ? '已保存密钥（留空保持不变，输入新值可覆盖）'
+        : '中继注册密钥（可选，RELAY_REGISTRATION_KEY）';
     }
     if (!els.relayCodeInput.matches(':focus')) {
       els.relayCodeInput.value = relay.code || '';
@@ -1739,16 +1912,26 @@ async function saveRelaySettings(regenerateCode = false) {
   const key = String(els.relayKeyInput?.value || '').trim();
   const code = String(els.relayCodeInput?.value || '').trim();
   try {
+    const body = {
+      enabled,
+      url,
+      ...(regenerateCode ? { regenerateCode: true } : { code }),
+    };
+    if (key) {
+      body.key = key;
+    }
     const data = await apiFetch('/api/relay', {
       method: 'POST',
-      body: JSON.stringify({
-        enabled,
-        url,
-        key,
-        ...(regenerateCode ? { regenerateCode: true } : { code }),
-      }),
+      body: JSON.stringify(body),
     });
     const relay = data?.relay || {};
+    state.relayHasKey = Boolean(relay.hasKey);
+    if (els.relayKeyInput) {
+      els.relayKeyInput.value = '';
+      els.relayKeyInput.placeholder = state.relayHasKey
+        ? '已保存密钥（留空保持不变，输入新值可覆盖）'
+        : '中继注册密钥（可选，RELAY_REGISTRATION_KEY）';
+    }
     if (els.relayCodeInput) {
       els.relayCodeInput.value = relay.code || '';
     }
@@ -1907,11 +2090,14 @@ async function loadBarkSettings() {
   try {
     const data = await apiFetch('/api/bark');
     const bark = data?.bark || {};
+    state.barkHasUrl = Boolean(bark.hasUrl);
     els.barkEnabledInput.checked = Boolean(bark.enabled);
-    if (!els.barkUrlInput.matches(':focus')) {
-      els.barkUrlInput.value = bark.url || '';
+    if (els.barkUrlInput) {
+      els.barkUrlInput.placeholder = state.barkHasUrl
+        ? `已保存：${bark.urlMasked || '***'}（留空保持不变，输入新值可覆盖）`
+        : 'Bark 推送地址或 Device Key（如 https://api.day.app/你的Key）';
     }
-    els.barkStatusText.textContent = bark.enabled && bark.url
+    els.barkStatusText.textContent = bark.enabled && state.barkHasUrl
       ? '状态：已启用 Bark 锁屏推送'
       : '状态：未启用（填写 Bark 地址或 Key 并勾选启用后保存）';
   } catch (err) {
@@ -1926,11 +2112,23 @@ async function saveBarkSettings() {
   const url = String(els.barkUrlInput?.value || '').trim();
   const { url: dashUrl } = getActiveQrUrl();
   try {
-    await apiFetch('/api/bark', {
+    const body = { enabled, dashboardUrl: dashUrl || '' };
+    if (url) {
+      body.url = url;
+    }
+    const data = await apiFetch('/api/bark', {
       method: 'POST',
-      body: JSON.stringify({ enabled, url, dashboardUrl: dashUrl || '' }),
+      body: JSON.stringify(body),
     });
-    els.barkStatusText.textContent = enabled && url ? '已保存并立即生效！' : '已保存（当前未启用推送）';
+    const bark = data?.bark || {};
+    state.barkHasUrl = Boolean(bark.hasUrl);
+    if (els.barkUrlInput) {
+      els.barkUrlInput.value = '';
+      els.barkUrlInput.placeholder = state.barkHasUrl
+        ? `已保存：${bark.urlMasked || '***'}（留空保持不变，输入新值可覆盖）`
+        : 'Bark 推送地址或 Device Key（如 https://api.day.app/你的Key）';
+    }
+    els.barkStatusText.textContent = enabled && state.barkHasUrl ? '已保存并立即生效！' : '已保存（当前未启用推送）';
     showToast('Bark 推送配置已保存', 'success', 2000);
   } catch (err) {
     els.barkStatusText.textContent = `保存失败：${err.message}`;
@@ -1939,7 +2137,7 @@ async function saveBarkSettings() {
 
 async function sendBarkTest() {
   const url = String(els.barkUrlInput?.value || '').trim();
-  if (!url) {
+  if (!url && !state.barkHasUrl) {
     els.barkStatusText.textContent = '请先填写 Bark 推送地址或 Device Key';
     return;
   }
@@ -1947,9 +2145,11 @@ async function sendBarkTest() {
   els.barkStatusText.textContent = '正在通过苹果 APNs 发送测试通知…';
   try {
     const { url: dashUrl } = getActiveQrUrl();
+    const body = { dashboardUrl: dashUrl || '' };
+    if (url) body.url = url;
     const res = await apiFetch('/api/bark/test', {
       method: 'POST',
-      body: JSON.stringify({ url, dashboardUrl: dashUrl || '' }),
+      body: JSON.stringify(body),
     });
     if (res?.ok) {
       els.barkStatusText.textContent = '测试通知已发出，请查看您的 iPad / iPhone！';
@@ -2028,7 +2228,7 @@ function renderQrModalContent() {
     els.qrCopyBtn.disabled = true;
   }
 
-  if (info?.authRequired && !info?.token && !state.token) {
+  if (info?.authRequired && url && !url.includes('token=') && !state.token) {
     els.qrHint.textContent = `${reason}。提示：当前 Hub 已启用 Token 鉴权，建议先输入 Token 再扫码以便自动免输密码。`;
   } else {
     els.qrHint.textContent = reason;

@@ -107,11 +107,20 @@ export function createMacosNotifyWatcher(options = {}) {
     dbPath = options.dbPath || config?.watchers?.macosNotifyDbPath || '',
     pollMs = Number(options.pollMs || config?.watchers?.macosNotifyPollMs) || 2000,
     host = options.host || config?.hostAlias,
+    getHostAlias,
     hostOs = options.hostOs || config?.os || process.platform,
     platform = options.platform || process.platform,
     replayExisting = Boolean(options.replayExisting),
     onEvent,
   } = options;
+
+  const resolveHost = () => {
+    if (typeof getHostAlias === 'function') {
+      const val = String(getHostAlias() || '').trim();
+      if (val) return val;
+    }
+    return host;
+  };
 
   let timer = null;
   let running = false;
@@ -244,10 +253,11 @@ export function createMacosNotifyWatcher(options = {}) {
             : Date.now();
 
         if (store) {
+          const currentHost = resolveHost();
           const result = store.ingestEvent(
             {
               tool: 'chatgpt',
-              host,
+              host: currentHost,
               hostOs,
               event: 'notification',
               status: 'completed',
@@ -260,7 +270,7 @@ export function createMacosNotifyWatcher(options = {}) {
                 source: 'macos_usernoted',
               },
             },
-            { host, hostOs },
+            { host: currentHost, hostOs },
           );
           if (result) {
             ingested += 1;

@@ -167,7 +167,8 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     const info = await infoRes.json();
     assert.equal(info.port, port);
     assert.equal(info.authRequired, true);
-    assert.equal(info.token, 'secret-token-123');
+    assert.equal(info.hasToken, true);
+    assert.equal(info.token, undefined);
     assert.equal(info.qrUrls.lan, `http://192.168.1.50:${port}/?token=secret-token-123`);
     assert.equal(info.qrUrls.tailscale, `http://100.114.173.27:${port}/?token=secret-token-123`);
     assert.equal(info.qrUrls.magicDns, `http://mac-mini.tail.ts.net:${port}/?token=secret-token-123`);
@@ -1799,5 +1800,139 @@ describe('server: HTTP API, Auth, SSE, and offline QR integration', () => {
     const after = hub.store.getSession(res.session.id);
     assert.equal(after.status, 'running');
     assert.equal(after.lastEventType, 'thread-active');
+  });
+
+  it('enforces CORS origin whitelist, blocks cross-origin & DNS rebinding on sensitive routes, and masks relay/bark secrets', async () => {
+    const dataDir = makeTempDir('tellme-sec-hardening-');
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const hub = createTellMeServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      hostAlias: 'Mac-Original',
+      token: 'tok-sec-123',
+      startWatchers: false,
+      startRelay: false,
+      startUpstreamPull: false,
+      nativeNotifications: false,
+      getNetworkInfo: async (port) => ({
+        lanIps: ['192.168.1.10'],
+        tailscaleIps: [],
+        urls: { local: `http://127.0.0.1:${port}`, lan: `http://192.168.1.10:${port}`, tailscale: null, magicDns: null },
+      }),
+    });
+    cleanups.push(() => hub.stop());
+    const { url, port } = await hub.start();
+
+    // 1. Cross-origin browser request without token is rejected with 403 and no wildcard CORS
+    const evilInfoRes = await fetch(`${url}/api/info`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(evilInfoRes.status, 403);
+    assert.equal(evilInfoRes.headers.get('access-control-allow-origin'), null);
+
+    // 2. DNS Rebinding (direct loopback socket with non-loopback Host) is rejected with 403
+    const rebindStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/shutdown',
+          headers: {
+            Host: `rebind.evil.com:${port}`,
+            Origin: `http://rebind.evil.com:${port}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(rebindStatus, 403);
+
+    // 3. Trusted loopback OPTIONS preflight echoes origin and includes DELETE
+    const preflightRes = await fetch(`${url}/api/sessions/tm_abc`, {
+      method: 'OPTIONS',
+      headers: { Origin: `http://127.0.0.1:${port}` },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`);
+    assert.ok(preflightRes.headers.get('access-control-allow-methods')?.includes('DELETE'));
+
+    // 4. Relay & Bark endpoints mask secrets and preserve existing values on blank updates
+    const relaySaveRes = await fetch(`${url}/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        url: 'https://relay.example.com',
+        key: 'super-secret-relay-key',
+      }),
+    });
+    assert.equal(relaySaveRes.status, 200);
+    const relaySaved = await relaySaveRes.json();
+    assert.equal(relaySaved.relay.hasKey, true);
+    assert.equal(relaySaved.relay.key, undefined);
+
+    // Blank key update preserves stored key; clearKey clears it
+    const relayKeepRes = await fetch(`${url}/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false, url: 'https://relay.example.com', key: '' }),
+    });
+    const relayKept = await relayKeepRes.json();
+    assert.equal(relayKept.relay.hasKey, true);
+
+    const relayClearRes = await fetch(`${url}/api/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false, clearKey: true }),
+    });
+    const relayCleared = await relayClearRes.json();
+    assert.equal(relayCleared.relay.hasKey, false);
+
+    // Bark masking & preserve/clear
+    const barkSaveRes = await fetch(`${url}/api/bark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, url: 'https://api.day.app/MySecretDeviceKey999' }),
+    });
+    assert.equal(barkSaveRes.status, 200);
+    const barkSaved = await barkSaveRes.json();
+    assert.equal(barkSaved.bark.hasUrl, true);
+    assert.equal(barkSaved.bark.url, undefined);
+    assert.ok(barkSaved.bark.urlMasked.includes('***'));
+    assert.ok(!barkSaved.bark.urlMasked.includes('MySecretDeviceKey999'));
+
+    const barkToggleRes = await fetch(`${url}/api/bark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const barkToggled = await barkToggleRes.json();
+    assert.equal(barkToggled.bark.hasUrl, true);
+
+    const barkClearRes = await fetch(`${url}/api/bark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false, clearUrl: true }),
+    });
+    const barkCleared = await barkClearRes.json();
+    assert.equal(barkCleared.bark.hasUrl, false);
+
+    // 5. Hot-updating hostAlias propagates to /api/health
+    const aliasRes = await fetch(`${url}/api/upstream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false, hostAlias: 'Mac-Renamed' }),
+    });
+    assert.equal(aliasRes.status, 200);
+    const healthAfter = await (await fetch(`${url}/api/health`)).json();
+    assert.equal(healthAfter.host, 'Mac-Renamed');
   });
 });

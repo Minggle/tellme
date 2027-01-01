@@ -179,29 +179,68 @@ export function inspectRolloutTurnState(rolloutPath) {
   return 'unknown';
 }
 
-function readSessionIndexTitles(dbPath) {
+const SESSION_INDEX_TAIL_BYTES = 256 * 1024;
+
+function readSessionIndexTitlesCached(dbPath, cacheSlot) {
   const indexPath = path.join(path.dirname(dbPath), 'session_index.jsonl');
-  const map = new Map();
-  if (!fs.existsSync(indexPath)) return map;
+  let stat;
   try {
-    const raw = fs.readFileSync(indexPath, 'utf8');
-    const lines = raw.split(/\r?\n/);
-    const start = Math.max(0, lines.length - 300);
-    for (let i = start; i < lines.length; i += 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.id && entry?.thread_name) {
-          map.set(String(entry.id), String(entry.thread_name));
+    stat = fs.statSync(indexPath);
+  } catch {
+    cacheSlot.indexPath = '';
+    cacheSlot.sig = '';
+    cacheSlot.map = new Map();
+    return cacheSlot.map;
+  }
+
+  const sig = `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
+  if (cacheSlot.indexPath === indexPath && cacheSlot.sig === sig && cacheSlot.map) {
+    return cacheSlot.map;
+  }
+
+  const map = new Map();
+  let fd;
+  try {
+    fd = fs.openSync(indexPath, 'r');
+    const size = Number(stat.size) || 0;
+    if (size > 0) {
+      const readLen = Math.min(size, SESSION_INDEX_TAIL_BYTES);
+      const offset = size - readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+      if (bytesRead > 0) {
+        const raw = buf.toString('utf8', 0, bytesRead);
+        const lines = raw.split(/\r?\n/);
+        const startIdx = offset > 0 ? 1 : 0;
+        for (let i = startIdx; i < lines.length; i += 1) {
+          const line = lines[i].trim();
+          if (!line) continue;
+          try {
+            const entry = JSON.parse(line);
+            if (entry?.id && entry?.thread_name) {
+              map.set(String(entry.id), String(entry.thread_name));
+            }
+          } catch {
+            // Ignore malformed JSONL line
+          }
         }
-      } catch {
-        // Ignore malformed JSONL line
       }
     }
   } catch {
     // Ignore unreadable index
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
   }
+
+  cacheSlot.indexPath = indexPath;
+  cacheSlot.sig = sig;
+  cacheSlot.map = map;
   return map;
 }
 
@@ -253,9 +292,20 @@ export function createCodexSqliteWatcher(options = {}) {
         DEFAULT_ACTIVE_TURN_STALE_MS,
       ),
     host = options.host || config?.hostAlias,
+    getHostAlias,
     hostOs = options.hostOs || config?.os || process.platform,
     onEvent,
   } = options;
+
+  const resolveHost = () => {
+    if (typeof getHostAlias === 'function') {
+      const val = String(getHostAlias() || '').trim();
+      if (val) return val;
+    }
+    return host;
+  };
+
+  const sessionIndexCache = { indexPath: '', sig: '', map: new Map() };
 
   let timer = null;
   let running = false;
@@ -283,6 +333,7 @@ export function createCodexSqliteWatcher(options = {}) {
 
   function ingestRow(row, indexTitles, { isInitialRecent = false } = {}) {
     if (!store) return null;
+    const currentHost = resolveHost();
     const rowTs = toTimestampMs(row);
     const title = pickThreadTitle(row, indexTitles);
     const cwd = row.cwd ? String(row.cwd) : '';
@@ -296,7 +347,7 @@ export function createCodexSqliteWatcher(options = {}) {
     const probeNormalized = normalizeEvent(
       {
         tool: 'codex',
-        host,
+        host: currentHost,
         hostOs,
         sessionId: String(row.id),
         event: 'thread-active',
@@ -305,7 +356,7 @@ export function createCodexSqliteWatcher(options = {}) {
         transcriptPath: rolloutPath,
         timestamp: rowTs,
       },
-      { host, hostOs },
+      { host: currentHost, hostOs },
     );
 
     const existing = store.getSession(probeNormalized.id);
@@ -328,7 +379,7 @@ export function createCodexSqliteWatcher(options = {}) {
       payload = existing
         ? {
             tool: 'codex',
-            host,
+            host: currentHost,
             hostOs,
             sessionId: String(row.id),
             metadataOnly: true,
@@ -339,7 +390,7 @@ export function createCodexSqliteWatcher(options = {}) {
           }
         : {
             tool: 'codex',
-            host,
+            host: currentHost,
             hostOs,
             sessionId: String(row.id),
             event: 'idle',
@@ -352,7 +403,7 @@ export function createCodexSqliteWatcher(options = {}) {
     } else if (isCompletedLocked || !isActivelyWriting) {
       payload = {
         tool: 'codex',
-        host,
+        host: currentHost,
         hostOs,
         sessionId: String(row.id),
         metadataOnly: true,
@@ -364,7 +415,7 @@ export function createCodexSqliteWatcher(options = {}) {
     } else {
       payload = {
         tool: 'codex',
-        host,
+        host: currentHost,
         hostOs,
         sessionId: String(row.id),
         event: 'thread-active',
@@ -379,7 +430,7 @@ export function createCodexSqliteWatcher(options = {}) {
     if (model) payload.model = model;
     if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
 
-    const result = store.ingestEvent(payload, { host, hostOs });
+    const result = store.ingestEvent(payload, { host: currentHost, hostOs });
     if (result && typeof onEvent === 'function' && result.changed) {
       onEvent(result);
     }
@@ -427,7 +478,7 @@ export function createCodexSqliteWatcher(options = {}) {
               : 'created_at_ms';
       const archivedWhere = cols.has('archived') ? 'archived = 0' : '1 = 1';
 
-      const indexTitles = readSessionIndexTitles(dbPath);
+      const indexTitles = readSessionIndexTitlesCached(dbPath, sessionIndexCache);
       let ingested = 0;
 
       if (!initialized) {
@@ -516,7 +567,7 @@ export function createCodexSqliteWatcher(options = {}) {
   function reconcileStaleRunning() {
     if (!store || typeof store.listSessions !== 'function') return;
     const now = Date.now();
-    const codexSessions = store.listSessions({ tool: 'codex', host });
+    const codexSessions = store.listSessions({ tool: 'codex', host: resolveHost() });
     for (const sess of codexSessions) {
       const rolloutMtime = getRolloutMtimeMs(sess.transcriptPath);
       const lastActivity =

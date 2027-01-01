@@ -343,4 +343,70 @@ describe('store: native node:sqlite persistence and lifecycle', () => {
       store.close();
     }
   });
+
+  it('deleteSession removes associated events and pruneOldSessions only prunes old read terminal sessions', () => {
+    const dbPath = makeTempDbPath();
+    const store = createStore(dbPath);
+    try {
+      const now = 1800000000000;
+      const oldTs = now - 20 * 24 * 60 * 60 * 1000;
+      const recentTs = now - 60 * 1000;
+
+      // 1) Old read idle session -> should be pruned
+      const oldRead = store.ingestEvent({
+        tool: 'claude',
+        host: 'mac',
+        sessionId: 'old-read',
+        event: 'Stop',
+        status: 'completed',
+        timestamp: oldTs,
+      });
+      store.markRead(oldRead.session.id);
+
+      // 2) Old UNREAD completed session -> must NOT be pruned
+      const oldUnread = store.ingestEvent({
+        tool: 'claude',
+        host: 'mac',
+        sessionId: 'old-unread',
+        event: 'Stop',
+        status: 'completed',
+        timestamp: oldTs,
+      });
+
+      // 3) Old running session -> must NOT be pruned
+      const oldRunning = store.ingestEvent({
+        tool: 'claude',
+        host: 'mac',
+        sessionId: 'old-running',
+        event: 'PreToolUse',
+        status: 'running',
+        timestamp: oldTs,
+      });
+
+      // 4) Recent read session -> must NOT be pruned
+      const recentRead = store.ingestEvent({
+        tool: 'claude',
+        host: 'mac',
+        sessionId: 'recent-read',
+        event: 'Stop',
+        status: 'completed',
+        timestamp: recentTs,
+      });
+      store.markRead(recentRead.session.id);
+
+      const pruned = store.pruneOldSessions({ maxAgeMs: 14 * 24 * 60 * 60 * 1000, maxReadCount: 10, now });
+      assert.equal(pruned, 1);
+      assert.equal(store.getSession(oldRead.session.id), null);
+      assert.equal(store.getRecentEvents(oldRead.session.id, 10).length, 0);
+      assert.ok(store.getSession(oldUnread.session.id));
+      assert.ok(store.getSession(oldRunning.session.id));
+      assert.ok(store.getSession(recentRead.session.id));
+
+      // Explicit deleteSession also removes events
+      assert.equal(store.deleteSession(recentRead.session.id), true);
+      assert.equal(store.getRecentEvents(recentRead.session.id, 10).length, 0);
+    } finally {
+      store.close();
+    }
+  });
 });

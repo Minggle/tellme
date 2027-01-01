@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getConfigPath, getDbPath, loadConfig, saveConfig } from './config.mjs';
 import { dispatchRemoteNotification } from './notifier-hook.mjs';
@@ -11,10 +10,12 @@ import { focusToolWindow, getNetworkInfo, sendNativeNotification } from './platf
 import {
   ProtocolError,
   TOOL_META,
+  computeCounts,
   groupSessionsByTool,
   normalizeEvent,
   normalizeTool,
 } from './protocol.mjs';
+import { createReconciler } from './reconciler.mjs';
 import {
   createRelayClient,
   generateRelayCode,
@@ -50,6 +51,51 @@ const MIME_TYPES = {
 };
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isLoopbackHostHeader(hostHeader) {
+  if (typeof hostHeader !== 'string') return false;
+  const raw = hostHeader.trim();
+  if (!raw || /[\s/\\@?#]/.test(raw)) return false;
+  if (raw === '::1') return true;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    if (parsed.pathname !== '/' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return false;
+    }
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackOriginUrl(parsedUrl) {
+  if (!parsedUrl) return false;
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return false;
+  return LOOPBACK_HOSTNAMES.has(parsedUrl.hostname.toLowerCase());
+}
+
+function maskBarkUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length === 0) return parsed.origin;
+      const maskedSegments = segments.map((seg, idx) => {
+        if (idx === 0 && seg !== 'push') {
+          return seg.length <= 6 ? '***' : `${seg.slice(0, 3)}***${seg.slice(-3)}`;
+        }
+        return seg;
+      });
+      return `${parsed.origin}/${maskedSegments.join('/')}`;
+    } catch {
+      return '***';
+    }
+  }
+  return trimmed.length <= 6 ? '***' : `${trimmed.slice(0, 3)}***${trimmed.slice(-3)}`;
+}
 
 function readPackageVersion() {
   try {
@@ -60,15 +106,13 @@ function readPackageVersion() {
   }
 }
 
-function sendJson(res, statusCode, data) {
+function sendJson(res, statusCode, data, extraHeaders = {}) {
   if (res.writableEnded) return;
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TellMe-Token',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -238,7 +282,7 @@ export function createTellMeServer(options = {}) {
     return {
       sessions,
       groups: groupSessionsByTool(sessions),
-      counts: store.getCounts(),
+      counts: computeCounts(sessions),
       hosts: store.getHosts(),
       muted: getMuted(),
       updatedAt: Date.now(),
@@ -289,6 +333,7 @@ export function createTellMeServer(options = {}) {
     getSnapshot: buildSnapshot,
     authorizeWs: authorizeRelayWs,
     hostAlias: config.hostAlias,
+    getHostAlias: getEffectiveHostAlias,
     version,
     WebSocketImpl: options.WebSocketImpl,
   });
@@ -472,6 +517,17 @@ export function createTellMeServer(options = {}) {
     };
   }
 
+  function getSanitizedBarkConfig() {
+    const bark = getEffectiveBarkConfig();
+    return {
+      enabled: bark.enabled,
+      hasUrl: Boolean(bark.url),
+      urlMasked: maskBarkUrl(bark.url),
+      sound: bark.sound,
+      dashboardUrl: bark.dashboardUrl,
+    };
+  }
+
   function notifyForResult(result) {
     if (!result?.shouldNotify || getMuted()) return;
     const session = result.session;
@@ -561,6 +617,7 @@ export function createTellMeServer(options = {}) {
     },
     dbPath: options.codexDbPath || config.watchers?.codexSqlitePath,
     host: config.hostAlias,
+    getHostAlias: getEffectiveHostAlias,
     hostOs: config.os,
     onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
@@ -579,6 +636,7 @@ export function createTellMeServer(options = {}) {
     },
     dbPath: options.macosNotifyDbPath || config.watchers?.macosNotifyDbPath,
     host: config.hostAlias,
+    getHostAlias: getEffectiveHostAlias,
     hostOs: config.os,
     onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
@@ -596,19 +654,116 @@ export function createTellMeServer(options = {}) {
       },
     },
     host: config.hostAlias,
+    getHostAlias: getEffectiveHostAlias,
     hostOs: config.os,
     execFileAsync: options.herdrExecFileAsync,
     onEvent: (res) => handleIngestedResult(res, { fromLocalWatcher: true }),
   });
 
+  function hasValidToken(req, urlObj) {
+    if (!config.token) return false;
+    const candidate = extractRequestToken(req, urlObj);
+    return timingSafeMatch(candidate, config.token);
+  }
+
+  function isTrustedOrigin(req) {
+    const rawOrigin = req.headers?.origin;
+    const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+
+    if (rawOrigin === undefined || rawOrigin === null || String(rawOrigin).trim() === '') {
+      return secFetchSite !== 'cross-site';
+    }
+
+    const originStr = String(rawOrigin).trim();
+    if (originStr.toLowerCase() === 'null') {
+      return false;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(originStr);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+
+    if (isLoopbackOriginUrl(parsed)) {
+      return true;
+    }
+
+    // Direct loopback connection without proxy headers: never allow non-loopback Origin (anti-DNS-rebinding)
+    if (isLoopbackRequest(req)) {
+      return false;
+    }
+
+    // Alma Relay tunneled request: allow configured relay origin
+    if (req.headers?.['x-tellme-relay'] === '1') {
+      const effectiveRelay = getEffectiveRelayConfig();
+      if (effectiveRelay.url) {
+        try {
+          if (new URL(effectiveRelay.url).origin === parsed.origin) {
+            return true;
+          }
+        } catch {
+          // ignore malformed relay url
+        }
+      }
+    }
+
+    const originHost = parsed.host.toLowerCase();
+    const reqHost = String(req.headers?.host || '').trim().toLowerCase();
+    if (reqHost && originHost === reqHost) {
+      return true;
+    }
+
+    const forwardedHost = String(req.headers?.['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (forwardedHost && originHost === forwardedHost) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function buildCorsHeaders(req) {
+    const rawOrigin = req.headers?.origin;
+    if (!rawOrigin || !isTrustedOrigin(req)) {
+      return {};
+    }
+    return {
+      'Access-Control-Allow-Origin': String(rawOrigin).trim(),
+      Vary: 'Origin',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TellMe-Token',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    };
+  }
+
+  function isSensitiveOrWriteRoute(method, pathname) {
+    if (method !== 'GET' && method !== 'HEAD') return true;
+    return (
+      pathname === '/api/info' ||
+      pathname === '/api/relay' ||
+      pathname === '/api/upstream' ||
+      pathname === '/api/bark' ||
+      pathname === '/api/shutdown'
+    );
+  }
+
   function isAuthorized(req, urlObj) {
     if (!config.token) return true;
     if (isPublicRoute(req.method, urlObj.pathname)) return true;
-    if (config.allowLoopbackWithoutToken !== false && isLoopbackRequest(req)) {
+    if (
+      config.allowLoopbackWithoutToken !== false &&
+      isLoopbackRequest(req) &&
+      isLoopbackHostHeader(req.headers?.host)
+    ) {
       return true;
     }
-    const candidate = extractRequestToken(req, urlObj);
-    return timingSafeMatch(candidate, config.token);
+    return hasValidToken(req, urlObj);
   }
 
   function serveStatic(req, res, pathname) {
@@ -653,6 +808,9 @@ export function createTellMeServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    const corsHeaders = buildCorsHeaders(req);
+    const replyJson = (statusCode, data) => sendJson(res, statusCode, data, corsHeaders);
+
     try {
       const hostHeader = req.headers?.host || '127.0.0.1';
       const urlObj = new URL(req.url || '/', `http://${hostHeader}`);
@@ -660,27 +818,36 @@ export function createTellMeServer(options = {}) {
       const method = req.method || 'GET';
 
       if (method === 'OPTIONS') {
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TellMe-Token',
-          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        });
+        res.writeHead(204, corsHeaders);
         res.end();
         return;
       }
 
+      if (isSensitiveOrWriteRoute(method, pathname)) {
+        // Anti-DNS-rebinding: reject direct loopback requests carrying a non-loopback Host header
+        if (isLoopbackRequest(req) && !isLoopbackHostHeader(req.headers?.host)) {
+          replyJson(403, { ok: false, error: 'forbidden_host' });
+          return;
+        }
+        // Reject untrusted cross-origin browser requests unless authenticated with a valid token
+        if (!hasValidToken(req, urlObj) && !isTrustedOrigin(req)) {
+          replyJson(403, { ok: false, error: 'forbidden_cross_origin' });
+          return;
+        }
+      }
+
       if (!isAuthorized(req, urlObj)) {
-        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        replyJson(401, { ok: false, error: 'unauthorized' });
         return;
       }
 
       // GET /api/health
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           version,
           uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
-          host: config.hostAlias,
+          host: getEffectiveHostAlias(),
           os: config.os,
         });
         return;
@@ -688,9 +855,10 @@ export function createTellMeServer(options = {}) {
 
       // GET /api/info
       if (method === 'GET' && pathname === '/api/info') {
+        const forceRefresh = urlObj.searchParams.get('refresh') === '1';
         const netInfo = options.getNetworkInfo
-          ? await options.getNetworkInfo(actualPort)
-          : await getNetworkInfo(actualPort);
+          ? await options.getNetworkInfo(actualPort, { forceRefresh })
+          : await getNetworkInfo(actualPort, { forceRefresh });
 
         const withToken = (baseUrl) => {
           if (!baseUrl) return null;
@@ -708,13 +876,13 @@ export function createTellMeServer(options = {}) {
             : upstreamBaseUrl
           : null;
 
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           host: getEffectiveHostAlias(),
           os: config.os,
           port: actualPort,
           authRequired: Boolean(config.token),
-          token: config.token,
+          hasToken: Boolean(config.token),
           urls: {
             ...netInfo.urls,
             relay: relayClientUrl,
@@ -757,12 +925,12 @@ export function createTellMeServer(options = {}) {
 
         const sessions = store.listSessions(filters);
         const groups = groupSessionsByTool(sessions);
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           view,
           sessions,
           groups,
-          counts: store.getCounts(filters),
+          counts: computeCounts(sessions),
           muted: getMuted(),
           hosts: store.getHosts(),
           updatedAt: Date.now(),
@@ -775,7 +943,7 @@ export function createTellMeServer(options = {}) {
         const body = await readJsonBody(req);
         const rawEvents = Array.isArray(body?.events) ? body.events : [body];
         if (rawEvents.length === 0) {
-          sendJson(res, 400, { ok: false, error: 'EMPTY_EVENTS', message: 'No events provided' });
+          replyJson(400, { ok: false, error: 'EMPTY_EVENTS', message: 'No events provided' });
           return;
         }
 
@@ -801,7 +969,7 @@ export function createTellMeServer(options = {}) {
           handleIngestedResult(result, { fromUpstream });
         }
 
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           accepted: results.length,
           sessions: results.map((r) => r.session),
@@ -822,7 +990,7 @@ export function createTellMeServer(options = {}) {
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
-          'Access-Control-Allow-Origin': '*',
+          ...corsHeaders,
         });
         res.flushHeaders?.();
 
@@ -855,7 +1023,7 @@ export function createTellMeServer(options = {}) {
           ...(host ? { host } : {}),
           ...snap,
         });
-        sendJson(res, 200, { ok: true, updated });
+        replyJson(200, { ok: true, updated });
         return;
       }
 
@@ -866,12 +1034,12 @@ export function createTellMeServer(options = {}) {
         try {
           sessionId = decodeURIComponent(readMatch[1]);
         } catch {
-          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          replyJson(400, { ok: false, error: 'invalid_uri' });
           return;
         }
         const session = store.markRead(sessionId);
         if (!session) {
-          sendJson(res, 404, { ok: false, error: 'not_found' });
+          replyJson(404, { ok: false, error: 'not_found' });
           return;
         }
         if (!isUpstreamForwardedRequest(req)) {
@@ -884,7 +1052,7 @@ export function createTellMeServer(options = {}) {
           sessionId,
           ...snap,
         });
-        sendJson(res, 200, { ok: true, session });
+        replyJson(200, { ok: true, session });
         return;
       }
 
@@ -895,26 +1063,27 @@ export function createTellMeServer(options = {}) {
         try {
           sessionId = decodeURIComponent(focusMatch[1]);
         } catch {
-          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          replyJson(400, { ok: false, error: 'invalid_uri' });
           return;
         }
         const existing = store.getSession(sessionId);
         if (!existing) {
-          sendJson(res, 404, { ok: false, error: 'not_found' });
+          replyJson(404, { ok: false, error: 'not_found' });
           return;
         }
         const session = store.markRead(sessionId);
         if (!isUpstreamForwardedRequest(req)) {
           upstreamForwarder.forwardMarkRead(sessionId);
         }
+        const effectiveConfig = { ...config, hostAlias: getEffectiveHostAlias() };
         const focusResult = options.focusToolWindow
           ? await options.focusToolWindow(
               { tool: session.tool, cwd: session.cwd, host: session.host },
-              { config },
+              { config: effectiveConfig },
             )
           : await focusToolWindow(
               { tool: session.tool, cwd: session.cwd, host: session.host },
-              { config, execFileAsync: options.execFileAsync },
+              { config: effectiveConfig, execFileAsync: options.execFileAsync },
             );
 
         const snap = buildSnapshot();
@@ -925,7 +1094,7 @@ export function createTellMeServer(options = {}) {
           ...snap,
         });
 
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           focused: Boolean(focusResult.focused),
           method: focusResult.method || 'none',
@@ -942,12 +1111,12 @@ export function createTellMeServer(options = {}) {
         try {
           sessionId = decodeURIComponent(deleteSessionMatch[1]);
         } catch {
-          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          replyJson(400, { ok: false, error: 'invalid_uri' });
           return;
         }
         const deleted = store.deleteSession(sessionId);
         if (!deleted) {
-          sendJson(res, 404, { ok: false, error: 'not_found' });
+          replyJson(404, { ok: false, error: 'not_found' });
           return;
         }
         if (!isUpstreamForwardedRequest(req)) {
@@ -959,7 +1128,7 @@ export function createTellMeServer(options = {}) {
           sessionId,
           ...snap,
         });
-        sendJson(res, 200, { ok: true, deleted: true, sessionId });
+        replyJson(200, { ok: true, deleted: true, sessionId });
         return;
       }
 
@@ -970,7 +1139,7 @@ export function createTellMeServer(options = {}) {
         try {
           rawTool = decodeURIComponent(toolReadMatch[1]);
         } catch {
-          sendJson(res, 400, { ok: false, error: 'invalid_uri' });
+          replyJson(400, { ok: false, error: 'invalid_uri' });
           return;
         }
         const tool = normalizeTool(rawTool);
@@ -988,19 +1157,16 @@ export function createTellMeServer(options = {}) {
           ...(host ? { host } : {}),
           ...snap,
         });
-        sendJson(res, 200, { ok: true, tool, updated });
+        replyJson(200, { ok: true, tool, updated });
         return;
       }
 
       // GET /api/relay
       if (method === 'GET' && pathname === '/api/relay') {
-        const effective = getEffectiveRelayConfig();
-        sendJson(res, 200, {
+        getEffectiveRelayConfig();
+        replyJson(200, {
           ok: true,
-          relay: {
-            ...relayClient.getStatus(),
-            key: effective.key,
-          },
+          relay: relayClient.getStatus(),
         });
         return;
       }
@@ -1013,7 +1179,7 @@ export function createTellMeServer(options = {}) {
         const url =
           body?.url !== undefined ? normalizeRelayUrl(body.url) : prev.url;
         if (enabled && !url) {
-          sendJson(res, 400, {
+          replyJson(400, {
             ok: false,
             error: 'missing_relay_url',
             message: '请填写有效的 Alma Relay 地址（如 https://alma-relay.example.com）',
@@ -1027,7 +1193,7 @@ export function createTellMeServer(options = {}) {
               ? String(body.code || '').trim()
               : prev.code;
         if (code && !/^[A-Za-z0-9_-]{16,128}$/.test(code)) {
-          sendJson(res, 400, {
+          replyJson(400, {
             ok: false,
             error: 'invalid_relay_code',
             message: '连接码长度需在 16-128 位之间，仅支持字母、数字、- 和 _',
@@ -1037,7 +1203,12 @@ export function createTellMeServer(options = {}) {
         if (enabled && !code) {
           code = generateRelayCode();
         }
-        const key = body?.key !== undefined ? String(body.key || '').trim() : prev.key;
+        let key = prev.key;
+        if (body?.clearKey === true) {
+          key = '';
+        } else if (typeof body?.key === 'string' && body.key.trim()) {
+          key = body.key.trim();
+        }
         const nextRelay = { enabled, url, code, key };
         store.setState('relay_config', nextRelay);
         relayClient.configure(nextRelay);
@@ -1048,19 +1219,16 @@ export function createTellMeServer(options = {}) {
             relayClient.stop();
           }
         }
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
-          relay: {
-            ...relayClient.getStatus(),
-            key: nextRelay.key,
-          },
+          relay: relayClient.getStatus(),
         });
         return;
       }
 
       // GET /api/upstream
       if (method === 'GET' && pathname === '/api/upstream') {
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           hostAlias: getEffectiveHostAlias(),
           upstream: upstreamForwarder.getStatus(),
@@ -1076,7 +1244,7 @@ export function createTellMeServer(options = {}) {
         const url =
           body?.url !== undefined ? normalizeUpstreamUrl(body.url) : prev.url;
         if (enabled && !url) {
-          sendJson(res, 400, {
+          replyJson(400, {
             ok: false,
             error: 'missing_upstream_url',
             message: '请填写有效的中心 Hub 地址（如 https://tellme.example.com 或 http://1.2.3.4:3789）',
@@ -1113,7 +1281,7 @@ export function createTellMeServer(options = {}) {
             upstreamForwarder.stopPull();
           }
         }
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           hostAlias: getEffectiveHostAlias(),
           upstream: upstreamForwarder.getStatus(),
@@ -1135,27 +1303,35 @@ export function createTellMeServer(options = {}) {
                 : prev.token,
           timeoutMs: body?.timeoutMs !== undefined ? body.timeoutMs : prev.timeoutMs,
         });
-        sendJson(res, result.ok ? 200 : 502, result);
+        replyJson(result.ok ? 200 : 502, result);
         return;
       }
 
       // GET /api/bark
       if (method === 'GET' && pathname === '/api/bark') {
-        sendJson(res, 200, { ok: true, bark: getEffectiveBarkConfig() });
+        replyJson(200, { ok: true, bark: getSanitizedBarkConfig() });
         return;
       }
 
       // POST /api/bark
       if (method === 'POST' && pathname === '/api/bark') {
         const body = await readJsonBody(req);
+        const prev = getEffectiveBarkConfig();
+        let url = prev.url;
+        if (body?.clearUrl === true) {
+          url = '';
+        } else if (typeof body?.url === 'string' && body.url.trim()) {
+          url = body.url.trim();
+        }
         const nextBark = {
-          enabled: Boolean(body?.enabled),
-          url: String(body?.url || '').trim(),
-          sound: String(body?.sound || '').trim(),
-          dashboardUrl: String(body?.dashboardUrl || '').trim(),
+          enabled: typeof body?.enabled === 'boolean' ? body.enabled : prev.enabled,
+          url,
+          sound: body?.sound !== undefined ? String(body.sound || '').trim() : prev.sound,
+          dashboardUrl:
+            body?.dashboardUrl !== undefined ? String(body.dashboardUrl || '').trim() : prev.dashboardUrl,
         };
         store.setState('bark_config', nextBark);
-        sendJson(res, 200, { ok: true, bark: nextBark });
+        replyJson(200, { ok: true, bark: getSanitizedBarkConfig() });
         return;
       }
 
@@ -1170,7 +1346,7 @@ export function createTellMeServer(options = {}) {
           dashboardUrl: String(body?.dashboardUrl || current.dashboardUrl || '').trim(),
         };
         if (!testBark.url) {
-          sendJson(res, 400, { ok: false, error: 'missing_bark_url', message: '请先填写 Bark 推送地址或 Device Key' });
+          replyJson(400, { ok: false, error: 'missing_bark_url', message: '请先填写 Bark 推送地址或 Device Key' });
           return;
         }
         const results = await dispatchRemoteNotification(
@@ -1180,7 +1356,7 @@ export function createTellMeServer(options = {}) {
             body: '锁屏或切后台时，AI 会话完成与待审批将通过苹果 APNs 秒达您的 iPad。',
             tool: 'antigravity',
             status: 'completed',
-            host: config.hostAlias,
+            host: getEffectiveHostAlias(),
           },
           {
             ...config,
@@ -1190,24 +1366,26 @@ export function createTellMeServer(options = {}) {
         );
         const barkResult = results.find((r) => r.name === 'bark');
         const delivered = Boolean(barkResult?.ok && barkResult?.result?.ok);
-        sendJson(res, delivered ? 200 : 502, {
+        replyJson(delivered ? 200 : 502, {
           ok: delivered,
           result: barkResult || null,
         });
         return;
       }
 
-      // POST /api/shutdown (loopback-only graceful shutdown for desktop client upgrades/uninstall)
+      // POST /api/shutdown (strictly local loopback + loopback Host + no untrusted cross-site Origin)
       if (method === 'POST' && pathname === '/api/shutdown') {
-        if (!isLoopbackRequest(req)) {
-          sendJson(res, 403, {
+        const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+        const hasUntrustedOrigin = !isTrustedOrigin(req) || secFetchSite === 'cross-site';
+        if (!isLoopbackRequest(req) || !isLoopbackHostHeader(req.headers?.host) || hasUntrustedOrigin) {
+          replyJson(403, {
             ok: false,
             error: 'forbidden_non_loopback',
             message: 'Shutdown endpoint is only allowed from local loopback',
           });
           return;
         }
-        sendJson(res, 200, { ok: true, shuttingDown: true });
+        replyJson(200, { ok: true, shuttingDown: true });
         setTimeout(() => {
           if (typeof options.onShutdown === 'function') {
             options.onShutdown('API_SHUTDOWN');
@@ -1224,7 +1402,7 @@ export function createTellMeServer(options = {}) {
         const nextMuted = typeof body?.muted === 'boolean' ? body.muted : !getMuted();
         store.setState('muted', nextMuted);
         broadcast('mute_change', { muted: nextMuted });
-        sendJson(res, 200, { ok: true, muted: nextMuted });
+        replyJson(200, { ok: true, muted: nextMuted });
         return;
       }
 
@@ -1234,17 +1412,17 @@ export function createTellMeServer(options = {}) {
         return;
       }
 
-      sendJson(res, 404, { ok: false, error: 'not_found' });
+      replyJson(404, { ok: false, error: 'not_found' });
     } catch (err) {
       if (err instanceof ProtocolError) {
-        sendJson(res, err.statusCode || 400, {
+        replyJson(err.statusCode || 400, {
           ok: false,
           error: err.code,
           message: err.message,
         });
         return;
       }
-      sendJson(res, 500, {
+      replyJson(500, {
         ok: false,
         error: 'internal_error',
         message: err?.message || 'Unexpected error',
@@ -1252,1003 +1430,20 @@ export function createTellMeServer(options = {}) {
     }
   });
 
-  function readTranscriptTail(filePath, maxBytes = 32768) {
-    const stat = fs.statSync(filePath);
-    const readSize = Math.min(stat.size, maxBytes);
-    if (readSize <= 0) return { stat, tail: '' };
-    const fd = fs.openSync(filePath, 'r');
-    let tail = '';
-    try {
-      const buf = Buffer.alloc(readSize);
-      fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-      tail = buf.toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-    return { stat, tail };
-  }
-
-  function parseTranscriptEntries(tail) {
-    if (!tail) return [];
-    const entries = [];
-    const lines = tail.split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine?.trim();
-      if (!line || !line.startsWith('{')) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed && typeof parsed === 'object') {
-          entries.push(parsed);
-        }
-      } catch {
-        // ignore truncated/malformed line
-      }
-    }
-    return entries;
-  }
-
-  function parseLastTranscriptEntry(tail) {
-    const entries = parseTranscriptEntries(tail);
-    return entries.length > 0 ? entries[entries.length - 1] : null;
-  }
-
-  function isCanceledTranscriptEntry(entry) {
-    if (!entry || typeof entry !== 'object') return false;
-    if (String(entry.status || '').trim().toUpperCase() === 'CANCELED') {
-      return true;
-    }
-    if (
-      entry.type === 'GENERIC' &&
-      typeof entry.content === 'string' &&
-      /\bStep was canceled\b/i.test(entry.content)
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  const ANTIGRAVITY_QUOTA_ERROR_RE =
-    /RESOURCE_EXHAUSTED|baseline quota|individual quota|quota\b[^\n]{0,40}\b(?:reached|exceeded|limit|exhausted)|ai credit overages|\bcode\s*429\b/i;
-
-  function formatDetectedQuotaSummary(text) {
-    const compact = String(text || '').replace(/\s+/g, ' ').trim();
-    const resetMatch =
-      compact.match(/Resets?\s+in\s+([^.,;\n]+)/i) ||
-      compact.match(/refresh(?:es)?\s+on\s+([^.,;\n]+)/i);
-    if (resetMatch && resetMatch[1]) {
-      const hint = resetMatch[1].trim().slice(0, 32);
-      return `已达模型额度上限（${hint}后刷新）`;
-    }
-    return '已达模型额度上限，请刷新或切换模型';
-  }
-
-  function readAntigravityConversationSummary(sessionId, transcriptPath = '') {
-    if (!sessionId || typeof sessionId !== 'string') return null;
-    const candidates = [];
-    if (options.antigravitySummariesDbPath) {
-      candidates.push(options.antigravitySummariesDbPath);
-    }
-    if (transcriptPath && typeof transcriptPath === 'string') {
-      const rootMatch = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
-      if (rootMatch) {
-        candidates.push(path.join(rootMatch[1], 'conversation_summaries.db'));
-      }
-      const brainMatch = transcriptPath.match(/^(.*)[/\\]brain[/\\]/i);
-      if (brainMatch) {
-        candidates.push(path.join(brainMatch[1], 'conversation_summaries.db'));
-      }
-    }
-    const home = os.homedir();
-    if (home && !options.antigravitySummariesDbPath) {
-      candidates.push(path.join(home, '.gemini', 'antigravity', 'conversation_summaries.db'));
-      candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db'));
-      candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'conversation_summaries.db'));
-    }
-
-    const seen = new Set();
-    for (const dbPath of candidates) {
-      if (!dbPath || seen.has(dbPath)) continue;
-      seen.add(dbPath);
-      try {
-        if (!fs.existsSync(dbPath)) continue;
-        const db = new DatabaseSync(dbPath, { readOnly: true });
-        try {
-          const row = db
-            .prepare(
-              'SELECT status, not_fully_idle, killed, step_count, last_modified_time FROM conversation_summaries WHERE conversation_id = ?',
-            )
-            .get(sessionId);
-          if (row) return row;
-        } finally {
-          db.close();
-        }
-      } catch {
-        // ignore unreadable or locked summary db
-      }
-    }
-    return null;
-  }
-
-  function detectAntigravitySessionError(filePath, session, now) {
-    try {
-      const { stat, tail } = readTranscriptTail(filePath, 65536);
-      const quietMs = now - stat.mtimeMs;
-      const idleSinceUpdate = now - (Number(session?.updatedAt) || 0);
-      if (quietMs < 5_000 || idleSinceUpdate < 5_000) return null;
-
-      const startedAt = Number(session?.startedAt) || 0;
-      if (startedAt > 0 && stat.mtimeMs + 2000 < startedAt) return null;
-
-      const entries = parseTranscriptEntries(tail);
-      if (entries.length === 0) return null;
-
-      const last = entries[entries.length - 1];
-      if (!last || isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
-        return null;
-      }
-
-      // Check recent entries in the current turn (after the latest USER_INPUT / PLANNER_RESPONSE)
-      // for explicit quota exhaustion errors (e.g. RESOURCE_EXHAUSTED / code 429).
-      let explicitQuotaError = null;
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const entry = entries[i];
-        if (!entry) continue;
-        if (entry.type === 'USER_INPUT' || entry.type === 'PLANNER_RESPONSE') {
-          break;
-        }
-        const entryTs = entry.created_at ? Date.parse(entry.created_at) : NaN;
-        if (startedAt > 0 && Number.isFinite(entryTs) && entryTs + 2000 < startedAt) {
-          break;
-        }
-        const rawText = [entry.error, entry.content].filter((v) => typeof v === 'string' && v).join('\n');
-        if (!rawText) continue;
-        // Skip advisory low-quota warnings like "[quota] model ... is low on quota (2% remaining)"
-        if (/\bis low on quota\b/i.test(rawText) && !ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText)) {
-          continue;
-        }
-        const isHardQuotaError =
-          (entry.type === 'SYSTEM_MESSAGE' && ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText)) ||
-          (String(entry.status || '').trim().toUpperCase() === 'ERROR' &&
-            ANTIGRAVITY_QUOTA_ERROR_RE.test(rawText));
-        if (isHardQuotaError) {
-          explicitQuotaError = {
-            kind: 'quota',
-            summary: formatDetectedQuotaSummary(rawText),
-          };
-          break;
-        }
-      }
-
-      const dbRow = readAntigravityConversationSummary(session?.rawSessionId, session?.transcriptPath || filePath);
-      const dbStatus = String(dbRow?.status || '').trim().toUpperCase();
-
-      if (explicitQuotaError) {
-        if (dbStatus === 'CASCADE_RUN_STATUS_RUNNING' && quietMs < 15_000) {
-          return null;
-        }
-        if (dbStatus === 'CASCADE_RUN_STATUS_IDLE' || quietMs >= 15_000) {
-          return explicitQuotaError;
-        }
-      }
-
-      // Antigravity writes model error / quota limit banners as a step that increments
-      // conversation_summaries.step_count and transitions status to CASCADE_RUN_STATUS_IDLE
-      // without appending the error step to transcript.jsonl.
-      if (dbRow && dbStatus === 'CASCADE_RUN_STATUS_IDLE') {
-        const stepCount = Number(dbRow.step_count);
-        if (
-          typeof last.step_index === 'number' &&
-          Number.isFinite(stepCount) &&
-          stepCount > last.step_index + 1
-        ) {
-          return {
-            kind: 'model_error',
-            summary: '模型调用异常或已达额度上限，请检查 Antigravity',
-          };
-        }
-      }
-
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  function detectTranscriptCanceled(filePath, session, now) {
-    try {
-      const { stat, tail } = readTranscriptTail(filePath, 32768);
-      const last = parseLastTranscriptEntry(tail);
-      if (!isCanceledTranscriptEntry(last)) return false;
-      // Avoid racing against a brand-new turn whose USER_INPUT hasn't been flushed yet
-      const idleSinceUpdate = now - (Number(session?.updatedAt) || 0);
-      if (idleSinceUpdate < 2000) return false;
-      const startedAt = Number(session?.startedAt) || 0;
-      if (startedAt > 0 && stat.mtimeMs + 2000 < startedAt) return false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function isCompletedPlannerResponse(entry) {
-    if (!entry || typeof entry !== 'object') return false;
-    if (entry.type !== 'PLANNER_RESPONSE') return false;
-    if (String(entry.status || '').trim().toUpperCase() !== 'DONE') return false;
-    return !Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0;
-  }
-
-  function extractGenericSystemHeader(content) {
-    if (!content || typeof content !== 'string') return '';
-    if (/(?:^|\n)Showing lines \d+-\d+ of \d+/.test(content)) return '';
-    const cutIdx = content.search(/\r?\n(?:Command output|Log output):/);
-    return cutIdx >= 0 ? content.slice(0, cutIdx) : content;
-  }
-
-  function isChildTranscriptActive(childLog, now, maxQuietMs = 120_000) {
-    try {
-      let target = childLog;
-      if (!fs.existsSync(target)) {
-        const fullLog = childLog.replace(/transcript\.jsonl$/, 'transcript_full.jsonl');
-        if (fullLog !== target && fs.existsSync(fullLog)) {
-          target = fullLog;
-        } else {
-          return false;
-        }
-      }
-      const { stat, tail } = readTranscriptTail(target, 32768);
-      if (now - stat.mtimeMs >= maxQuietMs) return false;
-      const last = parseLastTranscriptEntry(tail);
-      if (isCanceledTranscriptEntry(last) || isCompletedPlannerResponse(last)) {
-        return false;
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function collectKnownChildConversations(filePath, tailChildIds) {
-    const brainMatch = filePath.match(/^(.*[/\\]brain)[/\\]([^/\\]+)[/\\]/i);
-    if (!brainMatch) return { brainRoot: '', selfConvId: '', children: new Map() };
-    const brainRoot = brainMatch[1];
-    const selfConvId = String(brainMatch[2] || '').toLowerCase();
-    const convDir = path.join(brainRoot, brainMatch[2]);
-    const children = new Map();
-    const addChild = (cid, maxQuietMs = 120_000) => {
-      if (!cid || typeof cid !== 'string') return;
-      const norm = cid.trim().toLowerCase();
-      if (!norm || norm === selfConvId) return;
-      const prev = children.get(norm) || 0;
-      if (maxQuietMs > prev) children.set(norm, maxQuietMs);
-    };
-
-    for (const cid of tailChildIds) {
-      addChild(cid, 120_000);
-    }
-
-    // 1) Swarm roster: authoritative list of all workers even after transcript > 128KB
-    const membersPath = path.join(convDir, '.system_generated', 'swarm', 'members.json');
-    try {
-      if (fs.existsSync(membersPath)) {
-        const parsed = JSON.parse(fs.readFileSync(membersPath, 'utf8'));
-        const members = parsed?.members && typeof parsed.members === 'object' ? Object.values(parsed.members) : [];
-        for (const m of members) {
-          if (!m || typeof m !== 'object') continue;
-          if (m.killed === true) continue;
-          if (String(m.role || '').toLowerCase() === 'coordinator') continue;
-          const cid = m.conversation_id || m.conversationId;
-          const isWorking =
-            String(m.wake_mode || '').toLowerCase() === 'working' &&
-            String(m.phase || '').toUpperCase() === 'RUNNING';
-          // Working swarm workers may run long build/test commands silently for several minutes
-          addChild(cid, isWorking ? 10 * 60 * 1000 : 120_000);
-        }
-      }
-    } catch {
-      // ignore malformed swarm/members.json
-    }
-
-    // 2) Subagent descriptors: covers invoke_subagent children even after transcript > 128KB
-    const subagentsDir = path.join(convDir, '.system_generated', 'subagents');
-    try {
-      if (fs.existsSync(subagentsDir)) {
-        const files = fs.readdirSync(subagentsDir);
-        for (const f of files) {
-          if (!f.endsWith('.json')) continue;
-          try {
-            const parsed = JSON.parse(fs.readFileSync(path.join(subagentsDir, f), 'utf8'));
-            const state = String(parsed?.state || '').toUpperCase();
-            if (
-              state.includes('DONE') ||
-              state.includes('KILLED') ||
-              state.includes('FAILED') ||
-              state.includes('CANCEL') ||
-              state.includes('STOPPED')
-            ) {
-              continue;
-            }
-            const cid = parsed?.conversationId || parsed?.conversation_id || f.slice(0, -5);
-            addChild(cid, 120_000);
-          } catch {
-            // ignore unreadable subagent descriptor
-          }
-        }
-      }
-    } catch {
-      // ignore unreadable subagents dir
-    }
-
-    return { brainRoot, selfConvId, children };
-  }
-
-  function parseTimerDurationMs(raw) {
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-      return raw * 1000;
-    }
-    if (typeof raw !== 'string') return NaN;
-    const text = raw.trim();
-    if (!text) return NaN;
-    if (/^\d+(?:\.\d+)?$/.test(text)) {
-      const secs = Number(text);
-      return Number.isFinite(secs) && secs > 0 ? secs * 1000 : NaN;
-    }
-    let totalMs = 0;
-    let matched = false;
-    for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi)) {
-      const val = Number(m[1]);
-      const unit = m[2].toLowerCase();
-      if (!Number.isFinite(val)) continue;
-      matched = true;
-      if (unit === 'ms') totalMs += val;
-      else if (unit === 's') totalMs += val * 1000;
-      else if (unit === 'm') totalMs += val * 60 * 1000;
-      else if (unit === 'h') totalMs += val * 60 * 60 * 1000;
-      else if (unit === 'd') totalMs += val * 24 * 60 * 60 * 1000;
-    }
-    return matched && totalMs > 0 ? totalMs : NaN;
-  }
-
-  function inspectPendingBackgroundActivity(filePath) {
-    try {
-      const { tail } = readTranscriptTail(filePath, 131072);
-      if (!tail) return { hasPendingTask: false, hasActiveChild: false };
-      if (isCanceledTranscriptEntry(parseLastTranscriptEntry(tail))) {
-        return { hasPendingTask: false, hasActiveChild: false };
-      }
-      const now = Date.now();
-      const BG_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
-      const TIMER_EXPIRY_GRACE_MS = 30 * 1000;
-      const activeTasks = new Set();
-      const recurringCronTasks = new Set();
-      const timerConditions = new Map();
-      const pendingScheduleTimers = [];
-      const childConvIds = new Set();
-      for (const line of tail.split(/\r?\n/)) {
-        const trimmed = line?.trim();
-        if (!trimmed || !trimmed.startsWith('{')) continue;
-        let entry;
-        try {
-          entry = JSON.parse(trimmed);
-        } catch {
-          continue;
-        }
-        if (!entry) continue;
-
-        if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
-          for (const tc of entry.tool_calls) {
-            if (tc?.name !== 'schedule' || !tc.args || typeof tc.args !== 'object') continue;
-            const cronExpr = unquoteTranscriptArg(tc.args.CronExpression ?? tc.args.cronExpression);
-            if (cronExpr) continue;
-            const durRaw = unquoteTranscriptArg(tc.args.DurationSeconds ?? tc.args.durationSeconds);
-            const condRaw = unquoteTranscriptArg(tc.args.TimerCondition ?? tc.args.timerCondition);
-            pendingScheduleTimers.push({
-              durationMs: parseTimerDurationMs(durRaw),
-              condition: condRaw ? condRaw.trim() : '',
-            });
-          }
-        }
-
-        if (typeof entry.content !== 'string') continue;
-
-        if (entry.type === 'SYSTEM_MESSAGE' || entry.type === 'GENERIC') {
-          if (/All your (?:subagents and )?background tasks have been stopped/i.test(entry.content)) {
-            activeTasks.clear();
-            recurringCronTasks.clear();
-            timerConditions.clear();
-            pendingScheduleTimers.length = 0;
-            childConvIds.clear();
-            continue;
-          }
-          for (const m of entry.content.matchAll(
-            /Task (?:id )?"([^"]+)" (?:finished|was cancell?ed|cancell?ed|failed|stopped|killed)/gi,
-          )) {
-            if (m[1]) {
-              activeTasks.delete(m[1]);
-              recurringCronTasks.delete(m[1]);
-              timerConditions.delete(m[1]);
-            }
-          }
-        }
-
-        if (entry.type === 'SYSTEM_MESSAGE' && (activeTasks.size > 0 || timerConditions.size > 0)) {
-          const msgBlocks = entry.content.split(/(?=\[Message\]\s)/);
-          for (const block of msgBlocks) {
-            const isStillRunningNotice =
-              /\bcontent=(?:Background (?:command|task) is still running\b|[^\n]*\bis still running after\b)/i.test(
-                block,
-              );
-            for (const m of block.matchAll(/\bsender=([^\s"'\\]+)/g)) {
-              const sender = m[1];
-              if (!sender) continue;
-              for (const [timerTaskId, cond] of timerConditions.entries()) {
-                if (cond === 'any' || cond === sender) {
-                  activeTasks.delete(timerTaskId);
-                  timerConditions.delete(timerTaskId);
-                }
-              }
-              if (!isStillRunningNotice && activeTasks.has(sender) && !recurringCronTasks.has(sender)) {
-                activeTasks.delete(sender);
-                timerConditions.delete(sender);
-              }
-            }
-          }
-        }
-
-        if (entry.type === 'GENERIC') {
-          const header = extractGenericSystemHeader(entry.content);
-          if (!header) continue;
-          const entryTs = entry.created_at ? Date.parse(entry.created_at) : NaN;
-          const isStaleHistoricalTask = Number.isFinite(entryTs) && now - entryTs > BG_TASK_MAX_AGE_MS;
-          if (!isStaleHistoricalTask) {
-            for (const m of header.matchAll(
-              /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'\\]+)(?:\r?\nTask Description:\s*(?:(Cron:)|Timer:\s*([^,\r\n]+)))?/g,
-            )) {
-              const taskId = m[1];
-              if (!taskId) continue;
-              const isCron = Boolean(m[2]);
-              const timerDesc = m[3] ? m[3].trim() : '';
-              if (timerDesc) {
-                const callMeta = pendingScheduleTimers.length > 0 ? pendingScheduleTimers.shift() : null;
-                const parsedDescMs = parseTimerDurationMs(timerDesc);
-                const durationMs = Number.isFinite(parsedDescMs)
-                  ? parsedDescMs
-                  : callMeta?.durationMs ?? NaN;
-                const isExpiredTimer =
-                  Number.isFinite(entryTs) &&
-                  Number.isFinite(durationMs) &&
-                  now > entryTs + durationMs + TIMER_EXPIRY_GRACE_MS;
-                if (isExpiredTimer) continue;
-                activeTasks.add(taskId);
-                const cond = callMeta?.condition || '';
-                if (cond && cond.toLowerCase() !== 'never') {
-                  timerConditions.set(taskId, cond);
-                }
-              } else {
-                activeTasks.add(taskId);
-                if (isCron) recurringCronTasks.add(taskId);
-              }
-            }
-          }
-          for (const m of header.matchAll(
-            /"status"\s*:\s*"added"[^}]*"conversation_id"\s*:\s*"([0-9a-f-]{36})"/gi,
-          )) {
-            if (m[1]) childConvIds.add(m[1]);
-          }
-          for (const m of header.matchAll(
-            /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/gi,
-          )) {
-            if (m[1]) childConvIds.add(m[1]);
-          }
-        }
-      }
-
-      let hasActiveChild = false;
-      const { brainRoot, children } = collectKnownChildConversations(filePath, childConvIds);
-      if (brainRoot && children.size > 0) {
-        for (const [cid, maxQuietMs] of children.entries()) {
-          const childLog = path.join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-          if (isChildTranscriptActive(childLog, now, maxQuietMs)) {
-            hasActiveChild = true;
-            break;
-          }
-        }
-      }
-
-      return { hasPendingTask: activeTasks.size > 0, hasActiveChild };
-    } catch {
-      return { hasPendingTask: false, hasActiveChild: false };
-    }
-  }
-
-  const INSTANT_APPROVAL_TOOLS = new Set(['ask_question', 'ask_custom_permission']);
-
-  function unquoteTranscriptArg(val) {
-    if (val === undefined || val === null) return '';
-    if (typeof val === 'string') {
-      const trimmed = val.trim();
-      if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (typeof parsed === 'string') return parsed.trim();
-        } catch {
-          return trimmed.slice(1, -1).trim();
-        }
-      }
-      return trimmed;
-    }
-    return String(val).trim();
-  }
-
-  function formatToolApprovalDetail(tc) {
-    const toolName = String(tc?.name || 'tool').trim() || 'tool';
-    const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
-    let detail = '';
-
-    if (toolName === 'call_mcp_tool' || (args.ServerName && args.ToolName)) {
-      const serverName = unquoteTranscriptArg(args.ServerName);
-      const mcpToolName = unquoteTranscriptArg(args.ToolName);
-      detail = [serverName, mcpToolName].filter(Boolean).join('/');
-    } else if (toolName === 'ask_custom_permission') {
-      detail = unquoteTranscriptArg(args.Grant);
-    } else if (toolName === 'ask_question') {
-      const rawQuestions = args.questions;
-      if (Array.isArray(rawQuestions) && rawQuestions[0]?.question) {
-        detail = unquoteTranscriptArg(rawQuestions[0].question);
-      } else if (typeof rawQuestions === 'string') {
-        try {
-          const parsed = JSON.parse(rawQuestions);
-          if (Array.isArray(parsed) && parsed[0]?.question) {
-            detail = String(parsed[0].question).trim();
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } else {
-      const rawSummary = args.toolSummary || args.CommandLine || args.Path || '';
-      detail = unquoteTranscriptArg(rawSummary);
-    }
-
-    detail = detail.replace(/\s+/g, ' ').trim();
-    if (detail.length > 64) detail = `${detail.slice(0, 63)}…`;
-    return {
-      toolName,
-      summary: detail ? `等待确认：${detail}` : `等待确认：${toolName}`,
-    };
-  }
-
-  function pickPendingToolCall(toolCalls, completedCount) {
-    if (!Array.isArray(toolCalls) || toolCalls.length === 0) return null;
-    if (toolCalls.length === 1) {
-      return INSTANT_APPROVAL_TOOLS.has(String(toolCalls[0]?.name || '')) ? toolCalls[0] : null;
-    }
-
-    const remaining = toolCalls.slice(Math.min(completedCount, toolCalls.length - 1));
-    for (const pool of [remaining, toolCalls]) {
-      const instant = pool.find((tc) => INSTANT_APPROVAL_TOOLS.has(String(tc?.name || '')));
-      if (instant) return instant;
-    }
-    return null;
-  }
-
-  function detectPendingToolApproval(filePath, now) {
-    try {
-      const { stat, tail } = readTranscriptTail(filePath, 262144);
-      const quietMs = now - stat.mtimeMs;
-      if (quietMs < 3_000 || quietMs > 30 * 60 * 1000) return null;
-      const entries = parseTranscriptEntries(tail);
-      if (entries.length === 0) return null;
-
-      const last = entries[entries.length - 1];
-      if (!last || isCanceledTranscriptEntry(last)) return null;
-      if (last.type === 'USER_INPUT' || isCompletedPlannerResponse(last)) return null;
-
-      // Scan backwards to the latest PLANNER_RESPONSE in the current turn.
-      // Only detect explicit interactive prompt tools (ask_question / ask_custom_permission);
-      // never guess permission approval for ordinary tools (run_command, call_mcp_tool, file ops)
-      // because normal slow execution leaves transcript.jsonl quiet and causes false alerts.
-      let plannerIdx = -1;
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const entry = entries[i];
-        if (isCanceledTranscriptEntry(entry) || entry.type === 'USER_INPUT') {
-          return null;
-        }
-        if (entry.type === 'PLANNER_RESPONSE') {
-          plannerIdx = i;
-          break;
-        }
-      }
-      if (plannerIdx < 0) return null;
-
-      const planner = entries[plannerIdx];
-      if (!Array.isArray(planner.tool_calls) || planner.tool_calls.length === 0) {
-        return null;
-      }
-
-      let completedToolResults = 0;
-      for (let i = plannerIdx + 1; i < entries.length; i += 1) {
-        const entry = entries[i];
-        if (entry.type === 'SYSTEM_MESSAGE') continue;
-        completedToolResults += 1;
-      }
-
-      if (completedToolResults >= planner.tool_calls.length) {
-        return null;
-      }
-
-      const tc = pickPendingToolCall(planner.tool_calls, completedToolResults);
-      if (!tc) return null;
-
-      return formatToolApprovalDetail(tc);
-    } catch {
-      return null;
-    }
-  }
-
-  function readAntigravityLastUserViewMs(sessionId, transcriptPath = '') {
-    if (!sessionId || typeof sessionId !== 'string') return 0;
-    const candidates = [];
-    if (transcriptPath && typeof transcriptPath === 'string') {
-      const rootMatch = transcriptPath.match(/^(.*[/\\](?:antigravity|antigravity-cli|antigravity-ide))[/\\]/i);
-      if (rootMatch) {
-        candidates.push(path.join(rootMatch[1], 'annotations', `${sessionId}.pbtxt`));
-      }
-      const brainMatch = transcriptPath.match(/^(.*)[/\\]brain[/\\]/i);
-      if (brainMatch) {
-        candidates.push(path.join(brainMatch[1], 'annotations', `${sessionId}.pbtxt`));
-      }
-    }
-    const home = os.homedir();
-    if (home) {
-      candidates.push(path.join(home, '.gemini', 'antigravity', 'annotations', `${sessionId}.pbtxt`));
-      candidates.push(path.join(home, '.gemini', 'antigravity-cli', 'annotations', `${sessionId}.pbtxt`));
-      candidates.push(path.join(home, '.gemini', 'antigravity-ide', 'annotations', `${sessionId}.pbtxt`));
-    }
-
-    const seen = new Set();
-    for (const filePath of candidates) {
-      if (seen.has(filePath)) continue;
-      seen.add(filePath);
-      try {
-        if (!fs.existsSync(filePath)) continue;
-        const text = fs.readFileSync(filePath, 'utf8');
-        const block = text.match(/\blast_user_view_time\s*:\s*\{([^}]*)\}/);
-        if (!block) continue;
-        const secMatch = block[1].match(/\bseconds\s*:\s*(\d+)/);
-        if (!secMatch) continue;
-        const seconds = Number(secMatch[1]);
-        const nanosMatch = block[1].match(/\bnanos\s*:\s*(\d+)/);
-        const nanos = nanosMatch ? Number(nanosMatch[1]) : 0;
-        if (Number.isFinite(seconds) && seconds > 0) {
-          return seconds * 1000 + Math.floor((Number.isFinite(nanos) ? nanos : 0) / 1e6);
-        }
-      } catch {
-        // ignore unreadable annotation file
-      }
-    }
-    return 0;
-  }
-
-  const remoteStaleRunningMs =
-    Number.isFinite(Number(options.remoteStaleRunningMs)) && Number(options.remoteStaleRunningMs) > 0
-      ? Number(options.remoteStaleRunningMs)
-      : Number.isFinite(Number(config.remoteStaleRunningMs)) && Number(config.remoteStaleRunningMs) > 0
-        ? Number(config.remoteStaleRunningMs)
-        : 30 * 60 * 1000;
-  const runningKeepaliveMs =
-    Number.isFinite(Number(options.runningKeepaliveMs)) && Number(options.runningKeepaliveMs) > 0
-      ? Number(options.runningKeepaliveMs)
-      : 5 * 60 * 1000;
-
-  function reconcileStaleRunningSessions() {
-    try {
-      const sessions = store.listSessions({ view: 'flat' });
-      const now = Date.now();
-      let changed = 0;
-      const localHost = getEffectiveHostAlias();
-      for (const s of sessions) {
-        if (s.host !== localHost) {
-          // Reconcile orphaned remote running sessions (e.g. source host powered off or remote herdr host unreachable).
-          // Use updatedAt + 1 so an older upstream snapshot cannot resurrect it, while any genuine fresher update from
-          // an online host still wins; never forward remote-host stale_reconcile back upstream.
-          if (s.status === 'running') {
-            const updatedAt = Number(s.updatedAt) || 0;
-            const idleSinceUpdate = now - updatedAt;
-            if (idleSinceUpdate > remoteStaleRunningMs) {
-              const res = store.ingestEvent(
-                {
-                  tool: s.tool,
-                  host: s.host,
-                  hostOs: s.hostOs,
-                  sessionId: s.rawSessionId,
-                  event: 'stale_reconcile',
-                  status: 'idle',
-                  title: s.title,
-                  summary: s.summary,
-                  cwd: s.cwd,
-                  transcriptPath: s.transcriptPath,
-                  timestamp: updatedAt > 0 ? updatedAt + 1 : now,
-                },
-                { host: s.host, hostOs: s.hostOs },
-              );
-              if (res?.changed) {
-                changed += 1;
-              }
-            }
-          }
-          continue;
-        }
-
-        // Auto-mark unread completed/error Antigravity sessions as read once viewed in the tool
-        if (
-          s.unread &&
-          (s.status === 'completed' || s.status === 'error') &&
-          (s.tool === 'antigravity' || s.tool === 'agy')
-        ) {
-          const lastViewMs = readAntigravityLastUserViewMs(s.rawSessionId, s.transcriptPath);
-          const refMs = Number(s.completedAt) || Number(s.updatedAt) || 0;
-          if (refMs > 0 && lastViewMs > refMs) {
-            const updated = store.markRead(s.id);
-            if (updated) {
-              upstreamForwarder.forwardMarkRead(updated.id);
-              changed += 1;
-            }
-          }
-          continue;
-        }
-
-        if (s.status !== 'running' && s.status !== 'idle' && s.status !== 'waiting_input') continue;
-        // Local Codex sessions have dedicated rollout-aware lifecycle reconciliation in codex-sqlite.mjs
-        // (10m/30m thresholds + terminal event detection); do not prematurely kill them with the 90s generic rule.
-        if (s.tool === 'codex') continue;
-        const idleSinceUpdate = now - (Number(s.updatedAt) || 0);
-
-        if (s.transcriptPath && typeof s.transcriptPath === 'string') {
-          const compactPath = s.transcriptPath.endsWith('transcript_full.jsonl')
-            ? s.transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl')
-            : s.transcriptPath;
-          const targetPath = fs.existsSync(compactPath) ? compactPath : s.transcriptPath;
-          if (fs.existsSync(targetPath)) {
-            // 0) Immediately reconcile manually canceled Antigravity/agy sessions (no Stop hook fires on cancel)
-            if (
-              (s.status === 'running' || s.status === 'waiting_input') &&
-              (s.tool === 'antigravity' || s.tool === 'agy') &&
-              detectTranscriptCanceled(targetPath, s, now)
-            ) {
-              const res = store.ingestEvent(
-                {
-                  tool: s.tool,
-                  host: s.host,
-                  hostOs: s.hostOs,
-                  sessionId: s.rawSessionId,
-                  event: 'session_canceled',
-                  status: 'idle',
-                  title: s.title,
-                  summary: s.summary,
-                  cwd: s.cwd,
-                  transcriptPath: s.transcriptPath,
-                  timestamp: now,
-                },
-                { host: s.host, hostOs: s.hostOs },
-              );
-              if (res) upstreamForwarder.forwardSessionResult(res);
-              changed += 1;
-              continue;
-            }
-
-            // 0.5) Detect Antigravity/agy quota limit or model error termination (may not fire Stop hook)
-            if (
-              s.status === 'running' &&
-              (s.tool === 'antigravity' || s.tool === 'agy')
-            ) {
-              const detectedError = detectAntigravitySessionError(targetPath, s, now);
-              if (detectedError) {
-                const res = store.ingestEvent(
-                  {
-                    tool: s.tool,
-                    host: s.host,
-                    hostOs: s.hostOs,
-                    sessionId: s.rawSessionId,
-                    event: 'antigravity_error_detected',
-                    status: 'error',
-                    title: s.title,
-                    summary: detectedError.summary,
-                    cwd: s.cwd,
-                    transcriptPath: s.transcriptPath,
-                    timestamp: now,
-                    meta: { errorKind: detectedError.kind },
-                  },
-                  { host: s.host, hostOs: s.hostOs },
-                );
-                if (res) {
-                  handleIngestedResult(res);
-                }
-                continue;
-              }
-            }
-
-            // 1) Detect pending Antigravity interactive prompt (ask_question / ask_custom_permission)
-            if (
-              (s.status === 'running' || s.status === 'idle') &&
-              (s.tool === 'antigravity' || s.tool === 'agy')
-            ) {
-              const pendingApproval = detectPendingToolApproval(targetPath, now);
-              if (pendingApproval) {
-                const res = store.ingestEvent(
-                  {
-                    tool: s.tool,
-                    host: s.host,
-                    hostOs: s.hostOs,
-                    sessionId: s.rawSessionId,
-                    event: 'antigravity_approval_detected',
-                    status: 'waiting_input',
-                    title: s.title,
-                    summary: pendingApproval.summary,
-                    cwd: s.cwd,
-                    transcriptPath: s.transcriptPath,
-                    timestamp: now,
-                  },
-                  { host: s.host, hostOs: s.hostOs },
-                );
-                if (res) {
-                  handleIngestedResult(res);
-                }
-                continue;
-              }
-            }
-
-            // 1.5) Recover Antigravity/agy sessions previously marked idle by stale_reconcile if a Swarm worker or subagent is still active
-            if (
-              s.status === 'idle' &&
-              s.lastEventType === 'stale_reconcile' &&
-              (s.tool === 'antigravity' || s.tool === 'agy')
-            ) {
-              try {
-                const { tail } = readTranscriptTail(targetPath, 32768);
-                const last = parseLastTranscriptEntry(tail);
-                if (
-                  !isCanceledTranscriptEntry(last) &&
-                  !isCompletedPlannerResponse(last) &&
-                  inspectPendingBackgroundActivity(targetPath).hasActiveChild
-                ) {
-                  const res = store.ingestEvent(
-                    {
-                      tool: s.tool,
-                      host: s.host,
-                      hostOs: s.hostOs,
-                      sessionId: s.rawSessionId,
-                      event: 'running_heartbeat',
-                      status: 'running',
-                      title: s.title,
-                      summary: s.summary,
-                      cwd: s.cwd,
-                      transcriptPath: s.transcriptPath,
-                      timestamp: now,
-                    },
-                    { host: s.host, hostOs: s.hostOs },
-                  );
-                  if (res) {
-                    upstreamForwarder.forwardSessionResult(res);
-                    changed += 1;
-                  }
-                }
-              } catch {
-                // ignore recovery errors
-              }
-              continue;
-            }
-
-            if (s.status !== 'running') continue;
-
-            // 2) Reconcile stale running sessions (while protecting active background tasks & Swarm workers)
-            let isStale = false;
-            try {
-              const { stat, tail } = readTranscriptTail(targetPath, 32768);
-              const quietMs = now - stat.mtimeMs;
-              const { hasPendingTask, hasActiveChild } = inspectPendingBackgroundActivity(targetPath);
-              if (hasActiveChild) {
-                // Active Swarm worker or subagent verified live on disk — never mark coordinator stale
-                isStale = false;
-              } else if (hasPendingTask) {
-                const startedAt = Number(s.startedAt) || 0;
-                const elapsedSinceStart = startedAt > 0 ? now - startedAt : idleSinceUpdate;
-                const staleByQuietAndRuntime =
-                  quietMs > 30 * 60 * 1000 &&
-                  (s.lastEventType === 'running_heartbeat'
-                    ? elapsedSinceStart > 30 * 60 * 1000
-                    : idleSinceUpdate > 30 * 60 * 1000);
-                if (staleByQuietAndRuntime) {
-                  isStale = true;
-                }
-              } else if (quietMs > 90_000 && idleSinceUpdate > 90_000) {
-                isStale = true;
-              } else if (
-                (s.tool === 'antigravity' || s.tool === 'agy') &&
-                quietMs >= 15_000 &&
-                idleSinceUpdate >= 15_000
-              ) {
-                const startedAt = Number(s.startedAt) || 0;
-                const notFromPreviousTurn = !(startedAt > 0 && stat.mtimeMs + 2000 < startedAt);
-                if (notFromPreviousTurn && isCompletedPlannerResponse(parseLastTranscriptEntry(tail))) {
-                  isStale = true;
-                }
-              }
-            } catch {
-              // ignore stat failure
-            }
-            if (isStale) {
-              const res = store.ingestEvent(
-                {
-                  tool: s.tool,
-                  host: s.host,
-                  hostOs: s.hostOs,
-                  sessionId: s.rawSessionId,
-                  event: 'stale_reconcile',
-                  status: 'idle',
-                  title: s.title,
-                  summary: s.summary,
-                  cwd: s.cwd,
-                  transcriptPath: s.transcriptPath,
-                  timestamp: now,
-                },
-                { host: s.host, hostOs: s.hostOs },
-              );
-              if (res) upstreamForwarder.forwardSessionResult(res);
-              changed += 1;
-            } else if (idleSinceUpdate >= runningKeepaliveMs) {
-              // Refresh updatedAt and forward a lightweight keepalive so the cloud hub knows this long-running task is still alive
-              const res = store.ingestEvent(
-                {
-                  tool: s.tool,
-                  host: s.host,
-                  hostOs: s.hostOs,
-                  sessionId: s.rawSessionId,
-                  event: 'running_heartbeat',
-                  status: 'running',
-                  title: s.title,
-                  summary: s.summary,
-                  cwd: s.cwd,
-                  transcriptPath: s.transcriptPath,
-                  timestamp: now,
-                },
-                { host: s.host, hostOs: s.hostOs },
-              );
-              if (res) upstreamForwarder.forwardSessionResult(res);
-            }
-            continue;
-          }
-        }
-
-        if (s.status === 'running' && idleSinceUpdate > 30 * 60 * 1000) {
-          const res = store.ingestEvent(
-            {
-              tool: s.tool,
-              host: s.host,
-              hostOs: s.hostOs,
-              sessionId: s.rawSessionId,
-              event: 'stale_reconcile',
-              status: 'idle',
-              title: s.title,
-              summary: s.summary,
-              cwd: s.cwd,
-              transcriptPath: s.transcriptPath,
-              timestamp: now,
-            },
-            { host: s.host, hostOs: s.hostOs },
-          );
-          if (res) upstreamForwarder.forwardSessionResult(res);
-          changed += 1;
-        }
-      }
-      if (changed > 0) {
-        broadcast('state_change', { reason: 'stale_reconcile', ...buildSnapshot() });
-      }
-    } catch {
-      // ignore reconciler errors
-    }
-  }
+  const reconciler = createReconciler({
+    store,
+    config,
+    options,
+    getEffectiveHostAlias,
+    upstreamForwarder,
+    handleIngestedResult,
+    broadcast,
+    buildSnapshot,
+  });
+  const reconcileStaleRunningSessions = reconciler.reconcileStaleRunningSessions;
 
   let reconcileTimer = null;
+  let pruneTimer = null;
 
   async function start() {
     if (startWatchersFlag) {
@@ -2266,6 +1461,20 @@ export function createTellMeServer(options = {}) {
         }, reconcileIntervalMs);
         reconcileTimer.unref?.();
       }
+    }
+
+    if (!pruneTimer && !process.env.NODE_TEST_CONTEXT && options.enableAutoPrune !== false) {
+      pruneTimer = setInterval(() => {
+        try {
+          // Only auto-prune standalone local hubs or central cloud hubs (skip downstream hubs pulling from cloud)
+          if (!getEffectiveUpstreamConfig().enabled) {
+            store.pruneOldSessions();
+          }
+        } catch {
+          // ignore periodic prune errors
+        }
+      }, 6 * 60 * 60 * 1000);
+      pruneTimer.unref?.();
     }
 
     if (!heartbeatTimer) {
@@ -2327,6 +1536,11 @@ export function createTellMeServer(options = {}) {
       clearInterval(reconcileTimer);
       reconcileTimer = null;
     }
+    if (pruneTimer) {
+      clearInterval(pruneTimer);
+      pruneTimer = null;
+    }
+    reconciler.clearCaches();
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;

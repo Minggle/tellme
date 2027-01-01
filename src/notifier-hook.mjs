@@ -58,30 +58,34 @@ export function normalizeBarkTarget(rawUrlOrKey) {
   const trimmed = String(rawUrlOrKey || '').trim().replace(/\/+$/, '');
   if (!trimmed) return null;
 
-  // Bare device key -> official api.day.app
-  if (!/^https?:\/\//i.test(trimmed)) {
-    return {
-      endpoint: 'https://api.day.app/push',
-      deviceKey: trimmed,
-    };
+  // If input carries an explicit URL scheme, only allow http: / https:
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length === 1 && segments[0] !== 'push') {
+        return {
+          endpoint: `${parsed.origin}/push`,
+          deviceKey: decodeURIComponent(segments[0]),
+        };
+      }
+      return {
+        endpoint: trimmed,
+        deviceKey: '',
+      };
+    } catch {
+      return null;
+    }
   }
 
-  try {
-    const parsed = new URL(trimmed);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.length === 1 && segments[0] !== 'push') {
-      return {
-        endpoint: `${parsed.origin}/push`,
-        deviceKey: decodeURIComponent(segments[0]),
-      };
-    }
-    return {
-      endpoint: trimmed,
-      deviceKey: '',
-    };
-  } catch {
-    return null;
-  }
+  // Bare device key -> official api.day.app
+  return {
+    endpoint: 'https://api.day.app/push',
+    deviceKey: trimmed,
+  };
 }
 
 async function sendBark(eventPayload, config) {

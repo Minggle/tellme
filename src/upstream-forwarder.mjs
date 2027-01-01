@@ -3,6 +3,7 @@ const MIN_TIMEOUT_MS = 500;
 const MAX_TIMEOUT_MS = 20000;
 const MAX_SEND_QUEUE = 200;
 const DEFAULT_RETRY_DELAY_MS = 400;
+const DEFAULT_PULL_WATCHDOG_MS = 60_000;
 
 export const UPSTREAM_HOP_HEADER = 'x-tellme-upstream-hop';
 export const UPSTREAM_FROM_HEADER = 'x-tellme-forwarded-from';
@@ -44,6 +45,10 @@ export function createUpstreamForwarder(options = {}) {
     Number.isFinite(Number(options.retryDelayMs)) && Number(options.retryDelayMs) >= 0
       ? Number(options.retryDelayMs)
       : DEFAULT_RETRY_DELAY_MS;
+  const pullWatchdogMs =
+    Number.isFinite(Number(options.pullWatchdogMs)) && Number(options.pullWatchdogMs) >= 50
+      ? Number(options.pullWatchdogMs)
+      : DEFAULT_PULL_WATCHDOG_MS;
   const onRemoteSnapshot = typeof options.onRemoteSnapshot === 'function' ? options.onRemoteSnapshot : null;
   const onRemoteSession = typeof options.onRemoteSession === 'function' ? options.onRemoteSession : null;
   const onRemoteStateChange = typeof options.onRemoteStateChange === 'function' ? options.onRemoteStateChange : null;
@@ -442,7 +447,28 @@ export function createUpstreamForwarder(options = {}) {
       headers.Authorization = `Bearer ${currentConfig.token}`;
     }
 
+    let watchdogTimer = null;
+    let timedOut = false;
+    let reader = null;
+
+    const resetWatchdog = () => {
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      watchdogTimer = setTimeout(() => {
+        watchdogTimer = null;
+        if (!pullRunning || seq !== pullSeq) return;
+        timedOut = true;
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }, pullWatchdogMs);
+      watchdogTimer.unref?.();
+    };
+
     try {
+      // Start watchdog before fetchImpl so stalled handshakes/half-open proxies are also caught
+      resetWatchdog();
       const res = await fetchImpl(`${currentConfig.url}/api/stream?client=sync`, {
         method: 'GET',
         headers,
@@ -460,14 +486,16 @@ export function createUpstreamForwarder(options = {}) {
       pullState = 'connected';
       pullLastError = null;
       pullBackoffMs = 2000;
+      resetWatchdog();
 
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
 
       while (pullRunning && seq === pullSeq) {
         const { value, done } = await reader.read();
         if (done) break;
+        resetWatchdog();
         if (!value) continue;
         buffer += decoder.decode(value, { stream: true });
 
@@ -498,9 +526,24 @@ export function createUpstreamForwarder(options = {}) {
     } catch (err) {
       if (!pullRunning || seq !== pullSeq) return;
       pullConnected = false;
-      pullLastError = err?.name === 'AbortError' ? null : err?.message || 'stream_error';
+      if (timedOut) {
+        pullLastError = 'stream_timeout';
+      } else {
+        pullLastError = err?.name === 'AbortError' ? null : err?.message || 'stream_error';
+      }
       schedulePullReconnect(seq);
     } finally {
+      if (watchdogTimer) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      if (reader) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
       if (pullAbortController === controller) {
         pullAbortController = null;
       }

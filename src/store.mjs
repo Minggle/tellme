@@ -124,11 +124,14 @@ function resolveTitle({ eventTitle, existingTitle, cwd, tool }) {
 }
 
 export class TellMeStore {
-  constructor(dbPath) {
+  constructor(dbPath, options = {}) {
     if (!dbPath) {
       throw new Error('TellMeStore requires a dbPath');
     }
     this.dbPath = dbPath;
+    const rawPruneEvery = Number(options?.pruneEvery);
+    this._pruneEvery = Number.isInteger(rawPruneEvery) && rawPruneEvery >= 1 ? rawPruneEvery : 50;
+    this._eventsSincePrune = 0;
     if (dbPath !== ':memory:' && !dbPath.startsWith('file:')) {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     }
@@ -172,6 +175,8 @@ export class TellMeStore {
       )
     `);
     this._stmtMarkRead = this.db.prepare('UPDATE sessions SET unread = 0 WHERE id = ?');
+    this._stmtDeleteSession = this.db.prepare('DELETE FROM sessions WHERE id = ?');
+    this._stmtDeleteSessionEvents = this.db.prepare('DELETE FROM events WHERE session_id = ?');
     this._stmtGetState = this.db.prepare('SELECT value FROM app_state WHERE key = ?');
     this._stmtSetState = this.db.prepare(`
       INSERT INTO app_state (key, value, updated_at)
@@ -210,7 +215,7 @@ export class TellMeStore {
           payloadJson,
           ts,
         );
-        this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+        this._maybePruneEvents();
         this.db.exec('COMMIT');
 
         return {
@@ -401,7 +406,7 @@ export class TellMeStore {
         payloadJson,
         ts,
       );
-      this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+      this._maybePruneEvents();
 
       const updatedRow = this._stmtGetSessionById.get(event.id);
       this.db.exec('COMMIT');
@@ -525,19 +530,113 @@ export class TellMeStore {
     }));
   }
 
+  _maybePruneEvents() {
+    this._eventsSincePrune += 1;
+    if (this._eventsSincePrune >= this._pruneEvery) {
+      this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+      this._eventsSincePrune = 0;
+    }
+  }
+
+  pruneEvents() {
+    if (this._closed) return 0;
+    const info = this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+    this._eventsSincePrune = 0;
+    return Number(info?.changes || 0);
+  }
+
+  pruneOldSessions({
+    maxAgeMs = 14 * 24 * 60 * 60 * 1000,
+    maxReadCount = 200,
+    now = Date.now(),
+    host,
+  } = {}) {
+    if (this._closed) return 0;
+    const cutoff = Number.isFinite(Number(maxAgeMs)) && Number(maxAgeMs) > 0 ? now - Number(maxAgeMs) : 0;
+    const keepLimit = Number.isInteger(Number(maxReadCount)) && Number(maxReadCount) >= 0 ? Number(maxReadCount) : 200;
+    const hostClause = host ? ' AND host = ?' : '';
+    const baseParams = host ? [String(host)] : [];
+
+    const toDelete = new Set();
+    if (cutoff > 0) {
+      const oldRows = this.db
+        .prepare(
+          `SELECT id FROM sessions
+           WHERE unread = 0 AND status IN ('idle', 'completed', 'error') AND updated_at < ?${hostClause}`,
+        )
+        .all(cutoff, ...baseParams);
+      for (const r of oldRows) {
+        if (r?.id) toDelete.add(String(r.id));
+      }
+    }
+
+    const overflowRows = this.db
+      .prepare(
+        `SELECT id FROM sessions
+         WHERE unread = 0 AND status IN ('idle', 'completed', 'error')${hostClause}
+         ORDER BY updated_at DESC
+         LIMIT -1 OFFSET ?`,
+      )
+      .all(...baseParams, keepLimit);
+    for (const r of overflowRows) {
+      if (r?.id) toDelete.add(String(r.id));
+    }
+
+    if (toDelete.size === 0) return 0;
+
+    let deletedCount = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of toDelete) {
+        const info = this._stmtDeleteSession.run(id);
+        this._stmtDeleteSessionEvents.run(id);
+        deletedCount += Number(info?.changes || 0);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+    return deletedCount;
+  }
+
   deleteSession(sessionId) {
-    const info = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(String(sessionId));
-    return Number(info?.changes || 0) > 0;
+    const id = String(sessionId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const info = this._stmtDeleteSession.run(id);
+      this._stmtDeleteSessionEvents.run(id);
+      this.db.exec('COMMIT');
+      return Number(info?.changes || 0) > 0;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   close() {
-    if (!this._closed) {
-      this._closed = true;
-      this.db.close();
+    if (this._closed) return;
+    try {
+      if (this._eventsSincePrune > 0) {
+        this._stmtPruneEvents.run(MAX_EVENTS_RETENTION);
+        this._eventsSincePrune = 0;
+      }
+    } catch {
+      // Ignore prune error on close (e.g. readonly/full disk)
     }
+    this._closed = true;
+    this.db.close();
   }
 }
 
-export function createStore(dbPath) {
-  return new TellMeStore(dbPath);
+export function createStore(dbPath, options = {}) {
+  return new TellMeStore(dbPath, options);
 }

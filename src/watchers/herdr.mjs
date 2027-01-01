@@ -298,11 +298,20 @@ export function createHerdrWatcher(options = {}) {
     runningKeepaliveMs = Number(options.runningKeepaliveMs) || 5 * 60 * 1000,
     runningPaneCheckMs = Number(options.runningPaneCheckMs) || 15 * 1000,
     localHost = options.host || config?.hostAlias || os.hostname(),
+    getHostAlias,
     localHostOs = options.hostOs || config?.os || process.platform,
     includeLocalHooked = Boolean(options.includeLocalHooked),
     execFileAsync = defaultExecFileAsync,
     onEvent,
   } = options;
+
+  const resolveLocalHost = () => {
+    if (typeof getHostAlias === 'function') {
+      const val = String(getHostAlias() || '').trim();
+      if (val) return val;
+    }
+    return localHost;
+  };
 
   let timer = null;
   let running = false;
@@ -423,6 +432,7 @@ export function createHerdrWatcher(options = {}) {
 
       const baseUnchanged =
         prev &&
+        prev.host === hostName &&
         prev.status === effectiveState.status &&
         prev.title === title &&
         prev.stateSeq === stateSeq;
@@ -602,7 +612,7 @@ export function createHerdrWatcher(options = {}) {
       if (localRes.ok) {
         totalIngested += await processTargetAgents({
           targetKey: 'local',
-          hostName: localHost,
+          hostName: resolveLocalHost(),
           hostOsName: localHostOs,
           isRemote: false,
           agents: extractHerdrAgents(localRes.data),

@@ -22,11 +22,14 @@ export function sha256Hex(value) {
 export function normalizeRelayUrl(rawUrl) {
   let cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!cleaned) return '';
-  if (!/^https?:\/\//i.test(cleaned)) {
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
     cleaned = `https://${cleaned}`;
   }
   try {
     const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
     return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
   } catch {
     return '';
@@ -133,10 +136,19 @@ export function createRelayClient(options = {}) {
     getSnapshot,
     authorizeWs,
     hostAlias = 'tellme-hub',
+    getHostAlias,
     version = '0.0.8',
     WebSocketImpl = globalThis.WebSocket,
     onStatusChange,
   } = options;
+
+  const resolveHostAlias = () => {
+    if (typeof getHostAlias === 'function') {
+      const val = String(getHostAlias() || '').trim();
+      if (val) return val;
+    }
+    return hostAlias;
+  };
 
   let currentConfig = {
     enabled: false,
@@ -548,7 +560,7 @@ export function createRelayClient(options = {}) {
       const registerFrame = {
         t: 'register',
         tokenHash,
-        name: hostAlias,
+        name: resolveHostAlias(),
         ver: version,
         proto: 2,
         resume: Array.from(virtualSockets.keys()),

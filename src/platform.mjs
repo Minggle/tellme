@@ -112,8 +112,27 @@ async function queryTailscaleCli(execImpl = execFileAsync) {
   return null;
 }
 
-export async function getNetworkInfo(port = 3789, options = {}) {
-  const numericPort = Number(port) || 3789;
+const NETWORK_INFO_CACHE_TTL_MS = 30_000;
+let networkInfoCache = null; // { expiresAt, base }
+let networkInfoInFlight = null;
+
+function formatNetworkInfoForPort(base, numericPort) {
+  return {
+    lanIps: [...base.lanIps],
+    tailscaleIps: [...base.tailscaleIps],
+    primaryLanIp: base.primaryLanIp,
+    primaryTailscaleIp: base.primaryTailscaleIp,
+    magicDns: base.magicDns,
+    urls: {
+      local: `http://127.0.0.1:${numericPort}`,
+      lan: base.primaryLanIp ? `http://${base.primaryLanIp}:${numericPort}` : null,
+      tailscale: base.primaryTailscaleIp ? `http://${base.primaryTailscaleIp}:${numericPort}` : null,
+      magicDns: base.magicDns ? `http://${base.magicDns}:${numericPort}` : null,
+    },
+  };
+}
+
+async function discoverNetworkBase(options = {}) {
   const interfaces = options.interfaces || os.networkInterfaces();
   const { lanIps, cgnatIps } = extractLanAndCgnatFromInterfaces(interfaces);
 
@@ -148,22 +167,62 @@ export async function getNetworkInfo(port = 3789, options = {}) {
     }
   }
 
-  const primaryLanIp = lanIps[0] || null;
-  const primaryTailscaleIp = tailscaleIps[0] || null;
-
   return {
     lanIps,
     tailscaleIps,
-    primaryLanIp,
-    primaryTailscaleIp,
+    primaryLanIp: lanIps[0] || null,
+    primaryTailscaleIp: tailscaleIps[0] || null,
     magicDns,
-    urls: {
-      local: `http://127.0.0.1:${numericPort}`,
-      lan: primaryLanIp ? `http://${primaryLanIp}:${numericPort}` : null,
-      tailscale: primaryTailscaleIp ? `http://${primaryTailscaleIp}:${numericPort}` : null,
-      magicDns: magicDns ? `http://${magicDns}:${numericPort}` : null,
-    },
   };
+}
+
+export function clearNetworkInfoCache() {
+  networkInfoCache = null;
+  networkInfoInFlight = null;
+}
+
+export async function getNetworkInfo(port = 3789, options = {}) {
+  const numericPort = Number(port) || 3789;
+  const hasMockOptions = Boolean(
+    options.interfaces ||
+      options.tailscaleStatus ||
+      options.execFileAsync ||
+      options.skipTailscaleCli,
+  );
+  const forceRefresh = Boolean(options.forceRefresh);
+
+  if (hasMockOptions) {
+    const base = await discoverNetworkBase(options);
+    return formatNetworkInfoForPort(base, numericPort);
+  }
+
+  const now = Date.now();
+  if (!forceRefresh && networkInfoCache && now < networkInfoCache.expiresAt) {
+    return formatNetworkInfoForPort(networkInfoCache.base, numericPort);
+  }
+
+  if (!forceRefresh && networkInfoInFlight) {
+    const base = await networkInfoInFlight;
+    return formatNetworkInfoForPort(base, numericPort);
+  }
+
+  const promise = discoverNetworkBase(options)
+    .then((base) => {
+      networkInfoCache = {
+        expiresAt: Date.now() + NETWORK_INFO_CACHE_TTL_MS,
+        base,
+      };
+      return base;
+    })
+    .finally(() => {
+      if (networkInfoInFlight === promise) {
+        networkInfoInFlight = null;
+      }
+    });
+
+  networkInfoInFlight = promise;
+  const base = await promise;
+  return formatNetworkInfoForPort(base, numericPort);
 }
 
 export async function sendNativeNotification(payload = {}, context = {}) {

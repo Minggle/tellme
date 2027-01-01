@@ -2,21 +2,21 @@
   "name": "TellMe — AI Session Hub",
   "short_name": "TellMe",
   "description": "Local-first multi-AI tool session progress monitor and notification hub",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#F4F6FA",
   "theme_color": "#F4F6FA",
   "icons": [
     {
-      "src": "/icon-512.png",
+      "src": "./icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
     },
     {
-      "src": "/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
